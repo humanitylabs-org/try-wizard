@@ -8,6 +8,7 @@ the Host's own fixed check (next/mac/Shared/GuestPatchCommand.swift).
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -200,6 +201,31 @@ class CodeOnlyInstall(unittest.TestCase):
         self.assertIn('systemd-resolved', receipt['restarted'])
         self.assertNotIn('managed_runtime_image', receipt)
         exec(host_check(), {'d': receipt})
+
+    def test_programs_stay_executable_whatever_mode_the_payload_carries(self):
+        # try-wizard#208: wizard-ux-bridge is 0644 in git before this fix and the installer copied that mode, so the
+        # Mac window's bridge couldn't start after the restart that ends the update ("Connection reset by peer").
+        programs = sorted(p for p in (self.payload / 'overlay/opt/wizard/bin').iterdir())
+        self.assertIn('wizard-ux-bridge', [p.name for p in programs])
+        for p in programs:
+            p.chmod(0o644)
+        installer.apply(self.payload, root=self.root, run=Stub().run, check_output=Stub().check_output)
+        for p in programs:
+            installed = self.root / 'opt/wizard/bin' / p.name
+            want = 0o644 if p.name == 'wizard-env' else 0o755
+            self.assertEqual(stat.S_IMODE(installed.stat().st_mode), want, p.name)
+        # Every program a shipped unit starts is one the update installs executable, or one the image already has.
+        for unit in (self.root / 'etc/systemd/system').glob('wizard-*'):
+            for path in re.findall(r'/opt/wizard/bin/[\w.-]+', unit.read_text()):
+                installed = self.root / path.lstrip('/')
+                if installed.exists():
+                    self.assertTrue(installed.stat().st_mode & 0o111, '%s runs %s' % (unit.name, path))
+
+    def test_overlay_programs_are_executable_in_git(self):
+        # The full image build sets these itself (build-image.sh); keep the sources the same so nothing depends on it.
+        for p in (GUEST / 'overlay/opt/wizard/bin').iterdir():
+            if p.name != 'wizard-env':
+                self.assertTrue(p.stat().st_mode & 0o111, p.name)
 
     def test_keeps_naming_the_managed_runtime_an_earlier_full_update_installed(self):
         (self.root / 'opt/wizard/managed-runtime.json').write_text(json.dumps({'image': 'sha256:managed'}))
