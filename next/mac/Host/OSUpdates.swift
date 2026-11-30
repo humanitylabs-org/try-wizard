@@ -77,7 +77,11 @@ final class OSUpdates {
     /// A short code for the reason (the web words it); the full text stays in host.log.
     static func reasonCode(_ r: String?) -> String {
         guard let r = r?.lowercased() else { return "-" }
-        let map: [(String, String)] = [("installer said", "installer"), ("installer stopped", "interrupted"),
+        // Specific installer refusals first, so the owner sees why rather than "the installer stopped with an error".
+        // The App Manager checkout check (wizard-app-manager get.sh: "... has local changes; a pinned install would
+        // run them") is what a developer overlay on the VM trips.
+        let map: [(String, String)] = [("has local changes", "localchanges"),
+            ("installer said", "installer"), ("installer stopped", "interrupted"),
             ("part of the update", "drift"), ("reports", "version"), ("window didn", "window"), ("still running after", "timeout"),
             ("stopped during", "stopped"), ("stopped answering", "noanswer"), ("shut down cleanly", "shutdown"),
             ("free space", "space"), ("couldn't copy", "copy"), ("already up to date", "current"),
