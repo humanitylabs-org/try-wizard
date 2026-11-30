@@ -99,6 +99,7 @@ class NameStep(unittest.TestCase):
         self.assertTrue(state["shellSettingsPending"])
         # finish re-applies the settings once the folder is writable again
         os.chmod(self.shell_data, stat.S_IRWXU)
+        server.save_state(verified=True)  # finish comes after the wake-up check (try-wizard#218)
 
         async def fake_shell(method, path, body=None, **_):
             return 200, {}

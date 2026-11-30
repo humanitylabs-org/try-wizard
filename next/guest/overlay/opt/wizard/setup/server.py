@@ -843,9 +843,58 @@ def _reply_text(payload: Any) -> str:
     return ""
 
 
+def _turn_failed(payload: Any) -> bool:
+    """Hermes answers a turn the provider refused with HTTP 200 and its error as the message text (try-wizard#218).
+    Newer engines mark it `status: failed`; older ones (v2026.9.24) only show it as a turn that used no tokens and
+    whose text is Hermes's own error wording (a real reply from a provider that reports no usage still counts)."""
+    if not isinstance(payload, dict):
+        return True
+    if payload.get("status") in ("failed", "cancelled"):
+        return True
+    usage = payload.get("usage")
+    if "status" not in payload and isinstance(usage, dict):
+        counts = [usage.get(k) for k in ("input_tokens", "output_tokens", "total_tokens")]
+        if all(isinstance(c, (int, float)) for c in counts) and not any(counts):
+            text = _reply_text(payload)
+            return bool(re.search(r"Provider said:", text, re.IGNORECASE) or _REFUSED.search(text))
+    return False
+
+
+# A provider that refused the key or the sign-in. Hermes words it e.g. "Anthropic rejected your API key ...
+# Provider said: HTTP 401: invalid x-api-key".
+_REFUSED = re.compile(r"\b(?:HTTP\s*)?40[13]\b|invalid[ _-]?(?:x-)?api[ _-]?key|rejected your (?:api )?key|"
+                      r"authenticat|unauthori[sz]ed|incorrect api key|no auth credentials|permission[ _]denied",
+                      re.IGNORECASE)
+
+
+def _provider_said(text: str) -> str:
+    """The provider's own words from a Hermes error reply, short."""
+    match = re.search(r"Provider said:\s*(.+)", text, re.IGNORECASE | re.DOTALL)
+    said = " ".join((match.group(1) if match else text).split())
+    return said[:200].rstrip(" .") if said else ""
+
+
+def wake_up_failure(state: dict[str, Any], text: str, detail: Any = None) -> web.Response:
+    """The wake-up check failed: say why in plain words; a refused key or sign-in sends the page back to the brain."""
+    brain: dict[str, Any] = state.get("brain") if isinstance(state.get("brain"), dict) else {}  # type: ignore[assignment]
+    said = _provider_said(text or (str(detail) if detail else ""))
+    if said and _REFUSED.search(said):
+        if brain.get("kind") == "apikey":
+            provider = {"anthropic": "Anthropic", "openrouter": "OpenRouter"}.get(str(brain.get("provider")), "The provider")
+            message = f"{provider} didn't accept that key ({said}). Paste the right key and press Connect."
+        elif brain.get("kind") == "chatgpt":
+            message = f"ChatGPT didn't accept the sign-in ({said}). Sign in with ChatGPT again."
+        else:
+            message = f"The brain refused the sign-in ({said}). Connect it again."
+        return web.json_response({"error": message, "brainRejected": True, **public_state()}, status=502)
+    return web.json_response({"error": f"The brain didn't answer: {said or 'no reply'}. Try again, or change the brain.",
+                              **public_state()}, status=502)
+
+
 async def post_verify(_: web.Request) -> web.Response:
     state = load_state()
     name = state.get("name") or "Wizard"
+    save_state(verified=False)
     if not await wait_hermes_ready(timeout=60):
         return json_error("Your Wizard's mind is still starting. Try again in a moment.", 503)
     status, session = await hermes("POST", "/api/sessions", {"source": "wizard-setup", "title": f"Wake-up check {secrets.token_hex(3)}"}, timeout=30)
@@ -854,12 +903,17 @@ async def post_verify(_: web.Request) -> web.Response:
         return json_error(f"Hermes could not open a session ({status}).", 502)
     prompt = (f"Your name is {name}. This is your first moment awake. In one short, warm sentence, "
               "introduce yourself by name. No preamble.")
-    status, reply = await hermes("POST", f"/api/sessions/{session_id}/chat", {"message": prompt}, timeout=180)
+    try:
+        status, reply = await hermes("POST", f"/api/sessions/{session_id}/chat", {"message": prompt}, timeout=180)
+    finally:
+        try:
+            await hermes("DELETE", f"/api/sessions/{session_id}", timeout=15)
+        except Exception:
+            log_failure("Deleting the wake-up check session")
     text = _reply_text(reply).strip()
-    if status >= 300 or not text:
-        detail = reply.get("error") if isinstance(reply, dict) else str(reply)[:300]
-        return json_error(f"The brain didn't answer: {detail or status}", 502)
-    await hermes("DELETE", f"/api/sessions/{session_id}", timeout=15)
+    if status >= 300 or not text or _turn_failed(reply):
+        detail = (reply.get("error") or status) if isinstance(reply, dict) else (str(reply)[:300] or status)
+        return wake_up_failure(state, text, detail)
     save_state(verified=True, verifyReply=text)
     return web.json_response({"reply": text, **public_state()})
 
@@ -876,6 +930,8 @@ async def post_finish(_: web.Request) -> web.Response:
     """Open the first chat the way Wizard UX does (through the Agent Service) and start its first run."""
     state = load_state()
     name = state.get("name") or "Wizard"
+    if not state.get("verified"):
+        return json_error("Your Wizard's brain hasn't answered yet. Go back and connect a brain that works.", 409)
     if state.get("soulPending"):
         try:
             await asyncio.to_thread(brain_exec, "soul", {"name": name})
