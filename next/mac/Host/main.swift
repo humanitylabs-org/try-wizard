@@ -764,8 +764,9 @@ final class HostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if WizardShared.coldBootstrapToken != nil { apply(nil) }
         else {
-            // A guest that has only just booted can't show its runtimes to the lease yet (try-wizard#191): ask again
-            // for a bounded while instead of rolling the update back on that first refusal. Real refusals stay final.
+            // A guest that has only just booted can't show its runtimes to the lease yet (try-wizard#191), and its Hermes
+            // engine's own start looks like a terminal session or a working agent (try-wizard#219): ask again for a
+            // bounded while instead of rolling the update back on that first refusal. Real refusals stay final.
             WizardLeaseRetry.acquire(
                 lease: { answer in WizardUpdate.maintenance(nonce, onMissing: { [weak self] in self?.admitStandardGuest(answer) }, answer) },
                 release: { next in WizardUpdate.maintenance(nonce, release: true) { _ in next() } },

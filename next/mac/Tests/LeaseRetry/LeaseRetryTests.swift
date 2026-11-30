@@ -58,9 +58,7 @@ final class LeaseRetryTests: XCTestCase {
     }
 
     func testRealRefusalStillRollsBackAtOnce() {
-        let refusals = [busy,
-                        "Local maintenance deferred: A Hermes session was started outside managed launching. Close that session normally, then retry. It has not been interrupted.",
-                        "Local maintenance deferred: A Hermes command-line or terminal session is still open. Finish and close it normally, then retry. It has not been interrupted.",
+        let refusals = ["Local maintenance deferred: A Hermes session was started outside managed launching. Close that session normally, then retry. It has not been interrupted.",
                         Self.deferred("runtime_operation_in_flight"), Self.deferred("maintenance_token_mismatch"),
                         Self.deferred("runtime_maintenance_barrier_unavailable"), Self.deferred("unknown_runtime_fail_closed")]
         for refusal in refusals {
@@ -89,6 +87,35 @@ final class LeaseRetryTests: XCTestCase {
         XCTAssertTrue(run.logs.last?.hasPrefix("maintenance lease still refused after") == true)
     }
 
+    /// try-wizard#219: the Hermes engine's own start looks like work to the guest's lease: its boot steps (cont-init
+    /// `container_boot`, the first `gateway run`) like a terminal session, then a gateway that is still `starting` like
+    /// a working agent. A fresh Mac met that right after its maintenance boot and rolled back.
+    static let terminal = "Local maintenance deferred: A Hermes command-line or terminal session is still open. Finish and close it normally, then retry. It has not been interrupted."
+
+    func testEngineStartingUpIsAskedAgainUntilGranted() {
+        // What the guest answered when its real lease code met a starting engine, in order (2.6 s, 8.3 s, 24.6 s).
+        let start = [Self.terminal, Self.terminal, Self.deferred("gateway_ack_unknown"), busy, Self.deferred("backend_busy_or_unknown")]
+        let run = Run(answers: { $0 <= start.count ? start[$0 - 1] : nil })
+        XCTAssertEqual(run.asks, start.count + 1)
+        XCTAssertEqual(run.result, .some(nil), "the update gets the lease once the engine has started")
+        XCTAssertEqual(run.waits, Array(repeating: WizardLeaseRetry.interval, count: start.count))
+        // The guest's code itself (an Agent Service that passes it on unchanged) is not taken for a final session_busy.
+        let code = Run(answers: { $0 == 1 ? Self.deferred("standalone_session_busy_close_CLI_or_TUI_and_retry") : nil })
+        XCTAssertEqual(code.asks, 2)
+        XCTAssertEqual(code.result, .some(nil))
+    }
+
+    func testTerminalReallyOpenIsStillRefusedAtTheEndOfTheWindow() {
+        let run = Run(answers: { _ in Self.terminal })
+        XCTAssertEqual(run.result, .some(Self.terminal))
+        XCTAssertEqual(run.asks, Int(WizardLeaseRetry.window / WizardLeaseRetry.interval) + 1)
+        XCTAssertLessThanOrEqual(run.waits.reduce(0, +), WizardLeaseRetry.window)
+        // So does an agent that keeps working: the update rolls back as before, only later.
+        XCTAssertEqual(Run(answers: { _ in self.busy }).result, .some(busy))
+        // A session started outside managed launching stays final.
+        XCTAssertEqual(Run(answers: { _ in Self.deferred("unmanaged_session_busy_close_Hermes_sessions_and_retry") }).asks, 1)
+    }
+
     func testHalfTakenLeaseIsReleasedBeforeAskingAgain() {
         let run = Run(answers: { $0 == 1 ? Self.deferred("maintenance_recovery_required_cancel_with_same_token") : nil })
         XCTAssertEqual(run.releases, 1)
@@ -100,6 +127,9 @@ final class LeaseRetryTests: XCTestCase {
         XCTAssertEqual(WizardLeaseRetry.step(nil, elapsed: 0), .done)
         XCTAssertEqual(WizardLeaseRetry.step(notReady, elapsed: 0), .retry)
         XCTAssertEqual(WizardLeaseRetry.step(notReady, elapsed: WizardLeaseRetry.window), .done)
-        XCTAssertEqual(WizardLeaseRetry.step(busy, elapsed: 0), .done)
+        XCTAssertEqual(WizardLeaseRetry.step(busy, elapsed: 0), .retry)
+        XCTAssertEqual(WizardLeaseRetry.step(busy, elapsed: WizardLeaseRetry.window), .done)
+        XCTAssertEqual(WizardLeaseRetry.step(Self.terminal, elapsed: 0), .retry)
+        XCTAssertEqual(WizardLeaseRetry.step(Self.terminal, elapsed: WizardLeaseRetry.window), .done)
     }
 }
