@@ -8,6 +8,8 @@ B=${WIZARD_QA_DOWNLOAD_BASE%/}
 AS="$HOME/Library/Application Support/Wizard"
 APP="$HOME/Applications/WizardNext/Wizard.app"
 : "${WIZARD_WORK_ROOT:?set WIZARD_WORK_ROOT to a work disk}"
+: "${WIZARD_QA_ANTHROPIC_KEY:?set WIZARD_QA_ANTHROPIC_KEY: setup connects Claude with it (Start free is gone, try-wizard#208)}"
+export WIZARD_QA_ANTHROPIC_KEY
 W="$WIZARD_WORK_ROOT/Projects/wizard-desktop/wizard-mac"
 T=/tmp/wizard-e2e; rm -rf $T; mkdir -p $T
 
@@ -49,5 +51,6 @@ bash qa.sh "snapshot /tmp/wq-e2e.png" >/dev/null 2>&1; sleep 2; ls -la /tmp/wq-e
 echo "== onboarding immediately after boot"
 B=http://127.0.0.1:48030
 curl -s -XPOST $B/api/name -H content-type:application/json -d '{"name":"Merlin"}' >/dev/null
-curl -s -m 60 -XPOST $B/api/brain -H content-type:application/json -d '{"kind":"free"}' | python3 -c "import json,sys;d=json.load(sys.stdin);print('brain:',(d.get('brain') or {}).get('label'),d.get('error',''))"
+# Start free is gone from setup (try-wizard#208): connect Claude with a key from the env (stdin, never argv).
+python3 -c 'import json,os;print(json.dumps({"kind":"apikey","provider":"anthropic","key":os.environ["WIZARD_QA_ANTHROPIC_KEY"]}))' | curl -s -m 60 -XPOST $B/api/brain -H content-type:application/json -d @- | python3 -c "import json,sys;d=json.load(sys.stdin);print('brain:',(d.get('brain') or {}).get('label'),d.get('error',''))"
 curl -s -m 200 -XPOST $B/api/verify | python3 -c "import json,sys;d=json.load(sys.stdin);print('verify:',d.get('reply') or d.get('error'))"

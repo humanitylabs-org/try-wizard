@@ -98,13 +98,13 @@ test('failed cancellation preserves cleanup ID and blocks new start until retrie
 
 test('late other-brain connect cannot advance UI after ChatGPT selection', async () => {
   const h = await harness(), connecting = deferred()
-  h.run('brainKind = "free"')
+  h.run('brainKind = "apikey"')
   h.context.request = async (url, opts) => { h.calls.push({ url, ...opts }); if (url === '/api/brain') return connecting.promise; return {} }
   const connect = h.elements.get('#next2').handlers.click()
   await flush()
   h.run('brainKind = "chatgpt"')
   await h.run('startCodex()')
-  connecting.resolve({ brain: { kind: 'free' } })
+  connecting.resolve({ brain: { kind: 'apikey' } })
   await connect
   assert.equal(h.run('typeof shownStep'), 'undefined')
   assert.equal(h.run('brainKind'), 'chatgpt')

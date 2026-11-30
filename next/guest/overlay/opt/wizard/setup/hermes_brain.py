@@ -2,7 +2,6 @@
 `docker exec -i -u hermes <engine> python -c <this file> <command>`. Secrets arrive on stdin, never in argv.
 
 Commands (one JSON object per output line):
-  free            mint the Nous free-tier guest identity and use it
   apikey          stdin {"provider": "anthropic"|"openrouter", "key": "..."}
   codex           ChatGPT device login: prints {"status":"waiting","userCode":...}, then {"status":"signed-in",...}
   soul            stdin {"name": "..."}: write SOUL.md
@@ -44,20 +43,6 @@ def default_model(provider):
     if not options:
         raise RuntimeError(f"No default model is known for {provider}.")
     return options[0]
-
-
-def free():
-    os.environ["HERMES_GUEST_ONBOARDING"] = "1"
-    from hermes_cli.anon_auth import GUEST_MODEL
-    from hermes_cli.config import save_env_value
-    from hermes_cli.free_tier_bootstrap import run_bootstrap
-    record = run_bootstrap(announce=False)
-    if not getattr(record, "has_identity", False):
-        raise RuntimeError(getattr(record, "error", "") or "The free tier is not available right now.")
-    # The gateway reads the launch gate from its .env on every start.
-    save_env_value("HERMES_GUEST_ONBOARDING", "1")
-    set_model("nous", "", GUEST_MODEL)
-    say({"kind": "free", "provider": "nous", "model": GUEST_MODEL, "label": "Free starter brain"})
 
 
 def apikey():
@@ -123,7 +108,7 @@ def soul():
 
 if __name__ == "__main__":
     try:
-        {"free": free, "apikey": apikey, "codex": codex, "soul": soul}[sys.argv[1]]()
+        {"apikey": apikey, "codex": codex, "soul": soul}[sys.argv[1]]()
     except Exception as error:  # surfaced to the onboarding page
         say({"error": str(error) or error.__class__.__name__})
         sys.exit(1)

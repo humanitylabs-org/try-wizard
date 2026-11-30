@@ -118,7 +118,6 @@
     <p class="note hidden" id="pfNote" style="margin-top:14px">Want Claude or ChatGPT too? Add one later as a second agent. Your private agent and its apps stay private.</p>
     <div class="choices" id="stdChoices">
       <button class="choice" data-kind="chatgpt"><span class="ico">✦</span><div><b>Sign in with ChatGPT</b><span>Use your ChatGPT plan. Sign-in opens in your Mac browser.</span></div><span class="tag">Recommended</span></button>
-      <button class="choice" data-kind="free"><span class="ico">⚡</span><div><b>Start free</b><span>A starter brain, no account needed. Upgrade any time.</span></div></button>
       <button class="choice" data-kind="apikey"><span class="ico">🔑</span><div><b>Use an API key</b><span>Anthropic or OpenRouter.</span></div></button>
     </div>
 
@@ -357,7 +356,8 @@ $('#next2').addEventListener('click', async () => {
   try {
     await stopped
     if (generation !== codexGeneration || kind !== brainKind) return
-    const body = kind === 'apikey' ? { kind: 'apikey', provider: $('#provider').value, key: $('#key').value } : { kind: 'free' }
+    // The Nous starter brain is gone from setup (try-wizard#208, James 30 Nov): ChatGPT or a key only.
+    const body = { kind: 'apikey', provider: $('#provider').value, key: $('#key').value }
     const connected = await api('/api/brain', { method: 'POST', body: JSON.stringify(body) })
     if (generation !== codexGeneration || kind !== brainKind) return
     state = connected
