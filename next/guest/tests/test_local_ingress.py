@@ -30,6 +30,34 @@ class Routes(unittest.TestCase):
    '/wizard-os-home/store-install':{'Proxy':'http://127.0.0.1:7791'},'/far/':{'Proxy':'http://203.0.113.9:80'},'/bad path/':{'Proxy':'http://127.0.0.1:1'}}},
    'wizard.example-tailnet.ts.net:8799':{'Handlers':{'/x/':{'Proxy':'http://127.0.0.1:8799'}}}}}
   self.assertEqual(self.m.handlers(serve,8796),[('/wizard-os-home/store-install','http://127.0.0.1:7791'),('/files/','http://127.0.0.1:8794/files/')])
+ def test_shell_owner_is_the_one_the_service_knows(self):
+  # try-wizard#208: the 0.4.0 disk's Agent Service (every fresh Mac) accepts only its compose owner list as the owner;
+  # the door's empty (or tailnet) login got every window call refused with access_required, the Host's lease too.
+  with tempfile.TemporaryDirectory() as td:
+   disk=pathlib.Path(td)/'docker-compose.yml'
+   disk.write_text('services:\n  wizard-shell:\n    environment:\n      WIZARD_APP_TRUSTED_PROXY_IPS: 172.19.0.1\n'
+                   '      WIZARD_APP_OWNER_LOGINS: owner@wizard.local\n      WIZARD_AUTH_MODE: none\n')
+   listed=pathlib.Path(td)/'listed.yml'
+   listed.write_text('services:\n  wizard-shell:\n    environment:\n      - "WIZARD_APP_OWNER_LOGINS=Owner@Example.com, owner@wizard.local"\n')
+   none=pathlib.Path(td)/'none.yml';none.write_text('services:\n  wizard-shell:\n    environment:\n      WIZARD_AUTH_MODE: none\n')
+   self.assertEqual(self.m.service_owners([pathlib.Path(td)/'missing.yml',disk]),['owner@wizard.local'])
+   self.assertEqual(self.m.service_owners([listed]),['owner@example.com','owner@wizard.local'])
+   self.assertEqual(self.m.service_owners([none,pathlib.Path(td)/'missing.yml']),[])
+  self.assertEqual(self.m.shell_login('',['owner@wizard.local']),'owner@wizard.local')                  # fresh Mac
+  self.assertEqual(self.m.shell_login('me@example.com',['owner@wizard.local']),'owner@wizard.local')    # tailnet not listed
+  self.assertEqual(self.m.shell_login('Me@Example.com',['me@example.com','owner@wizard.local']),'Me@Example.com')
+  self.assertEqual(self.m.shell_login('me@example.com',[]),'me@example.com')                            # no list: as before
+  self.assertEqual(self.m.shell_login('',[]),'')
+  self.assertIn('include /run/wizard-local-proxy/owner.conf;',self.m.location('/files/','http://127.0.0.1:8794/files/'))
+  self.assertNotIn('include /run/wizard-local-proxy/owner.conf',OWNER_INC.read_text())   # each location names its own owner, never two logins
+  self.assertEqual(CONFIG.read_text().count('include /run/wizard-local-proxy/shell-owner.conf;'),3)
+ def test_main_writes_both_owner_files(self):
+  with tempfile.TemporaryDirectory() as td:
+   compose=pathlib.Path(td)/'c.yml';compose.write_text('      WIZARD_APP_OWNER_LOGINS: owner@wizard.local\n')
+   m=self.m;m.OUT=pathlib.Path(td)/'run';m.SHELL_COMPOSE=[compose];m.tailscale_json=lambda *a:{};m.shell_port=lambda:8796
+   m.main()
+   self.assertIn('Tailscale-User-Login "";',(m.OUT/'owner.conf').read_text())
+   self.assertIn('Tailscale-User-Login "owner@wizard.local";',(m.OUT/'shell-owner.conf').read_text())
  def test_window_host_follows_serve_origin_or_stays(self):
   self.assertIn('set $wz_served_host "box.example-tailnet.ts.net:8796";',self.m.shell_conf(8796,'https://box.example-tailnet.ts.net:8796'))
   self.assertIn('set $wz_served_host $http_host;',self.m.shell_conf(8796,''))
@@ -59,8 +87,10 @@ class Ingress(unittest.TestCase):
    with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
    rows=m.handlers({'Web':{'box.example-tailnet.ts.net:8796':{'Handlers':{'/':{'Proxy':'http://127.0.0.1:8796'},
     '/wizard-os-home/store-install':{'Proxy':f'http://127.0.0.1:{store.server_port}'},'/files/':{'Proxy':f'http://127.0.0.1:{files.server_port}/files/'}}}}},8796)
-   (run/'routes.conf').write_text(''.join(m.location(a,b) for a,b in rows).replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc')))
+   (run/'routes.conf').write_text(''.join(m.location(a,b) for a,b in rows).replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
+    .replace('/run/wizard-local-proxy/',f'{run}/'))
    (run/'owner.conf').write_text('proxy_set_header Tailscale-User-Login "owner@example.com";\n')
+   (run/'shell-owner.conf').write_text('proxy_set_header Tailscale-User-Login "owner@wizard.local";\n')
    (run/'shell.conf').write_text(m.shell_conf(shell.server_port,'https://box.example-tailnet.ts.net:8796'))
    (root/'owner.inc').write_text(OWNER_INC.read_text().replace('/run/wizard-local-proxy/',f'{run}/'))
    text=(CONFIG.read_text().replace('/run/wizard-local-proxy.pid',str(root/'nginx.pid')).replace('user root root;','')
@@ -84,7 +114,7 @@ class Ingress(unittest.TestCase):
     for host in ['attacker.test','attacker.test:48023','127.0.0.1','127.0.0.1:9999','localhost:9999','[::1]:48023']:
      self.assertEqual(request(host)[0],421,host)
     st,body=request('127.0.0.1:48023',headers={'Tailscale-User-Login':'attacker@example.com','X-Forwarded-For':'203.0.113.9'})
-    self.assertEqual((st,body['port'],body['login'],body['fwd']),(200,shell.server_port,'owner@example.com',''))
+    self.assertEqual((st,body['port'],body['login'],body['fwd']),(200,shell.server_port,'owner@wizard.local',''))
     # wizard-os#133 (18 Nov): any VM program can open guest loopback, so it reaches the shell port only, never Serve's
     # other listeners (Store/Updates, Files, ...): those paths go to the shell, which has no such route.
     for path in ['/wizard-os-home/store-install/_updates?x=1','/wizard-os-home/store-install','/files/a/b.txt']:
@@ -99,7 +129,10 @@ class Ingress(unittest.TestCase):
     self.assertEqual((body['port'],body['path']),(files.server_port,'/files/a/b.txt'))
     self.assertEqual(request('localhost:48023')[0],404)
     st,body=request('localhost:48023','/apps/test/')
-    self.assertEqual((st,body['login']),(200,'owner@example.com'))
+    self.assertEqual((st,body['login']),(200,'owner@wizard.local'))
+    # try-wizard#208: the shell port gets the Service's owner from the window too (one login, never two).
+    body=window('/wizard/v1/maintenance',{'Tailscale-User-Login':'attacker@example.com'})
+    self.assertEqual((body['port'],body['login'],body['fwd']),(shell.server_port,'owner@wizard.local','wizard-mac-window'))
     # Guest loopback is never the owner's device: no hop for the App Manager, Origin untouched.
     st,body=request('127.0.0.1:48023','/wizard/v1/agents',{'Origin':'http://127.0.0.1:48023'})
     self.assertEqual((body['port'],body['fwd'],body['origin']),(shell.server_port,'','http://127.0.0.1:48023'))
