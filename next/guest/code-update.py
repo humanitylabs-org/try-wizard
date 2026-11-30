@@ -22,6 +22,7 @@ PATCH = 'mac-stack-v1'
 # The only places a code-only payload may write (relative to the guest's /).
 ALLOWED = ('opt/wizard/', 'etc/systemd/system/wizard-', 'etc/systemd/resolved.conf.d/50-wizard-dns.conf')
 UNITS = 'etc/systemd/system/'
+BIN = 'opt/wizard/bin/'
 DNS = 'etc/systemd/resolved.conf.d/50-wizard-dns.conf'
 WINDOW_DOOR = ('opt/wizard/local-proxy.conf', 'opt/wizard/local-proxy-owner.inc', 'opt/wizard/bin/wizard-local-routes')
 HERMES_DATA = 'home/wizard/runtipi/app-data/wizardapps/hermes-agent/data'
@@ -85,6 +86,16 @@ def _reject_symlinks(path, root):
             raise RuntimeError('Symlink in install path refused: ' + str(current))
 
 
+def mode(rel, src):
+    """The mode the guest image gives this file. build-image.sh makes every opt/wizard/bin/* 0755 (wizard-env, which
+    is sourced, 0644) whatever git says, and some of them are 0644 in git. Copying the payload's mode made
+    wizard-ux-bridge, the guest end of the Mac window, non-executable: after the restart that ends the update the
+    window got "Connection reset by peer" for good (try-wizard#208)."""
+    if rel.startswith(BIN) and '/' not in rel[len(BIN):]:
+        return 0o644 if rel == BIN + 'wizard-env' else 0o755
+    return 0o755 if src.stat().st_mode & 0o111 else 0o644
+
+
 def _digest(p):
     return _sha(p) if p.is_file() else None
 
@@ -137,7 +148,7 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
         dst.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
         _reject_symlinks(dst, root)
         shutil.copyfile(src, dst)
-        os.chmod(dst, 0o755 if src.stat().st_mode & 0o111 else 0o644)
+        os.chmod(dst, mode(rel, src))
 
     if any(rel.startswith(UNITS) for rel in targets):
         run(['systemctl', 'daemon-reload'], check=True)
