@@ -53,6 +53,9 @@ CODE = (
     'etc/systemd/system/wizard-local-routes.timer',
     # A second DNS route next to the Mac's NAT DNS, so image pulls resolve on every Mac (try-wizard#155).
     'etc/systemd/resolved.conf.d/50-wizard-dns.conf',
+    # TCP packets small enough for every path through the Mac's NAT, so TLS to Nous works (try-wizard#208).
+    'opt/wizard/net',
+    'etc/systemd/system/wizard-net-mss.service',
 )
 # Files only a Mac app's own guest update installs, never the guest image (build-image.sh copies overlay/ whole, and an
 # older Mac app may boot a newer image). host-capabilities.json says what this Mac app does for the guest: its own

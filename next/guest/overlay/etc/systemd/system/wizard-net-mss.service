@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep the guest's internet packets small enough for every path through the Mac's NAT (try-wizard#208)
+DefaultDependencies=no
+Before=network-pre.target docker.service
+Wants=network-pre.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /opt/wizard/net/wizard-mss.nft
+ExecStop=/usr/sbin/nft delete table inet wizard_mss
+[Install]
+WantedBy=multi-user.target
