@@ -53,9 +53,38 @@ class LeaseRetryWiringTests(unittest.TestCase):
 
     def test_work_refusals_stay_final(self):
         # The guest's busy texts (wizard-agent-service server/maintenance.mjs maintenanceReason).
-        for needle in ('"is still working"', '"Hermes session was started outside"', '"command-line or terminal session"',
-                       '"runtime_operation_in_flight"', '"maintenance_token_mismatch"'):
-            self.assertIn(needle, self.rule)
+        final = block(self.rule, 'static let final = [', ']')
+        for needle in ('"Hermes session was started outside"', '"runtime_operation_in_flight"', '"maintenance_token_mismatch"'):
+            self.assertIn(needle, final)
+        # An agent at work stays final unless the engine is still starting (try-wizard#219).
+        working = block(self.rule, 'static let working = [', ']')
+        self.assertIn('"is still working"', working)
+        self.assertIn('if isWorking(reason) { return engineStarting ? .retry : .done }', self.rule)
+        self.assertIn('engineStarting: @escaping (@escaping (Bool) -> Void) -> Void = { $0(false) }', self.rule)
+
+    def test_engine_start_is_waited_for(self):
+        # try-wizard#219: a starting Hermes engine looks like work to the guest's lease. Its boot steps look like a
+        # terminal session: asked again (checked before `final`, whose "session_busy" also matches the code), and one
+        # that is really open is refused when the window ends. A gateway still `starting` looks like a working agent:
+        # asked again only while the guest's health says the engine isn't reachable yet (an explicit false).
+        settling = block(self.rule, 'static let settling = [', ']')
+        final = block(self.rule, 'static let final = [', ']')
+        for needle in ('"command-line or terminal session"', '"standalone_session_busy"'):
+            self.assertIn(needle, settling)
+            self.assertNotIn(needle, final)
+        step = block(self.rule, 'static func step(', '\n    }')
+        self.assertLess(step.index('elapsed < window'), step.index('settling.contains'))
+        self.assertLess(step.index('settling.contains'), step.index('isWorking(reason)'))
+        self.assertLess(step.index('isWorking(reason)'), step.index('final.contains'))
+        probe = block(self.rule, 'static func engineStarting(', '\n    }')
+        self.assertIn('statusCode == 200 && body?["upstream_reachable"] as? Bool == false', probe)
+        self.assertIn('DispatchQueue.main.async', probe)
+        guest = block(self.host, '    private func applyGuestUpdate()', '    private func admitStandardGuest(')
+        self.assertIn('engineStarting: { WizardLeaseRetry.engineStarting(WizardShared.localUXHealthURL, $0) },', guest)
+        tests = (MAC / 'Tests/LeaseRetry/LeaseRetryTests.swift').read_text()
+        for name in ('testEngineStartingUpIsAskedAgainUntilGranted', 'testTerminalReallyOpenIsStillRefusedAtTheEndOfTheWindow',
+                     'testWorkingAgentStaysFinalOnceTheEngineAnswers'):
+            self.assertIn(f'func {name}()', tests)
 
     def test_host_build_and_package_compile_the_rule(self):
         line = next(l for l in (MAC / 'build.sh').read_text().splitlines() if 'Host/main.swift' in l and 'SWIFTC' in l)
