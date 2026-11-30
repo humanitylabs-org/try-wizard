@@ -1,0 +1,29 @@
+#!/usr/sbin/nft -f
+# WizardOS on a Mac (try-wizard#208): keep every TCP packet the guest sends to the internet at 1280 bytes or less.
+#
+# The guest reaches the internet through the Mac's NAT (192.168.64.1). On some home networks the path to a site is
+# narrower than 1500 bytes, and the "too big" ICMP that should tell the guest so never comes back through that NAT:
+# full-size packets just vanish. The Mac's own connections are fine (macOS finds such black holes itself), but in the
+# guest the first big packet of a connection, a modern TLS ClientHello with its post-quantum key share (about 1.8 KB),
+# never arrives. Seen on a fresh Mac: the TLS handshake to portal.nousresearch.com (Vercel) and GitHub/Fastly hosts
+# hung, so Start free answered "The Nous service couldn't be reached", while Cloudflare hosts and the Mac worked.
+#
+# Clamping the MSS on the SYN and SYN-ACK of every connection on the NAT link makes both ends send at most
+# 1280-byte packets (the IPv6 minimum, which every path carries). It covers the guest's own connections and the
+# containers' (the Hermes engine, apps), whose connections pass the same link. Other links (tailscale0, docker
+# bridges, loopback) are untouched. Loaded by wizard-net-mss.service; `nft delete table inet wizard_mss` undoes it.
+table inet wizard_mss
+delete table inet wizard_mss
+
+table inet wizard_mss {
+	chain in {
+		type filter hook prerouting priority mangle; policy accept;
+		iifname "en*" tcp flags & (syn | rst) == syn tcp option maxseg size > 1240 tcp option maxseg size set 1240
+		iifname "eth*" tcp flags & (syn | rst) == syn tcp option maxseg size > 1240 tcp option maxseg size set 1240
+	}
+	chain out {
+		type filter hook postrouting priority mangle; policy accept;
+		oifname "en*" tcp flags & (syn | rst) == syn tcp option maxseg size > 1240 tcp option maxseg size set 1240
+		oifname "eth*" tcp flags & (syn | rst) == syn tcp option maxseg size > 1240 tcp option maxseg size set 1240
+	}
+}

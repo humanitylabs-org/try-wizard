@@ -221,6 +221,36 @@ class CodeOnlyInstall(unittest.TestCase):
                 if installed.exists():
                     self.assertTrue(installed.stat().st_mode & 0o111, '%s runs %s' % (unit.name, path))
 
+    def test_installs_enables_and_starts_the_mss_clamp_before_the_setup_page_restarts(self):
+        # try-wizard#208: on a path narrower than 1500 bytes whose ICMP never makes it back through the Mac's NAT,
+        # the guest's 1.8 KB TLS ClientHello vanished and Start free answered "The Nous service couldn't be reached".
+        stub = Stub()
+        installer.apply(self.payload, root=self.root, run=stub.run, check_output=stub.check_output)
+        unit = self.root / installer.NET_MSS
+        self.assertEqual(stat.S_IMODE(unit.stat().st_mode), 0o644)
+        self.assertIn('ExecStart=/usr/sbin/nft -f /opt/wizard/net/wizard-mss.nft', unit.read_text())
+        rules = self.root / 'opt/wizard/net/wizard-mss.nft'
+        self.assertEqual(rules.read_bytes(), (GUEST / 'overlay/opt/wizard/net/wizard-mss.nft').read_bytes())
+        calls = [' '.join(c) for c in stub.calls]
+        self.assertLess(calls.index('systemctl daemon-reload'), calls.index('systemctl enable wizard-net-mss.service'))
+        self.assertLess(calls.index('systemctl enable wizard-net-mss.service'), calls.index('systemctl restart wizard-net-mss.service'))
+        self.assertLess(calls.index('systemctl restart wizard-net-mss.service'), calls.index('systemctl restart wizard-local-proxy wizard-setup'))
+        self.assertIn('wizard-net-mss', self.receipt()['restarted'])
+
+    def test_mss_clamp_covers_both_directions_on_the_nat_link_only(self):
+        text = (GUEST / 'overlay/opt/wizard/net/wizard-mss.nft').read_text()
+        rules = [l.strip() for l in text.splitlines() if 'maxseg size set' in l]
+        self.assertEqual(len(rules), 4)
+        for rule in rules:
+            self.assertRegex(rule, r'^(iif|oif)name "(en|eth)\*" tcp flags & \(syn \| rst\) == syn ')
+            self.assertTrue(rule.endswith('tcp option maxseg size > 1240 tcp option maxseg size set 1240'), rule)
+        self.assertIn('hook prerouting', text)
+        self.assertIn('hook postrouting', text)
+        # Reloading replaces the table instead of adding a second copy of each rule.
+        self.assertIn('delete table inet wizard_mss', text)
+        image = (GUEST / 'build-image.sh').read_text()
+        self.assertRegex(image, r'wizard-voice wizard-net-mss; do')
+
     def test_overlay_programs_are_executable_in_git(self):
         # The full image build sets these itself (build-image.sh); keep the sources the same so nothing depends on it.
         for p in (GUEST / 'overlay/opt/wizard/bin').iterdir():
