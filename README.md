@@ -11,7 +11,7 @@ Try Wizard is a fork of [Try Omarchy](https://github.com/omacom/try-omarchy) (MI
 
 - **A Mac app window.** Opens windowed, resizable, remembers its size. Full screen is Ctrl-Cmd-F or the green button. Cmd-Q / Cmd-H / Cmd-M / Cmd-Tab behave like any Mac app.
 - **A Wizard inside.** Hermes Agent runs as a system service in an Arch Linux ARM guest, with Jan's Wizard UX in a frameless Chromium window. The Wizard has its own sudo, so it can install and run real Linux software.
-- **Onboarding in four steps:** name your Wizard, connect a brain (free starter brain with no login; Sign in with ChatGPT through the Mac's own browser; or an Anthropic / OpenRouter key), hear it reply, then a first chat where it installs `figlet` and draws its name.
+- **Onboarding in four steps:** name your Wizard, connect a brain (Sign in with ChatGPT through the Mac's own browser, or an Anthropic / OpenRouter key), hear it reply, then a first chat where it installs `figlet` and draws its name.
 - **It persists.** Quit and reopen: same Wizard, same chats, same installed packages. Updating the app keeps the Wizard's disk.
 
 ## Install (testers)

@@ -137,12 +137,25 @@ class PrivateFirstSetup(unittest.TestCase):
     def test_off_by_default_the_old_brains_run(self):
         service = FakeAgentService()
         (state_status, state), (status, _) = self.run_with(service, [
-            ("GET", "/api/state", None), ("POST", "/api/brain", {"kind": "free"})])
+            ("GET", "/api/state", None), ("POST", "/api/brain", {"kind": "apikey", "provider": "anthropic", "key": "sk-ant-" + "x" * 30})])
         self.assertEqual(state_status, 200)
         self.assertFalse(state["privateFirst"]["on"])
         self.assertEqual(status, 200)
-        self.assertEqual(self.brains, ["free"])
+        self.assertEqual(self.brains, ["apikey"])
         self.assertFalse(any(path == server.LOOK_FILE for _, path, _ in service.calls), "off never writes the Look file")
+
+    def test_start_free_is_gone_from_setup(self):
+        # try-wizard#208 (James, 30 Nov): setup no longer offers the Nous starter brain; the server refuses it
+        # in plain words and never runs the Nous free-tier mint, and the page has no Start free button.
+        [(status, body)] = self.run_with(FakeAgentService(), [("POST", "/api/brain", {"kind": "free"})])
+        self.assertEqual((status, body["error"]), (400, server.FREE_GONE))
+        self.assertEqual(self.brains, [])
+        self.assertNotIn("brain", json.loads((self.root / "setup.json").read_text()) if (self.root / "setup.json").exists() else {})
+        page = (SETUP / "static" / "index.html").read_text()
+        self.assertNotIn('data-kind="free"', page)
+        self.assertNotIn("Start free", page)
+        self.assertNotIn("kind: 'free'", page)
+        self.assertNotIn('"free"', (SETUP / "hermes_brain.py").read_text())
 
     def test_private_brain_refused_while_off(self):
         service = FakeAgentService()
@@ -153,7 +166,7 @@ class PrivateFirstSetup(unittest.TestCase):
     def test_older_agent_service_keeps_the_old_brains_even_when_asked(self):
         service = FakeAgentService(route=False)
         (_, state), (status, _) = self.run_with(service, [
-            ("POST", "/api/private-first", {"ask": True}), ("POST", "/api/brain", {"kind": "free"})])
+            ("POST", "/api/private-first", {"ask": True}), ("POST", "/api/brain", {"kind": "apikey", "provider": "anthropic", "key": "sk-ant-" + "x" * 30})])
         self.assertFalse(state["privateFirst"]["on"])
         self.assertFalse(state["privateFirst"]["supported"])
         self.assertEqual(status, 200)

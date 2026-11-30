@@ -9,9 +9,10 @@ Transcriber, and so on. The Mac window always opens this server first:
 * onboarding complete   -> redirect into the Wizard UX served by the wizard-shell app
 
 Brains (applied inside the hermes-agent engine container with stock Hermes code, see hermes_brain.py):
-* free   -> Hermes guest identity on the Nous free tier (zero login)
 * chatgpt-> Hermes' own OpenAI Codex device-code login; the sign-in page opens in the Mac's browser
 * apikey -> Anthropic or OpenRouter key saved to Hermes' .env
+Start free (the Nous free-tier starter brain) is no longer offered (try-wizard#208, James, 30 Nov 2026): WizardOS
+doesn't use Nous in its install path. An owner can still add Nous later in Wizard; setup answers `free` with FREE_GONE.
 
 Private first (try-wizard#134, wizard-os DECISIONS #115, spec/AGENTS.md section 10), off by default: on when the Mac
 asks for it (Mac apps before 0.8.11 open this page with `?private_first=1`; since try-wizard#171 the Mac doesn't),
@@ -719,6 +720,10 @@ async def get_portrait(_: web.Request) -> web.StreamResponse:
     return web.FileResponse(PORTRAIT_PATH, headers={"Cache-Control": "no-store"})
 
 
+FREE_GONE = ("Start free is no longer part of setup. Sign in with ChatGPT, or use a Claude (Anthropic) "
+             "or OpenRouter key.")
+
+
 async def post_brain(request: web.Request) -> web.Response:
     async with _codex_lifecycle:
         with _codex_lock:
@@ -733,18 +738,10 @@ async def _post_brain(request: web.Request) -> web.Response:
         return refused
     body = await request.json()
     kind = body.get("kind")
+    if kind == "free":
+        return json_error(FREE_GONE)
     try:
-        if kind == "free":
-            # Right after boot the network can take a few seconds; retry briefly before failing.
-            for attempt in range(6):
-                try:
-                    brain = await asyncio.to_thread(brain_exec, "free")
-                    break
-                except Exception:
-                    if attempt == 5:
-                        raise
-                    await asyncio.sleep(2.5)
-        elif kind == "apikey":
+        if kind == "apikey":
             brain = await asyncio.to_thread(brain_exec, "apikey",
                                             {"provider": str(body.get("provider", "")), "key": str(body.get("key", ""))})
         else:

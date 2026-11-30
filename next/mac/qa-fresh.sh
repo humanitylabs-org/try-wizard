@@ -1,9 +1,11 @@
 #!/bin/bash
 : "${WIZARD_WORK_ROOT:?set WIZARD_WORK_ROOT to a work disk}"
+: "${WIZARD_QA_ANTHROPIC_KEY:?set WIZARD_QA_ANTHROPIC_KEY: setup connects Claude with it (Start free is gone, try-wizard#208)}"
+export WIZARD_QA_ANTHROPIC_KEY
 # Fresh-install acceptance on a real Mac (Thales), WizardOS 0.2 stack:
 #   wipe WizardOS + prefs -> install Wizard.app from the DMG -> "On this Mac" -> "Keep files in ~/Wizard?" ->
 #   download WizardOS from a feed (local http server with the built image: the real download + SHA-256 path) ->
-#   WizardOS boots -> onboarding page in the window -> name + free brain + wake-up check -> first chat (opened through
+#   WizardOS boots -> onboarding page in the window -> name + Claude key + wake-up check -> first chat (opened through
 #   the wizard-shell app, as Wizard UX does) -> wait for the agent's reply. Prints every timing.
 #
 #   qa-fresh.sh <Wizard-x.dmg> <wizard-os-x.tar.xz> [evidence dir]     (env FEED_URL / FEED_DIR: see feed below)
@@ -83,10 +85,11 @@ grep -E "starting|ready|sharing" "$AS/logs/host.log" | tail -4
 sleep 1; snap 3-onboarding
 ls -la "$HOME/Wizard"
 
-echo "== onboarding: name, free brain, wake-up check, first chat"
+echo "== onboarding: name, Claude key, wake-up check, first chat"
 B=http://127.0.0.1:48030; J=(-H content-type:application/json)
 curl -s "${J[@]}" -XPOST $B/api/name -d '{"name":"Merlin"}' >/dev/null
-t=$(now); curl -s -m 200 "${J[@]}" -XPOST $B/api/brain -d '{"kind":"free"}' | python3 -c "import json,sys;d=json.load(sys.stdin);print('brain:',(d.get('brain') or {}).get('label'),d.get('error',''))"; echo "brain_s=$(since $t)"
+# Start free is gone from setup (try-wizard#208): connect Claude with a key from the env (stdin, never argv).
+t=$(now); python3 -c 'import json,os;print(json.dumps({"kind":"apikey","provider":"anthropic","key":os.environ["WIZARD_QA_ANTHROPIC_KEY"]}))' | curl -s -m 200 "${J[@]}" -XPOST $B/api/brain -d @- | python3 -c "import json,sys;d=json.load(sys.stdin);print('brain:',(d.get('brain') or {}).get('label'),d.get('error',''))"; echo "brain_s=$(since $t)"
 t=$(now); curl -s -m 300 -XPOST $B/api/verify | python3 -c "import json,sys;d=json.load(sys.stdin);print('wake-up reply:',d.get('reply') or d.get('error'))"; echo "verify_s=$(since $t)"
 TF=$(now); FIN=$(curl -s -m 60 -XPOST $B/api/finish); echo "finish: $FIN"
 SID=$(echo "$FIN" | python3 -c "import json,sys;print(json.load(sys.stdin).get('firstSessionId') or '')")
