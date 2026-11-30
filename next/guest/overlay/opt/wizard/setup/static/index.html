@@ -192,7 +192,7 @@ let pf = { on: false }
 async function api(path, opts = {}) {
   const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts })
   const data = await res.json().catch(() => ({}))
-  if (!res.ok) { const error = new Error(data.error || `Your Wizard could not do that (error ${res.status}). Try again.`); error.status = res.status; throw error }
+  if (!res.ok) { const error = new Error(data.error || `Your Wizard could not do that (error ${res.status}). Try again.`); error.status = res.status; error.data = data; throw error }
   return data
 }
 
@@ -379,6 +379,7 @@ async function verify() {
     $('#reply').textContent = data.reply; $('#reply').classList.remove('hidden')
     $('#next3').disabled = false
   } catch (err) {
+    if (err.data?.brainRejected) { brainRefused(err.message, err.data.brain); return }
     $('#orb3').className = 'orb'
     $('#err3').textContent = err.message
     $('#next3').textContent = 'Retry'; $('#next3').disabled = false
@@ -386,6 +387,21 @@ async function verify() {
   }
 }
 $('#next3').addEventListener('click', () => { if (!$('#next3').onclick) show(4) })
+
+// The provider refused the key or the sign-in (try-wizard#218): back to the brain step, with the same choice open
+// and the key box empty, so the owner pastes the right key. Never shown as the Wizard's first words.
+function brainRefused(message, brain) {
+  show(2)
+  if (brain?.kind === 'apikey' && !pf.on) {
+    const choice = $('.choice[data-kind="apikey"]')
+    if (choice && brainKind !== 'apikey') choice.click()
+    if (brain.provider && [...$('#provider').options].some((o) => o.value === brain.provider)) $('#provider').value = brain.provider
+    $('#key').value = ''
+    $('#next2').textContent = 'Connect'; $('#next2').disabled = false
+    $('#key').focus()
+  }
+  $('#err2').textContent = message
+}
 
 // 4. Phone: the shared phone-connect component (vendor/phone-connect.js, a copy of wizard-ux web/core/phone-connect.js,
 // the same one Settings › Phones & devices and the Setup app show). The Agent Service's phone setup is relayed by
