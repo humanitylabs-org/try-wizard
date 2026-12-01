@@ -139,7 +139,7 @@ class DownloadReservationContract(unittest.TestCase):
 
 
 class DownloadsFinishLikeABrowser(unittest.TestCase):
-    """try-wizard: Miguel, 1 Dec 2026 - chat files "don't download cleanly" in the Mac app, fine in the browser.
+    """try-wizard#224: Miguel, 1 Dec 2026 - chat files "don't download cleanly" in the Mac app, fine in the browser.
 
     The bytes and name were right (files.save), but every finished save pulled a Finder window in front of Wizard.
     A browser leaves you where you were and bounces the Dock's Downloads stack; the app now does the same.

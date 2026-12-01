@@ -487,8 +487,6 @@ enum HostControl {
 
 // MARK: - Native authority
 
-/// Origins are protocol + host + effective port, never a hostname allowlist.
-/// Authority comes from the selected backend, not navigation/redirect destinations.
 /// A finished download, told to macOS the way Safari and Chrome do: the Dock's Downloads stack bounces and the file
 /// is there in Downloads. Finder is never brought in front of Wizard, so saving a file the agent sent feels like the
 /// browser instead of yanking the owner out of the chat (Miguel, 1 Dec 2026: "download should work just as well as
@@ -500,6 +498,8 @@ enum WizardDownloadNotice {
     }
 }
 
+/// Origins are protocol + host + effective port, never a hostname allowlist.
+/// Authority comes from the selected backend, not navigation/redirect destinations.
 struct NativeOrigin: Hashable {
     let scheme: String
     let host: String
