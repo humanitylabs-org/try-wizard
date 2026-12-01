@@ -487,6 +487,17 @@ enum HostControl {
 
 // MARK: - Native authority
 
+/// A finished download, told to macOS the way Safari and Chrome do: the Dock's Downloads stack bounces and the file
+/// is there in Downloads. Finder is never brought in front of Wizard, so saving a file the agent sent feels like the
+/// browser instead of yanking the owner out of the chat (Miguel, 1 Dec 2026: "download should work just as well as
+/// they do on the browser"). The shell's own toast ("Saved to Downloads") says where it went.
+enum WizardDownloadNotice {
+    static let dockNotification = Notification.Name("com.apple.DownloadFileFinished")
+    static func finished(_ target: URL) {
+        DistributedNotificationCenter.default().post(name: dockNotification, object: target.resolvingSymlinksInPath().path)
+    }
+}
+
 /// Origins are protocol + host + effective port, never a hostname allowlist.
 /// Authority comes from the selected backend, not navigation/redirect destinations.
 struct NativeOrigin: Hashable {
@@ -1720,14 +1731,14 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     }
     private var downloadReveals = DownloadRevealBatch()
     private func queueDownloadReveal(_ target: URL) {
-        // One Finder activation per completion burst, without postponing the
-        // first reveal indefinitely when more downloads keep arriving.
+        // One announcement per completion burst, without postponing the
+        // first one indefinitely when more downloads keep arriving.
         guard downloadReveals.append(target) else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self else { return }
             let targets = self.downloadReveals.drain()
             guard !targets.isEmpty else { return }
-            NSWorkspace.shared.activateFileViewerSelecting(targets)
+            for target in targets { WizardDownloadNotice.finished(target) }
         }
     }
     /// Largest file the shell may hand over in one files.save (base64 characters, about 150 MB of file).

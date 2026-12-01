@@ -110,7 +110,7 @@ class DownloadReservationContract(unittest.TestCase):
         reveal = self.section("private func queueDownloadReveal", "func downloadDidFinish")
         self.contains(reveal, "guard downloadReveals.append(target) else { return }")
         self.contains(reveal, "DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in")
-        self.before(reveal, "let targets = self.downloadReveals.drain()", "activateFileViewerSelecting(targets)")
+        self.before(reveal, "let targets = self.downloadReveals.drain()", "WizardDownloadNotice.finished(target)")
         for fragment in ["struct DownloadRevealBatch", "let shouldSchedule = pending.isEmpty",
                          "pending.append(target)", "return shouldSchedule", "defer { pending.removeAll() }"]:
             self.contains(HELPER, fragment)
@@ -120,7 +120,7 @@ class DownloadReservationContract(unittest.TestCase):
                          '!response.canShowMIMEType || disposition.lowercased().hasPrefix("attachment")',
                          "navigationAction: WKNavigationAction, didBecome download: WKDownload",
                          "navigationResponse: WKNavigationResponse, didBecome download: WKDownload",
-                         "NSWorkspace.shared.activateFileViewerSelecting(targets)",
+                         "for target in targets { WizardDownloadNotice.finished(target) }",
                          "Couldn't download this file", ".downloadsDirectory, in: .userDomainMask",
                          'homeDirectoryForCurrentUser.appendingPathComponent("Downloads")']:
             self.contains(SOURCE, fragment)
@@ -136,6 +136,29 @@ class DownloadReservationContract(unittest.TestCase):
         for name in ["testRapidDuplicatesReserveBeforeBytesExistAndRelease", "testExistingFilesSuffixesAndExtensionlessNames",
                      "testFilenameStaysOneConfinedComponent", "testCaseAndCanonicalUnicodeReserveDistinctDestinations"]:
             self.contains(tests, name)
+
+
+class DownloadsFinishLikeABrowser(unittest.TestCase):
+    """try-wizard#224: Miguel, 1 Dec 2026 - chat files "don't download cleanly" in the Mac app, fine in the browser.
+
+    The bytes and name were right (files.save), but every finished save pulled a Finder window in front of Wizard.
+    A browser leaves you where you were and bounces the Dock's Downloads stack; the app now does the same.
+    """
+
+    def test_no_finder_window_is_brought_forward(self):
+        self.assertNotIn("activateFileViewerSelecting", SOURCE)
+
+    def test_dock_downloads_stack_is_told_like_safari_and_chrome(self):
+        self.assertIn("enum WizardDownloadNotice", SOURCE)
+        notice = SOURCE.split("enum WizardDownloadNotice", 1)[1].split("struct NativeOrigin", 1)[0]
+        self.assertIn('Notification.Name("com.apple.DownloadFileFinished")', notice)
+        self.assertIn("DistributedNotificationCenter.default().post(name: dockNotification, object: target.resolvingSymlinksInPath().path)", notice)
+
+    def test_page_saves_and_webkit_downloads_share_the_one_finish(self):
+        save = SOURCE.split("func saveFromPage(", 1)[1].split("func downloadDidFinish(", 1)[0]
+        self.assertLess(save.index('if let failure { reply(["status": "failed"'), save.index("queueDownloadReveal(target)"))
+        finish = SOURCE.split("func downloadDidFinish", 1)[1].split("didFailWithError", 1)[0]
+        self.assertIn("queueDownloadReveal(target)", finish)
 
 
 if __name__ == "__main__":
