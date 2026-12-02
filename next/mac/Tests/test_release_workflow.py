@@ -114,7 +114,7 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_publish_waits_for_the_upgrade_test(self):
         """try-wizard#129: nothing reaches the live feed before upgrade-test passed."""
         publish = jobs()['publish']
-        self.assertIn('needs: [build, sign, upgrade-test]', publish)
+        self.assertIn('needs: [build, sign, upgrade-test, launch-test]', publish)
         condition = publish.split('if: >-', 1)[1].split('runs-on:', 1)[0]
         self.assertIn("needs.upgrade-test.result == 'success'", condition)
         # No way around it: a skipped upgrade test never lets publish run.
@@ -123,6 +123,41 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs.sign.outputs.signed == 'true'", condition)
         self.assertNotIn('always()', condition)
         self.assertIn('needs: [build, publish]', jobs()['tag'])
+
+    def test_publish_waits_for_the_launch_test(self):
+        """try-wizard#241: a build that hangs or won't open on a fresh Mac is never published, so never promoted."""
+        publish = jobs()['publish']
+        condition = publish.split('if: >-', 1)[1].split('runs-on:', 1)[0]
+        self.assertIn("needs.launch-test.result == 'success'", condition)
+        test = jobs()['launch-test']
+        self.assertIn('needs: build', test)
+        self.assertIn('runs-on: macos-15', test)   # Apple silicon
+        self.assertNotIn('secrets.', test)
+        self.assertNotIn('environment:', test)
+        self.assertIn('next/mac/tools/launch-smoke.sh "$dmg" "$RUNNER_TEMP/launch-evidence"', test)
+        # Pull requests run it too (build runs in check mode); only the dmg_url run may skip the build.
+        self.assertIn("needs.build.result == 'success'", test)
+        self.assertIn("inputs.dmg_url != '' && needs.build.result == 'skipped'", test)
+        evidence = test.split('Upload the launch test', 1)[1]
+        self.assertIn('if: always()', evidence)
+        self.assertIn('mac-launch-test-evidence', evidence)
+        # The dmg_url input reaches the shell through env, never interpolated into the script, and only from our CDN.
+        self.assertIn('DMG_URL: ${{ inputs.dmg_url }}', test)
+        self.assertEqual(test.count('${{ inputs.dmg_url }}'), 1)
+        self.assertIn('^https://downloads\\.aiwizards\\.com/', test)
+        # A dmg_url run builds nothing, so nothing is signed or published.
+        self.assertIn("if: inputs.dmg_url == ''", jobs()['build'])
+
+    def test_launch_smoke_script(self):
+        script = (ROOT / 'next/mac/tools/launch-smoke.sh').read_text()
+        subprocess.run(['bash', '-n', str(ROOT / 'next/mac/tools/launch-smoke.sh')], check=True)
+        self.assertTrue(os.access(ROOT / 'next/mac/tools/launch-smoke.sh', os.X_OK))
+        for needle in ('com.apple.quarantine', 'sample "$pid" 10', "log show --last 5m", 'process CONTAINS "Wizard"',
+                       '/usr/bin/open "$DEST"', 'approved unquarantined', 'LAUNCH_WAIT:-60'):
+            self.assertIn(needle, script)
+        probe = (ROOT / 'next/mac/tools/launch-probe.swift').read_text()
+        self.assertIn('CGWindowListCopyWindowInfo', probe)
+        self.assertIn('CGSEventIsAppUnresponsive', probe)
 
     def test_tag_runs_after_a_publish_that_followed_a_skipped_upgrade_test(self):
         """try-wizard#195: an if without a status function gets an implicit success(), false after a skipped job."""

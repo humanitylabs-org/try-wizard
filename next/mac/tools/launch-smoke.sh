@@ -1,0 +1,260 @@
+#!/bin/bash
+# Fresh-Mac launch smoke test (try-wizard#241): does WizardOS open from its DMG on a clean Mac and stay responsive?
+#
+#   next/mac/tools/launch-smoke.sh <Wizard-x.y.z.dmg | https://...dmg> [evidence-dir]
+#
+# Like a person installing the public download: mount the DMG, copy WizardOS.app to /Applications, mark it downloaded
+# by a browser (com.apple.quarantine), approve it, launch it with `open` with no Wizard data and no app preferences,
+# and within LAUNCH_WAIT seconds (default 60) require, then hold for HOLD seconds (default 20):
+#   - the app's process is alive (and stays alive),
+#   - it has a normal on-screen window (CGWindowList, layer 0, at least 200x150),
+#   - its main thread answers: an Apple event sent by pid comes back (errAEEventNotHandled) within 5 s, and the window
+#     server does not flag it "not responding" (the flag behind Force Quit's "(Not Responding)").
+# It runs this twice, from a fresh state each time:
+#   approved       quarantine flags as after Privacy & Security > Open Anyway (user-approved bit 0x40; also
+#                  `spctl --add` where macOS still accepts it), Gatekeeper left as the machine has it
+#   unquarantined  quarantine attribute removed (`xattr -dr com.apple.quarantine`), the usual workaround
+#
+# The VM does not have to boot (GitHub's macOS runners have no nested virtualisation): a first-run screen, an error
+# overlay or a Host that can't start a VM all pass, as long as the window is up and the app's main thread answers.
+#
+# On failure it saves `sample <pid> 10` (app and Wizard Host), `log show --last 5m` for Wizard processes, a screenshot
+# and the probe timeline in the evidence dir, and exits 1. Exit 2 = the test itself could not run (bad DMG, no swiftc).
+#
+# Safety: it replaces /Applications/WizardOS.app and needs a Mac without Wizard data. On a Mac that has
+# ~/Library/Application Support/Wizard MVP or org.humanitylabs.wizard.mvp preferences it stops, unless
+# LAUNCH_SMOKE_MOVE_ASIDE=1, which moves both aside for the test and puts them back afterwards (quit WizardOS first).
+# Meant for CI runners and spare test Macs; see next/mac/DOWNLOADS.md "Launch test".
+set -uo pipefail
+
+DMG_IN=${1:?usage: launch-smoke.sh <dmg path or URL> [evidence dir]}
+EVIDENCE=${2:-$PWD/launch-smoke-evidence}
+LAUNCH_WAIT=${LAUNCH_WAIT:-60}
+HOLD=${HOLD:-20}
+PASSES=${PASSES:-approved unquarantined}
+BUNDLE_ID=org.humanitylabs.wizard.mvp
+HOST_ID=org.humanitylabs.wizard.mvp.host
+DEST=/Applications/WizardOS.app
+DATA="$HOME/Library/Application Support/Wizard MVP"
+HERE=$(cd "$(dirname "$0")" && pwd)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/launch-smoke.XXXXXX")
+SUMMARY=${GITHUB_STEP_SUMMARY:-/dev/null}
+mkdir -p "$EVIDENCE"
+EVIDENCE=$(cd "$EVIDENCE" && pwd)
+TIMELINE="$EVIDENCE/timeline.jsonl"
+: > "$TIMELINE"
+
+say() { printf '[launch-smoke %s] %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$EVIDENCE/launch-smoke.log" >&2; }
+die() { say "ERROR: $*"; exit 2; }
+SUDO=""; sudo -n true 2>/dev/null && SUDO="sudo -n"
+
+[[ "$(uname -s)" == Darwin ]] || die "macOS only"
+command -v xcrun >/dev/null || die "needs the Xcode command line tools (xcrun swiftc)"
+say "macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)) $(uname -m); Gatekeeper: $(spctl --status 2>&1)"
+
+# ---- the probe ------------------------------------------------------------------------------------------------------
+PROBE="$WORK/launch-probe"
+xcrun swiftc -O -o "$PROBE" "$HERE/launch-probe.swift" 2> "$EVIDENCE/probe-build.log" \
+  || { cat "$EVIDENCE/probe-build.log" >&2; die "couldn't compile launch-probe.swift"; }
+
+# ---- the DMG ----------------------------------------------------------------------------------------------------------
+if [[ "$DMG_IN" =~ ^https?:// ]]; then
+  DMG="$WORK/$(basename "${DMG_IN%%\?*}")"
+  say "downloading $DMG_IN"
+  curl -fsSL --retry 3 -o "$DMG" "$DMG_IN" || die "download failed: $DMG_IN"
+else
+  DMG=$DMG_IN
+fi
+[[ -f "$DMG" ]] || die "no DMG at $DMG"
+say "DMG $(basename "$DMG") sha256 $(shasum -a 256 "$DMG" | cut -d' ' -f1)"
+MNT="$WORK/mnt"; mkdir -p "$MNT"
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MNT" "$DMG" > /dev/null || die "couldn't mount the DMG"
+SRC=$(find "$MNT" -maxdepth 1 -name '*.app' -print -quit)
+[[ -d "$SRC" ]] || die "no .app in the DMG"
+VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SRC/Contents/Info.plist")
+BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$SRC/Contents/Info.plist")
+say "app $(basename "$SRC") $VERSION (build $BUILD)"
+
+# ---- a fresh Mac ------------------------------------------------------------------------------------------------------
+ASIDE=""
+PREFS_ASIDE=""
+restore() {
+  quit_all
+  hdiutil detach "$MNT" -force > /dev/null 2>&1 || true
+  if [[ -n "$ASIDE" ]]; then
+    rm -rf "$DATA"; mv "$ASIDE" "$DATA" && say "put your Wizard data back"
+  fi
+  if [[ -n "$PREFS_ASIDE" ]]; then
+    defaults import "$BUNDLE_ID" "$PREFS_ASIDE" && say "put your WizardOS preferences back"
+  fi
+  rm -rf "$WORK"
+}
+trap restore EXIT
+
+quit_all() { # every WizardOS and Wizard Host process, then the login item it may have registered
+  local pids
+  pids=$(pgrep -f '/WizardOS.app/Contents/MacOS/|/Wizard.app/Contents/MacOS/|Wizard Host' 2>/dev/null || true)
+  [[ -n "$pids" ]] && kill -9 $pids 2>/dev/null
+  sleep 1
+}
+
+if [[ -e "$DATA" ]] || defaults read "$BUNDLE_ID" > /dev/null 2>&1; then
+  [[ "${LAUNCH_SMOKE_MOVE_ASIDE:-}" == 1 ]] || die "this Mac has Wizard data or preferences; set LAUNCH_SMOKE_MOVE_ASIDE=1 to move them aside for the test"
+  pgrep -qf '/WizardOS.app/Contents/MacOS/' && die "quit WizardOS first"
+  if [[ -e "$DATA" ]]; then ASIDE="$DATA.launch-smoke-$$"; mv "$DATA" "$ASIDE" || die "couldn't move $DATA aside"; fi
+  if defaults read "$BUNDLE_ID" > /dev/null 2>&1; then
+    PREFS_ASIDE="$WORK/prefs.plist"; defaults export "$BUNDLE_ID" "$PREFS_ASIDE"
+  fi
+fi
+
+fresh() { # no app, no data, no preferences, nothing running
+  quit_all
+  rm -rf "$DATA" "$HOME/Library/Caches/$BUNDLE_ID" "$HOME/Library/WebKit/$BUNDLE_ID" "$HOME/Library/HTTPStorages/$BUNDLE_ID"
+  defaults delete "$BUNDLE_ID" > /dev/null 2>&1 || true
+  defaults delete "$HOST_ID" > /dev/null 2>&1 || true
+  if [[ -e "$DEST" ]]; then rm -rf "$DEST" 2>/dev/null || $SUDO rm -rf "$DEST" || die "couldn't remove $DEST"; fi
+}
+
+install_app() { # $1 pass: copy like a drag from the DMG, then mark it a browser download
+  local pass=$1 now uuid flags
+  ditto "$SRC" "$DEST" 2>/dev/null || $SUDO ditto "$SRC" "$DEST" || die "couldn't copy to $DEST"
+  [[ -w "$DEST" ]] || $SUDO chown -R "$(id -u):$(id -g)" "$DEST"
+  now=$(printf '%x' "$(date +%s)"); uuid=$(uuidgen)
+  # 0083 = quarantined download from a browser (Safari writes this); Gatekeeper checks it on first launch.
+  xattr -drs com.apple.quarantine "$DEST" 2>/dev/null
+  xattr -w com.apple.quarantine "0083;$now;Safari;$uuid" "$DEST"
+  case $pass in
+    approved)
+      # What Open Anyway leaves behind: the user-approved bit (0x40) in the quarantine flags. macOS 15 also records
+      # the approval in syspolicyd's own database, which only the Privacy & Security button writes; `spctl --add` was
+      # the scriptable way and newer macOS may refuse it (logged either way).
+      flags=$(printf '%04x' $(( 0x0083 | 0x40 )))
+      xattr -w com.apple.quarantine "$flags;$now;Safari;$uuid" "$DEST"
+      $SUDO spctl --add --label WizardOS-launch-smoke "$DEST" > "$EVIDENCE/$pass-spctl-add.log" 2>&1 \
+        && say "spctl --add accepted" || say "spctl --add not accepted: $(tr '\n' ' ' < "$EVIDENCE/$pass-spctl-add.log")"
+      ;;
+    unquarantined) xattr -dr com.apple.quarantine "$DEST" ;;
+    *) die "unknown pass $pass" ;;
+  esac
+  say "$pass: quarantine=$(xattr -p com.apple.quarantine "$DEST" 2>/dev/null || echo none)"
+  spctl --assess --type execute -vv "$DEST" > "$EVIDENCE/$pass-spctl-assess.log" 2>&1
+  say "$pass: Gatekeeper assessment: $(tr '\n' ' ' < "$EVIDENCE/$pass-spctl-assess.log")"
+}
+
+app_pid() { "$PROBE" status "$BUNDLE_ID" | /usr/bin/python3 -c 'import json,sys; a=json.load(sys.stdin)["apps"]; print(a[0]["pid"] if a else "")'; }
+
+collect() { # $1 pass $2 reason: what the builder needs to see why it hung
+  local pass=$1 pid host
+  pid=$(app_pid)
+  say "$pass FAILED: $2"
+  echo "$2" > "$EVIDENCE/$pass-FAILED.txt"
+  screencapture -x "$EVIDENCE/$pass-screen.png" 2>/dev/null || true
+  "$PROBE" onscreen > "$EVIDENCE/$pass-onscreen.json" 2>&1 || true
+  if [[ -n "$pid" ]]; then
+    say "sampling WizardOS pid $pid for 10 s"
+    sample "$pid" 10 -file "$EVIDENCE/$pass-sample-WizardOS.txt" > /dev/null 2>&1 \
+      || $SUDO sample "$pid" 10 -file "$EVIDENCE/$pass-sample-WizardOS.txt" > /dev/null 2>&1 || true
+  fi
+  for host in $(pgrep -f 'Wizard Host.app/Contents/MacOS/' 2>/dev/null); do
+    sample "$host" 5 -file "$EVIDENCE/$pass-sample-WizardHost-$host.txt" > /dev/null 2>&1 || true
+  done
+  ps -axo pid,ppid,stat,etime,%cpu,rss,command | grep -iE 'wizard|syspolicy|CoreServicesUIAgent|XprotectService' \
+    | grep -v grep > "$EVIDENCE/$pass-ps.txt" || true
+  $SUDO log show --last 5m --style compact --predicate 'process CONTAINS "Wizard"' > "$EVIDENCE/$pass-log-wizard.txt" 2>&1 \
+    || log show --last 5m --style compact --predicate 'process CONTAINS "Wizard"' > "$EVIDENCE/$pass-log-wizard.txt" 2>&1 || true
+  $SUDO log show --last 5m --style compact \
+    --predicate 'process == "syspolicyd" OR process == "CoreServicesUIAgent" OR subsystem == "com.apple.launchservices"' \
+    > "$EVIDENCE/$pass-log-gatekeeper.txt" 2>&1 || true
+  if [[ -f "$EVIDENCE/$pass-sample-WizardOS.txt" ]]; then
+    # The main thread's first frames, for the run summary.
+    awk '/^Call graph:/{on=1;next} on&&/Thread_/{n++} on&&n==1{print} n>1{exit}' "$EVIDENCE/$pass-sample-WizardOS.txt" \
+      | head -40 > "$EVIDENCE/$pass-main-thread.txt"
+  fi
+}
+
+run_pass() { # $1 pass; returns 0 on pass
+  local pass=$1 t0 now pid="" lastpid="" window=0 answered=0 hung=0 flagged=0 state ping status held_from=0
+  say "---- pass: $pass ----"
+  fresh
+  install_app "$pass"
+  t0=$(date +%s)
+  /usr/bin/open "$DEST" 2> "$EVIDENCE/$pass-open.log" || say "open returned $?: $(cat "$EVIDENCE/$pass-open.log")"
+  while :; do
+    now=$(( $(date +%s) - t0 ))
+    status=$("$PROBE" status "$BUNDLE_ID")
+    pid=$(/usr/bin/python3 -c 'import json,sys; a=json.loads(sys.argv[1])["apps"]; print(a[0]["pid"] if a else "")' "$status")
+    window=$(/usr/bin/python3 -c 'import json,sys; w=json.loads(sys.argv[1])["windows"]; print(sum(1 for x in w if x["layer"]==0 and x["width"]>=200 and x["height"]>=150 and x["alpha"]>0))' "$status")
+    flagged=$(/usr/bin/python3 -c 'import json,sys; u=json.loads(sys.argv[1])["unresponsive"]; print(1 if any(v is True for v in u.values()) else 0)' "$status")
+    ping='{"result":"none"}'
+    if [[ -n "$pid" ]]; then
+      [[ -n "$lastpid" && "$pid" != "$lastpid" ]] && say "$pass: app pid changed $lastpid -> $pid (relaunched)"
+      lastpid=$pid
+      "$PROBE" activate "$BUNDLE_ID" > /dev/null 2>&1   # gives the window server events the app has to answer
+      ping=$("$PROBE" ping "$pid" 5)
+    fi
+    state=$(/usr/bin/python3 -c 'import json,sys; print(json.loads(sys.argv[1])["result"])' "$ping")
+    printf '{"pass":"%s","t":%d,"pid":"%s","windows":%s,"flagged":%s,"ping":%s}\n' \
+      "$pass" "$now" "$pid" "$window" "$flagged" "$ping" >> "$TIMELINE"
+    if [[ "$state" == timeout || "$flagged" == 1 ]]; then hung=$((hung + 1)); else hung=0; fi
+    [[ "$state" == answered ]] && answered=1
+
+    if [[ -n "$pid" && $hung -ge 2 ]]; then
+      collect "$pass" "WizardOS (pid $pid) is not responding ${now}s after launch (Apple event timed out or window server flags it unresponsive, twice in a row)"
+      return 1
+    fi
+    if [[ -n "$pid" && "$window" -ge 1 && $hung -eq 0 && ( $answered -eq 1 || "$state" != error ) ]]; then
+      (( held_from == 0 )) && { held_from=$now; say "$pass: up at ${now}s (pid $pid, window on screen, main thread: $state); holding ${HOLD}s"; }
+      if (( now - held_from >= HOLD )); then
+        if (( answered == 0 )); then
+          say "$pass: WARNING: the Apple event probe never got through ($state); responsiveness judged by the window-server flag only"
+        fi
+        say "$pass: PASS (alive, window on screen, responsive for ${HOLD}s)"
+        echo "| $pass | pass | up at $((held_from))s, held ${HOLD}s, main thread $state |" >> "$EVIDENCE/summary.md"
+        return 0
+      fi
+    elif (( held_from > 0 )) && [[ -z "$pid" ]]; then
+      collect "$pass" "WizardOS was up and then quit or crashed ${now}s after launch"
+      return 1
+    fi
+    if (( now >= LAUNCH_WAIT + HOLD )) || { (( held_from == 0 )) && (( now >= LAUNCH_WAIT )); }; then
+      if [[ -z "$pid" && -z "$lastpid" ]] && grep -q 'rejected' "$EVIDENCE/$pass-spctl-assess.log"; then
+        # Gatekeeper still refuses the copy: CI cannot press Open Anyway, so this pass proves nothing either way.
+        collect "$pass" "Gatekeeper blocked the launch (CI cannot press Open Anyway); inconclusive, not counted"
+        return 3
+      elif [[ -z "$pid" ]]; then
+        collect "$pass" "WizardOS is not running ${now}s after open (crashed or quit; see the screenshot and gatekeeper log)"
+      elif [[ "$window" -lt 1 ]]; then
+        collect "$pass" "WizardOS (pid $pid) is running but has no window on screen ${now}s after launch (main thread: $state)"
+      else
+        collect "$pass" "WizardOS (pid $pid) did not stay up and responsive (main thread: $state)"
+      fi
+      return 1
+    fi
+    sleep 2
+  done
+}
+
+printf '| pass | result | detail |\n|---|---|---|\n' > "$EVIDENCE/summary.md"
+failed=0; passed=0
+for pass in $PASSES; do
+  run_pass "$pass"; rc=$?
+  case $rc in
+    0) passed=$((passed + 1)) ;;
+    3) echo "| $pass | inconclusive | $(cat "$EVIDENCE/$pass-FAILED.txt") |" >> "$EVIDENCE/summary.md"
+       rm -f "$EVIDENCE/$pass-FAILED.txt" ;;
+    *) failed=1; echo "| $pass | **FAIL** | $(cat "$EVIDENCE/$pass-FAILED.txt") |" >> "$EVIDENCE/summary.md" ;;
+  esac
+  quit_all
+done
+(( passed > 0 || failed > 0 )) || { failed=1; echo "| all | **FAIL** | no pass could launch the app |" >> "$EVIDENCE/summary.md"; }
+fresh
+
+{
+  echo "### Launch test: WizardOS $VERSION (build $BUILD) on macOS $(sw_vers -productVersion) $(uname -m)"
+  cat "$EVIDENCE/summary.md"
+  for f in "$EVIDENCE"/*-main-thread.txt; do
+    [[ -s "$f" ]] || continue
+    echo; echo "Main thread while hung ($(basename "$f" -main-thread.txt)):"; echo '```'; head -25 "$f"; echo '```'
+  done
+} | tee -a "$SUMMARY" >&2
+exit $failed
