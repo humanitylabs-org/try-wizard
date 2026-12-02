@@ -136,8 +136,15 @@ enum WizardShared {
     static var localHealthURL: URL { URL(string: "http://127.0.0.1:\(setupPort)/healthz")! }
     static var localUXHealthURL: URL { URL(string: "http://127.0.0.1:\(uxPort)/wizard/health")! }
 
-    /// Ready = the front door AND the Wizard UX server both answer.
+    /// Whose Wizard answers on this Mac's Wizard ports, from this user's host-status.json (try-wizard#234).
+    static var loopbackAccess: WizardLoopback.Access {
+        WizardLoopback.access(status: WizardUpdate.json(statusFile), alive: { kill($0, 0) == 0 })
+    }
+
+    /// Ready = this user's own Host holds the Wizard ports (another macOS user's Wizard may answer on them,
+    /// try-wizard#234) AND the front door AND the Wizard UX server both answer.
     static func probeReady(_ done: @escaping (Bool) -> Void) {
+        guard loopbackAccess == .ours else { done(false); return }
         func check(_ url: URL, _ next: @escaping (Bool) -> Void) {
             var req = URLRequest(url: url); req.timeoutInterval = 1
             req.cachePolicy = .reloadIgnoringLocalCacheData

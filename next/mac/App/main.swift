@@ -1533,6 +1533,12 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             if let error = Self.hostStartError(since: started) {
                 failed = true
                 if Self.isFolderBlocked(error) { self.showFolderBlocked(); return }
+                if WizardLoopback.isTaken(error) {
+                    // Another macOS user's Wizard holds this Mac's Wizard ports: never show theirs (try-wizard#234).
+                    self.showOverlay("\(WizardOSName.text) is open for another user", error, spinning: false,
+                                     actions: [("Try Again", #selector(self.retry)), ("Quit Wizard", #selector(self.quitWizard))])
+                    return
+                }
                 self.showOverlay("\(WizardOSName.text) didn't start", error, spinning: false,
                                  actions: [("Try again", #selector(self.retry)), ("Back", #selector(self.backToChooser))])
                 return
@@ -1616,7 +1622,11 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         // WizardOS on this Mac may still be bringing a service up: retry quietly before showing an error.
         if Store.active?.kind == .thisMac, localRetries < 12 {
             localRetries += 1
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.load(WizardPrivateFirstSetup.setupURL) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                // This user's Host lost the Wizard ports to another macOS user's Wizard (try-wizard#234): never reload
+                // what answers there, go through the normal start (it says so) instead.
+                if case .taken = WizardShared.loopbackAccess { self?.connectLocal() } else { self?.load(WizardPrivateFirstSetup.setupURL) }
+            }
             return
         }
         localRetries = 0
@@ -2228,6 +2238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
               let s = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let state = s["state"] as? String else {
             return "\(WizardOSName.text) on this Mac"
         }
+        if s["loopback"] as? String == WizardLoopback.taken, state == "error" { return "\(WizardOSName.text) is running for another user on this Mac" }
         switch state {
         case "running": return "Wizard is running on this Mac"
         case "starting": return "\(WizardOSName.text) is starting…"
