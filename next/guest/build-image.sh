@@ -107,7 +107,7 @@ fi
 
 if [ "$STEP" = all ] || [ "$STEP" = pack ]; then
 echo "== 3. shrink, manifest, compress"
-cp "$HERE/check-image.sh" "$WORK/g/"
+cp "$HERE/check-image.sh" "$HERE/punch-zero-holes.sh" "$WORK/g/"
 docker run --rm --privileged -v "$WORK:/w" debian:trixie bash -euc '
 apt-get update -qq >/dev/null && apt-get install -y -qq e2fsprogs zerofree >/dev/null
 # The provisioned disk must come back clean: any repair here means writes were lost in the VM.
@@ -133,6 +133,8 @@ apt-get install -y -qq python3 >/dev/null
 bash /w/g/check-image.sh /w/rootfs.img
 FREE=$(dumpe2fs -h /w/rootfs.img 2>/dev/null | sed -n "s/^Free blocks: *//p")
 echo $(( (NEW - FREE) * BS )) > /w/used-bytes
+# The zeroed free space must become holes, or the Mac unpacks every zero (see punch-zero-holes.sh).
+bash /w/g/punch-zero-holes.sh /w/rootfs.img $(( (NEW - FREE) * BS ))
 echo "rootfs $(( NEW * BS / 1048576 )) MiB, used $(( (NEW - FREE) * BS / 1048576 )) MiB"
 '
 cp "$WORK/provision.json" "$OUT/provision-$VER.json"
@@ -160,7 +162,7 @@ json.dump(m, open("manifest.json", "w"), indent=2); print(json.dumps({k: m[k] fo
 PY
 echo "compress"; s=$(t)
 rm -f "$OUT/wizard-os-$VER.tar.xz"
-# GNU tar with sparse entries: the free space of rootfs.img (zeroed above) becomes holes, so the Mac's tar
+# GNU tar with sparse entries: the free space of rootfs.img (punched into holes above) stays holes, so the Mac's tar
 # (libarchive) writes only the used blocks when it unpacks. That roughly halves the disk needed to install.
 docker run --rm -v "$WORK:/w:ro" debian:trixie tar -C /w --sparse --hole-detection=raw -cf - manifest.json boot rootfs.img \
   | xz -T0 -6 > "$OUT/wizard-os-$VER.tar.xz"
