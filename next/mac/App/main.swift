@@ -302,11 +302,15 @@ final class OSInstaller: NSObject {
         }.resume()
     }
 
-    /// The streaming tar that unpacks into the staging folder.
+    /// The streaming tar that unpacks into the staging folder. `-S` writes runs of zero blocks as holes: the 0.4.0
+    /// factory archive stores ~10.6 GiB of zeros as data, which without it took ~16 GB on the Mac instead of ~5.2 GB
+    /// (try-wizard#231). The bytes read back the same, so the manifest hashes still match.
+    static let tarArguments = ["-xJSf", "-", "-C"]
+
     private func startTar() throws {
         let staging = try Self.freshStaging()
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        p.arguments = ["-xJf", "-", "-C", staging.path]
+        p.arguments = Self.tarArguments + [staging.path]
         let input = Pipe(), err = Pipe()
         p.standardInput = input; p.standardOutput = FileHandle.nullDevice; p.standardError = err
         do { try p.run() } catch { try? FileManager.default.removeItem(at: staging); throw error }
