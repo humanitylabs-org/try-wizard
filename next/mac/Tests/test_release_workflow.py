@@ -346,6 +346,100 @@ class ReleaseLanes(unittest.TestCase):
                                   capture_output=True, text=True, check=True)
             self.assertEqual(done.stdout, '0.8.16 327\n')
 
+    def pick_module(self):
+        spec = importlib.util.spec_from_file_location('pick', ROOT / 'next/mac/tools/release-train-pick.py')
+        pick = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pick)
+        return pick
+
+    def test_hotfix_lane_promotes_at_24h_and_fails_closed(self):
+        pick = self.pick_module()
+        from datetime import datetime, timedelta, timezone
+        now = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+
+        def rel(version, build, age, pre=True):
+            return dict(tag_name=f'v{version}', name=f'WizardOS {version} for Mac (build {build})', prerelease=pre,
+                        draft=False, published_at=(now - timedelta(hours=age)).isoformat())
+        rels = [rel('0.8.28', 339, 100, pre=False), rel('0.8.29', 340, 30), rel('0.8.30', 341, 25), rel('0.8.31', 342, 2)]
+        self.assertEqual(pick.HOTFIX_HOURS, 24)
+        asked = []
+
+        def hot(versions):
+            return lambda v: (asked.append(v) or (v in versions), 'test')
+        self.assertEqual(pick.pick(rels, 339, now, hotfix=hot({'0.8.30'}))[0], ('0.8.30', 341))
+        self.assertNotIn('0.8.31', asked, 'a build younger than 24h is never a hotfix candidate')
+        self.assertEqual(pick.pick(rels, 339, now, hotfix=hot({'0.8.29'}))[0], ('0.8.29', 340))
+        found, why = pick.pick(rels, 339, now, hotfix=hot(set()))
+        self.assertIsNone(found)
+        self.assertIn('WAITING', why)
+        self.assertIsNone(pick.pick(rels, 339, now)[0], 'no hotfix check: the 72h rule')
+
+        # Detection over the API: commits -> merged PRs -> referenced/closing issues -> hotfix label.
+        repo = 'humanitylabs-org/try-wizard'
+
+        def api_for(labels, fail=None):
+            def api(*args):
+                path = args[0]
+                if fail and fail in path:
+                    raise RuntimeError('HTTP 502')
+                if path.startswith(f'repos/{repo}/compare/'):
+                    return dict(status='ahead', total_commits=1, commits=[dict(sha='abc', commit=dict(message='x'))])
+                if path.endswith('/commits/abc/pulls'):
+                    return [dict(number=233, merged_at='2026-12-02T07:00:00Z', title='Fix (Refs humanitylabs-org/try-wizard#227)',
+                                 body='', base=dict(repo=dict(full_name=repo)))]
+                if path == 'graphql':
+                    return {'data': {'repository': {'pullRequest': {'closingIssuesReferences': {'nodes': [
+                        dict(number=231, repository=dict(nameWithOwner=repo))]}}}}}
+                if path.startswith(f'repos/{repo}/issues/'):
+                    return dict(labels=[dict(name=n) for n in labels.get(int(path.rsplit('/', 1)[1]), [])])
+                raise AssertionError(path)
+            return api
+        self.assertTrue(pick.hotfix_in_range(repo, 'v0.8.28', 'v0.8.30', api_for({227: ['bug', 'hotfix']}))[0])
+        self.assertTrue(pick.hotfix_in_range(repo, 'v0.8.28', 'v0.8.30', api_for({231: ['hotfix']}))[0], 'closing link')
+        self.assertFalse(pick.hotfix_in_range(repo, 'v0.8.28', 'v0.8.30', api_for({227: ['bug']}))[0])
+        check = pick.hotfix_checker(repo, rels, 339, api_for({227: ['hotfix']}, fail='/pulls'))
+        yes, why = check('0.8.30')
+        self.assertFalse(yes, 'an API error is never a hotfix')
+        self.assertIn('72h rule applies', why)
+        self.assertFalse(pick.hotfix_checker(repo, rels, 338, api_for({227: ['hotfix']}))('0.8.30')[0], 'unknown live tag')
+        self.assertEqual(pick.issue_refs('Refs #1, #2 and fixes humanitylabs-org/wizard-os#9 closes '
+                                         'https://github.com/humanitylabs-org/try-wizard/issues/7', repo), {1, 2, 7})
+
+    def test_admin_lane_promotes_a_chosen_build_now(self):
+        pick = self.pick_module()
+        rels = [dict(tag_name='v0.8.28', name='WizardOS 0.8.28 for Mac (build 339)', prerelease=False),
+                dict(tag_name='v0.8.29', name='WizardOS 0.8.29 for Mac (build 340)', prerelease=True,
+                     published_at='2026-12-02T07:26:20Z'),
+                dict(tag_name='v0.8.30', name='WizardOS 0.8.30 for Mac (build 341)', prerelease=True, published_at=None)]
+        self.assertEqual(pick.pick_explicit(rels, 339, 340)[0], ('0.8.29', 340))
+        self.assertEqual(pick.pick_explicit(rels, 339, 341)[0], ('0.8.30', 341))
+        self.assertEqual(pick.pick_explicit(rels, 339, 339)[::2], (None, False))
+        self.assertTrue(pick.pick_explicit(rels, 339, 338)[2], 'never below the live build')
+        self.assertTrue(pick.pick_explicit(rels, 339, 999)[2], 'only a real tester build')
+        with tempfile.TemporaryDirectory(prefix='try-wizard-232-') as tmp:
+            Path(tmp, 'r.json').write_text(json.dumps(rels))
+            run = lambda *a: subprocess.run(['python3', str(ROOT / 'next/mac/tools/release-train-pick.py'),
+                                             str(Path(tmp, 'r.json')), '339', *a], capture_output=True, text=True)
+            done = run('--build', '340')
+            self.assertEqual((done.returncode, done.stdout), (0, '0.8.29 340\n'))
+            self.assertEqual(run('--build', '338').returncode, 2)
+            self.assertEqual(run('--build', 'x').returncode, 2)
+
+    def test_promote_workflow_lanes(self):
+        text = PROMOTE.read_text()
+        read = promote_jobs()['read']
+        self.assertIn('inputs:\n      build:', text)
+        self.assertIn('CHOSEN: ${{ inputs.build }}', read)
+        self.assertIn('--hotfix-repo "$GITHUB_REPOSITORY"', read)
+        self.assertIn('lane=(--build "$CHOSEN")', read)
+        self.assertIn('collaborators/$GITHUB_ACTOR/permission', read)
+        self.assertIn('[[ "$perm" == admin ]]', read)
+        self.assertNotIn('pull_request_target', text)
+        # Blockers and failing checks hold every lane, before the outputs that start the promotion.
+        out = read.index('>> "$GITHUB_OUTPUT"')
+        self.assertLess(read.index('check-runs'), out)
+        self.assertLess(read.index('collaborators/'), read.index('release-train-pick.py'))
+
     def test_promote_workflow(self):
         text = PROMOTE.read_text()
         self.assertIn("    - cron: '47 */6 * * *'\n", text)

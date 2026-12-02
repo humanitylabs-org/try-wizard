@@ -72,6 +72,16 @@ landing page to `mac/index.html` and its signed feed to `mac/appcast.xml` (last)
 rebuild and no new signature: the public feed points at the very archive testers ran, under `mac-beta/<build>/`. It
 finally marks the GitHub release latest. To stop a tester build reaching everyone, open (or label) any org issue
 `release-blocker`.
+
+Two faster lanes, both still above the live build, held by `release-blocker` and by any failing or unfinished check on
+the tagged commit, and verified by the same promote job (feed, signatures, public DMG and archive):
+
+- **Hotfix lane** (Miguel's hotfix policy): a tester build is due after **24 hours** instead of 72 when the commits
+  between the live public build's tag and its tag include a merged PR that references (Refs/Fixes/Closes/Resolves in
+  its title, body or merged commit, or GitHub's closing-issue link) a try-wizard issue labelled `hotfix`. Any GitHub API
+  error fails closed: the build waits for the 72h rule.
+- **Admin lane** (try-wizard#232): Actions → Mac promote → Run workflow on `main` with **build** set to a tester build
+  number promotes exactly that build now, skipping the soak. Only a repository admin may; anyone else is refused.
 The temporary R2 credentials in `mac-publish` must include the `mac-beta/` prefix.
 
 "Run workflow" on `main` runs the same pipeline as a dry run by default: it publishes to `mac-dryrun/` only and never

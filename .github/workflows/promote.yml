@@ -4,14 +4,21 @@ name: Mac promote
 # 21 Nov 2026). Every 6 hours it takes the newest tester build (GitHub prerelease "WizardOS <version> for Mac (build
 # <build>)") published 72h or more ago whose build is above the live mac/appcast.xml, the same soak as WizardOS For
 # everyone, and holds while any issue labelled release-blocker is open in the org (next/mac/tools/release-train-pick.py).
+# Two faster lanes, both still above the live build, held by release-blocker and verified by the same promote job:
+#  - Hotfix lane (Miguel's hotfix policy): a tester build is due after 24h instead of 72h when the commits between the
+#    live public build's tag and its tag include a merged PR that references (Refs/Fixes/Closes, or GitHub's
+#    closing-issue link) an issue in this repository labelled hotfix. Any GitHub API error fails closed: 72h rule.
+#  - Admin lane (try-wizard#232): "Run workflow" with the input build = <tester build number> promotes exactly that
+#    tester build now, skipping the soak. Only a repository admin may; anyone else is refused.
 # It copies that build's signed feed from downloads.aiwizards.com/mac-beta/<build>/appcast.xml to mac/appcast.xml, the
 # feed every installed app reads, and its landing page to mac/index.html. The same bytes, no rebuild and no new
 # signature: the feed already names the archive under mac-beta/<build>/, and both signatures were made by release.yml's
 # sign job.
 #
 # Jobs:
-#  1. read     no secrets: picks the build (public feed, GitHub releases, release-blocker search) and reads the app's
-#              Sparkle public key from main. Nothing due: the run ends here and says why.
+#  1. read     no secrets: picks the build (public feed, GitHub releases, hotfix labels on the PRs' issues,
+#              release-blocker search, the actor's permission for an explicit build) and reads the app's Sparkle public
+#              key from main. Nothing due: the run ends here and says why.
 #  2. promote  environment mac-publish (main only), the same temporary R2 credentials as release.yml's publish job.
 #              No checkout, no project code. Checks the tester feed names exactly this version and build, that its
 #              archive and DMG are public, that the feed and archive signatures verify against the app's public key,
@@ -20,11 +27,18 @@ name: Mac promote
 #  3. release  flips the GitHub release v<version> from prerelease to latest.
 #
 # On for everyone (wizard-os#720 approved; no repository variable).
-# "Run workflow" on main promotes right away when a build is due, or repeats a promotion that stopped half way.
+# "Run workflow" on main with build empty promotes right away when a build is due (72h, or 24h for a hotfix), or
+# repeats a promotion that stopped half way; with build set it promotes that tester build now (admins only).
 on:
   schedule:
     - cron: '47 */6 * * *'
   workflow_dispatch:
+    inputs:
+      build:
+        description: 'Tester build number to make public now, skipping the soak (admins only). Empty: the usual train.'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -43,10 +57,12 @@ jobs:
     name: Pick the soaked tester build
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       issues: read
+      pull-requests: read
+      checks: read
     outputs:
       version: ${{ steps.pick.outputs.version }}
       build: ${{ steps.pick.outputs.build }}
@@ -56,18 +72,36 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Newest tester build soaked 72h, no release-blocker open, and the app's Sparkle public key
+      - name: Newest tester build soaked 72h (24h for a hotfix) or an admin's chosen build, no release-blocker open, and the app's Sparkle public key
         id: pick
         env:
           GH_TOKEN: ${{ github.token }}
+          CHOSEN: ${{ inputs.build }}
         run: |
           set -euo pipefail
+          CHOSEN=$(printf '%s' "${CHOSEN:-}" | tr -d '[:space:]')
+          if [[ -n "$CHOSEN" ]]; then
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$CHOSEN" =~ ^[1-9][0-9]*$ ]] || {
+              echo "::error::build must be a tester build number, e.g. 339 (got '$CHOSEN')"; exit 1; }
+            # Only a human admin skips the soak. Fails closed: an unreadable answer refuses.
+            perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$GITHUB_ACTOR/permission" --jq .permission || true)
+            [[ "$perm" == admin ]] || {
+              echo "::error::@$GITHUB_ACTOR is not a repository admin (permission '${perm:-unreadable}'): only an admin may promote a chosen build before its soak" \
+                | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          fi
           live=$(curl -fsS "$DOWNLOADS/mac/appcast.xml?train=$GITHUB_RUN_ID" \
             | grep -o '<sparkle:version>[0-9]*</sparkle:version>' | tr -dc '0-9\n' | sort -n | tail -1 || true)
           [[ "$live" =~ ^[0-9]+$ ]] || { echo "::error::could not read the live mac/appcast.xml build"; exit 1; }
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
-          picked=$(python3 next/mac/tools/release-train-pick.py "$RUNNER_TEMP/releases.json" "$live" 2> "$RUNNER_TEMP/why")
+          if [[ -n "$CHOSEN" ]]; then
+            lane=(--build "$CHOSEN")
+          else
+            lane=(--hotfix-repo "$GITHUB_REPOSITORY")
+          fi
+          rc=0
+          picked=$(python3 next/mac/tools/release-train-pick.py "$RUNNER_TEMP/releases.json" "$live" "${lane[@]}" 2> "$RUNNER_TEMP/why") || rc=$?
           echo "Public build $live. $(cat "$RUNNER_TEMP/why")" | tee -a "$GITHUB_STEP_SUMMARY"
+          (( rc == 0 )) || { echo "::error::$(cat "$RUNNER_TEMP/why")"; exit 1; }
           [[ -n "$picked" ]] || exit 0
           # Fails closed: an unreadable answer stops the promotion.
           held=$(gh api -X GET search/issues -f q="org:${GITHUB_REPOSITORY%%/*} label:release-blocker state:open is:issue" --jq .total_count)
@@ -75,10 +109,19 @@ jobs:
           if (( held > 0 )); then echo "HELD: $held open release-blocker issue(s)" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
           read -r version build <<< "$picked"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$build" =~ ^[1-9][0-9]*$ ]] || { echo "::error::bad pick $picked"; exit 1; }
+          [[ -z "$CHOSEN" || "$build" == "$CHOSEN" ]] || { echo "::error::picked $build, not the chosen $CHOSEN"; exit 1; }
+          # No failing checks on the tagged commit (CI, the release run's jobs). Fails closed: unreadable or unfinished stops it.
+          bad=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/v$version/check-runs?per_page=100" \
+            --jq '.check_runs[] | select(.status != "completed" or (.conclusion | IN("success", "neutral", "skipped") | not))
+                  | "\(.name): \(.conclusion // .status)"' | paste -sd ';' -) || { echo "::error::could not read the checks of v$version"; exit 1; }
+          [[ -z "$bad" ]] || { echo "HELD: v$version has failing or unfinished checks: $bad" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
           key=$(tr -d '[:space:]' < next/mac/release/sparkle-public-key.txt)
           [[ "$key" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "::error::bad Sparkle public key"; exit 1; }
           printf 'version=%s\nbuild=%s\nkey=%s\n' "$version" "$build" "$key" >> "$GITHUB_OUTPUT"
           echo "### Promote WizardOS $version (build $build) to mac/" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$CHOSEN" ]]; then
+            echo "Promoted early by @$GITHUB_ACTOR (skipped the 72h soak)" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   promote:
     name: Copy the tester feed to mac/ (mac-publish)
