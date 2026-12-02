@@ -56,6 +56,10 @@
     padding: 16px; border-radius: 12px; background: #0e0d16; border: 1px solid var(--line); margin: 10px 0 12px; user-select: all; }
   .note { color: var(--dim); font-size: 13px; line-height: 1.5; }
   .err { color: var(--err); font-size: 14px; margin-top: 14px; min-height: 1em; }
+  .actions .primary { margin-left: auto; }
+  .why { color: var(--dim); font-size: 13px; margin-top: 10px; text-align: center; }
+  .why summary { cursor: pointer; display: inline; }
+  .why p { margin: 8px 0 0; line-height: 1.5; overflow-wrap: anywhere; }
   .orb { width: 72px; height: 72px; border-radius: 50%; margin: 6px auto 22px;
     background: radial-gradient(circle at 35% 30%, #d1c4ff, #7b5cff 45%, #2a1d66 75%); box-shadow: 0 0 50px #7b5cff77; }
   .orb.busy { animation: breathe 1.6s ease-in-out infinite; }
@@ -155,7 +159,8 @@
     <p class="lead center" id="l3">Checking that its brain really answers.</p>
     <div class="bubble hidden" id="reply"></div>
     <div class="err center" id="err3"></div>
-    <div class="actions"><button class="ghost" data-back="2">Change brain</button><button class="primary" id="next3" disabled>Continue</button></div>
+    <details class="why hidden" id="why3"><summary>Details</summary><p id="why3Text"></p></details>
+    <div class="actions"><button class="ghost" id="back3" data-back="2">Change brain</button><button class="primary" id="next3" disabled>Continue</button></div>
   </section>
 
   <!-- 4. Phone -->
@@ -394,10 +399,13 @@ $('#next2').addEventListener('click', async () => {
 // 3. Verify
 async function verify() {
   $('#orb3').className = 'orb busy'; $('#reply').classList.add('hidden'); $('#err3').textContent = ''
+  $('#why3').classList.add('hidden'); $('#why3').open = false; $('#back3').classList.remove('hidden')
   $('#h3').innerHTML = `Waking ${state.name || 'your Wizard'}…`; $('#l3').textContent = 'Checking that its brain really answers.'
-  $('#next3').disabled = true
+  $('#next3').textContent = 'Continue'; $('#next3').onclick = null; $('#next3').disabled = true
+  // A ChatGPT plan without the default model makes setup try the next ones, a restart each (about a minute).
+  const slow = setTimeout(() => { $('#l3').textContent = 'Still checking. This can take a minute.' }, 15000)
   try {
-    const data = await api('/api/verify', { method: 'POST' })
+    const data = await api('/api/verify', { method: 'POST' }).finally(() => clearTimeout(slow))
     $('#orb3').className = 'orb ok'
     $('#h3').textContent = `${state.name || 'Your Wizard'} is awake`
     $('#l3').textContent = 'Its first words:'
@@ -406,9 +414,23 @@ async function verify() {
   } catch (err) {
     if (err.data?.brainRejected) { brainRefused(err.message, err.data.brain); return }
     $('#orb3').className = 'orb'
-    $('#err3').textContent = err.message
-    $('#next3').textContent = 'Retry'; $('#next3').disabled = false
-    $('#next3').onclick = () => { $('#next3').textContent = 'Continue'; $('#next3').onclick = null; verify() }
+    if (err.data?.detail) { $('#why3Text').textContent = err.data.detail; $('#why3').classList.remove('hidden') }
+    if (err.data?.planRefused) {
+      // Retrying can't help: the account's plan has no model to run. One way on: pick another brain.
+      $('#h3').textContent = `${state.name || 'Your Wizard'} needs another brain`
+      $('#l3').textContent = err.message
+      $('#back3').classList.add('hidden')
+      $('#next3').textContent = 'Choose another brain'; $('#next3').disabled = false
+      $('#next3').onclick = () => show(2)
+      return
+    }
+    if (err.data?.detail) {
+      // The brain gave a reason (rate limit, outage…): say it plainly, the provider's words stay under Details.
+      $('#h3').textContent = `${state.name || 'Your Wizard'} didn't answer`
+      $('#l3').textContent = 'Try again, or choose another brain.'
+    } else $('#err3').textContent = err.message
+    $('#next3').textContent = 'Try again'; $('#next3').disabled = false
+    $('#next3').onclick = () => verify()
   }
 }
 $('#next3').addEventListener('click', () => { if (!$('#next3').onclick) show(4) })
