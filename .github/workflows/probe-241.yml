@@ -12,7 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dmg: ['mac-beta/339/Wizard-0.8.28.dmg', 'mac/332/Wizard-0.8.21.dmg']
+        dmg: ['mac-beta/339/Wizard-0.8.28.dmg']
+        quarantine: ['yes', 'no']
     steps:
       - name: Install the public DMG like an owner (quarantined)
         run: |
@@ -24,7 +25,7 @@ jobs:
           sudo rm -rf /Applications/WizardOS.app
           ditto "$mnt/WizardOS.app" /Applications/WizardOS.app
           hdiutil detach "$mnt"
-          xattr -w com.apple.quarantine "0083;$(printf %x $(date +%s));Safari;" /Applications/WizardOS.app
+          [ "${{ matrix.quarantine }}" = no ] || xattr -w com.apple.quarantine "0083;$(printf %x $(date +%s));Safari;" /Applications/WizardOS.app
           xattr -l /Applications/WizardOS.app
           defaults delete org.humanitylabs.wizard.mvp 2>/dev/null || true
           rm -rf "$HOME/Library/Application Support/Wizard MVP"
@@ -33,11 +34,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ev"
           probe() {
             tag=$1
-            open /Applications/WizardOS.app || echo "open failed $?"
+            ( open /Applications/WizardOS.app; echo "open returned $?" ) &
             for i in $(seq 1 30); do sleep 1; pid=$(pgrep -x Wizard | head -1); [ -n "$pid" ] && break; done
             echo "pid=$pid"
             sleep 25
-            pgrep -lf Wizard || true
+            pgrep -lf Wizard || true; ps -o pid,stat,etime,command -p "$pid" 2>/dev/null || true
+            sudo spindump "$pid" 5 -file "$RUNNER_TEMP/ev/$tag-spindump.txt" >/dev/null 2>&1 || true
             screencapture -x "$RUNNER_TEMP/ev/$tag.png" || true
             if [ -n "$pid" ]; then
               sample "$pid" 3 -file "$RUNNER_TEMP/ev/$tag-sample.txt" >/dev/null 2>&1 || true
@@ -51,7 +53,6 @@ jobs:
             ls -la "$HOME/Library/Logs/DiagnosticReports" 2>&1 | tail -5 || true
           }
           probe fresh
-          osascript -e 'tell application id "org.humanitylabs.wizard.mvp" to quit' || true
           sleep 5; pkill -x Wizard || true; sleep 2
           echo "=== second launch: prefs kept (This Mac chosen), data folder wiped (like the issue) ==="
           defaults write org.humanitylabs.wizard.mvp backends -data "$(printf '[{"kind":"thisMac","name":"This Mac","url":"http://127.0.0.1:48030/"}]' | xxd -p | tr -d '\n')"
@@ -60,5 +61,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: probe-241-${{ strategy.job-index }}
+          name: probe-241-q${{ matrix.quarantine }}
           path: ${{ runner.temp }}/ev
