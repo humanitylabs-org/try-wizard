@@ -6,6 +6,8 @@
 #     order into one tar, checks each part's SHA-256 as it ends and the whole archive's SHA-256 at the end.
 #   - `background` lists what WizardOS fetches by itself after first launch (voice), so the app can say up front
 #     how much space Wizard will take in total. Override with BACKGROUND_JSON='[...]'.
+#   - Refuses an archive whose rootfs.img would unpack dense (free space stored as data) or whose installBytes is the
+#     full disk size: the app shows installBytes as the space Wizard takes, and the Mac writes what the archive stores.
 #
 #   split-release.sh <wizard-os-x.tar.xz> <out dir> [part MiB, default 240] [url prefix, default relative]
 set -euo pipefail
@@ -17,14 +19,14 @@ mkdir -p "$OUT"
 NAME=$(basename "$OS")
 VER=$(basename "$OS" .tar.xz | sed 's/^wizard-os-//')
 rm -f "$OUT/$NAME" "$OUT/$NAME".part*
-SIZE=$(stat -f %z "$OS" 2>/dev/null || stat -c %s "$OS")
+SIZE=$(stat -c %s "$OS" 2>/dev/null || stat -f %z "$OS")   # GNU stat -f means file system, so try -c first
 if [ "$SIZE" -le $(( MIB * 1024 * 1024 )) ]; then
   cp -c "$OS" "$OUT/$NAME" 2>/dev/null || cp "$OS" "$OUT/$NAME"
 else
   split -b "${MIB}m" -a 2 -d "$OS" "$OUT/$NAME.part"
 fi
 python3 - "$OS" "$OUT" "$NAME" "$VER" "$PREFIX" "$BACKGROUND_JSON" <<'PY'
-import hashlib, json, os, subprocess, sys, glob
+import hashlib, json, os, sys, glob
 src, out, name, ver, prefix, background = sys.argv[1:]
 def sha(p):
     h = hashlib.sha256()
@@ -32,7 +34,31 @@ def sha(p):
         for b in iter(lambda: f.read(8 << 20), b''): h.update(b)
     return h.hexdigest()
 whole = sha(src)
-manifest = json.loads(subprocess.run(["tar", "-xqOf", src, "manifest.json"], capture_output=True, check=True).stdout)
+# One streaming pass over the archive (portable: no bsdtar-only flags) reads the manifest and rootfs.img's header.
+# Refuse an archive whose rootfs.img would unpack as a dense disk. The Mac's tar writes every byte the archive
+# stores, so free space packed as data (zeros included: xz hides them in the download size) lands on the owner's
+# disk. The 0.4.0 base image did this: 16 GiB on every Mac, ~10 GiB of it zeros, and installBytes claimed it all.
+import tarfile
+manifest = None; stored = real = None
+with tarfile.open(src, "r|*") as t:
+    for m in t:
+        member = m.name[2:] if m.name.startswith("./") else m.name
+        if member == "manifest.json":
+            manifest = json.load(t.extractfile(m))
+        elif manifest is not None and member == manifest.get("rootfs", "rootfs.img"):
+            stored = sum(n for _, n in m.sparse) if m.sparse else m.size
+            real = int(m.pax_headers.get("GNU.sparse.realsize", m.size))
+            break
+if manifest is None or real is None:
+    raise SystemExit("the archive must hold manifest.json first, then the rootfs it names")
+install = manifest.get("installBytes") or 0
+print(f"rootfs.img {real / 2**30:.2f} GiB, stored {stored / 2**30:.2f} GiB, manifest installBytes {install / 2**30:.2f} GiB")
+if not install or install >= real:
+    raise SystemExit("manifest installBytes is the full rootfs size, not its used blocks: pack the image with "
+                     "next/guest/build-image.sh (used-bytes, punch-zero-holes.sh) instead")
+if stored > install + (256 << 20):
+    raise SystemExit("rootfs.img stores more than installBytes: its free space was packed as data, so the Mac would "
+                     "write it all; punch it into holes first (next/guest/punch-zero-holes.sh)")
 feed = {"version": ver, "sha256": whole, "bytes": os.path.getsize(src), "installBytes": manifest.get("installBytes"),
         "background": json.loads(background)}
 parts = sorted(glob.glob(os.path.join(out, name + '.part*')))
