@@ -87,17 +87,22 @@ enum WizardBindings {
 enum CapsLockRemap {
     static let capsLock: UInt64 = 0x700000039
     static let f18: UInt64 = 0x70000006D
+    /// hidutil talks to the HID event system, which a real keyboard, a keyboard tool or a slow Mac can keep busy.
+    /// It never runs on the main thread and never longer than this (try-wizard#241: a launch that waited on it
+    /// without limit froze the window as "not responding").
+    static let toolTimeout: TimeInterval = 3
+    static var tool = "/usr/bin/hidutil"
+    /// One queue, so an install and a remove never interleave.
+    private static let queue = DispatchQueue(label: "wizard.caps-lock-remap", qos: .utility)
     static var enabled: Bool {
         get { UserDefaults.standard.object(forKey: "wizardKeyEnabled") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "wizardKeyEnabled"); newValue ? install() : remove() }
+        set { UserDefaults.standard.set(newValue, forKey: "wizardKeyEnabled"); newValue ? installInBackground() : removeInBackground() }
     }
 
     private static func run(_ args: [String]) -> String {
-        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/hidutil"); p.arguments = args
-        let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
-        do { try p.run() } catch { return "" }
-        p.waitUntilExit()
-        return String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let r = WizardBoundedProcess.run(tool, args, timeout: toolTimeout)
+        if r.timedOut { NSLog("Wizard key: hidutil %@ didn't answer in %.0f s; stopped it", args.first ?? "", toolTimeout) }
+        return r.output
     }
 
     /// Current user mappings as (src, dst) pairs. hidutil prints a plist-ish dictionary list.
@@ -124,6 +129,7 @@ enum CapsLockRemap {
         _ = run(["property", "--set", "{\"UserKeyMapping\":[\(items.joined(separator: ","))]}"])
     }
 
+    /// Blocking (up to two hidutil calls). Callers on the main thread use the InBackground forms.
     static var active: Bool { mappings().contains { $0.0 == capsLock && $0.1 == f18 } }
 
     static func install() {
@@ -132,6 +138,15 @@ enum CapsLockRemap {
     }
 
     static func remove() { set(mappings().filter { !($0.0 == capsLock && $0.1 == f18) }) }
+
+    static func installInBackground() { queue.async { install() } }
+    static func removeInBackground() { queue.async { remove() } }
+    /// At quit: leave the keyboard as we found it, waiting at most a few seconds (never forever).
+    static func removeBeforeQuit() {
+        let done = DispatchSemaphore(value: 0)
+        queue.async { if active { remove() }; done.signal() }
+        _ = done.wait(timeout: .now() + toolTimeout * 3 + 1)
+    }
 }
 
 // MARK: - Wizard key chords (Carbon hot keys, no permissions)

@@ -2,75 +2,89 @@ name: probe-241 (temporary, removed before merge)
 on:
   pull_request:
     paths: ['.github/workflows/probe-241.yml', 'next/mac/**']
-  workflow_dispatch:
 permissions:
   contents: read
+env:
+  SPARKLE_VERSION: '2.10.0'
+  SPARKLE_SHA256: c2bf58aa8387266ac179357b1415d6f2635f044da8be41042af32425dae6da0c
 jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build this branch's DMG (ad-hoc, like a release)
+        env: {VER: 0.8.32, BUILD: '343', RELEASE_ID: '${{ github.sha }}', SIGN_IDENTITY: '-'}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/sparkle.tar.xz" "https://github.com/sparkle-project/Sparkle/releases/download/$SPARKLE_VERSION/Sparkle-$SPARKLE_VERSION.tar.xz"
+          echo "$SPARKLE_SHA256  $RUNNER_TEMP/sparkle.tar.xz" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/sparkle" && tar -xJf "$RUNNER_TEMP/sparkle.tar.xz" -C "$RUNNER_TEMP/sparkle"
+          export SPARKLE_DIR="$RUNNER_TEMP/sparkle"
+          SPARKLE_PUBLIC_KEY=$(tr -d '[:space:]' < next/mac/release/sparkle-public-key.txt)
+          export SPARKLE_PUBLIC_KEY SPARKLE_FEED="https://downloads.aiwizards.com/mac/appcast.xml"
+          python3 next/guest/build-code-payload.py --out "$RUNNER_TEMP/guest-update" --source-rev "$GITHUB_SHA"
+          export GUEST_UPDATE_PAYLOAD="$RUNNER_TEMP/guest-update"
+          next/mac/build.sh
+          cp next/mac/dist/Wizard-$VER.dmg "$RUNNER_TEMP/branch.dmg"
+      - uses: actions/upload-artifact@v4
+        with: {name: branch-dmg, path: '${{ runner.temp }}/branch.dmg'}
   launch:
+    needs: build
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        # How the app looks to macOS after Open Anyway: quarantine flags user-approved (0x40) and/or
-        # assessed (0x80), moved by Finder (no translocation) or not; plus an spctl allow rule.
-        os: ['macos-26', 'macos-15']
-        qtn: ['none', '01c1', '00c3', 'leftover']
-        exclude:
-          - {os: macos-15, qtn: none}
-          - {os: macos-15, qtn: '01c1'}
-          - {os: macos-15, qtn: '00c3'}
+        os: ['macos-15', 'macos-26']
+        app: ['branch', 'public']
+        state: ['approved', 'leftover']
     steps:
-      - name: Install the public DMG like an owner
+      - uses: actions/download-artifact@v4
+        if: matrix.app == 'branch'
+        with: {name: branch-dmg, path: '${{ runner.temp }}'}
+      - name: Install the DMG like an owner after Open Anyway
         run: |
           set -x
-          spctl --status || true
-          curl -fsSL -o "$RUNNER_TEMP/w.dmg" "https://downloads.aiwizards.com/mac-beta/339/Wizard-0.8.28.dmg"
-          mnt=$(mktemp -d); hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$RUNNER_TEMP/w.dmg"
+          sw_vers
+          if [ "${{ matrix.app }}" = public ]; then curl -fsSL -o "$RUNNER_TEMP/branch.dmg" "https://downloads.aiwizards.com/mac-beta/339/Wizard-0.8.28.dmg"; fi
+          mnt=$(mktemp -d); hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$RUNNER_TEMP/branch.dmg"
           sudo rm -rf /Applications/WizardOS.app
           ditto "$mnt/WizardOS.app" /Applications/WizardOS.app
           hdiutil detach "$mnt"
-          now=$(printf %x $(date +%s))
-          sw_vers
-          if [ "${{ matrix.qtn }}" = none ] || [ "${{ matrix.qtn }}" = leftover ]; then
-            xattr -d com.apple.quarantine /Applications/WizardOS.app 2>/dev/null || true
-          else
-            xattr -w com.apple.quarantine "${{ matrix.qtn }};$now;Safari;" /Applications/WizardOS.app
-          fi
-          xattr -l /Applications/WizardOS.app
+          xattr -w com.apple.quarantine "01c1;$(printf %x $(date +%s));Safari;" /Applications/WizardOS.app
           defaults delete org.humanitylabs.wizard.mvp 2>/dev/null || true
           rm -rf "$HOME/Library/Application Support/Wizard MVP"
-          if [ "${{ matrix.qtn }}" = leftover ]; then
-            # An owner who used WizardOS before and wiped only the app and its data folder: preferences stay.
+          if [ "${{ matrix.state }}" = leftover ]; then
             d=org.humanitylabs.wizard.mvp
             defaults write $d backends -data "$(printf '[{"kind":"thisMac","name":"This Mac","url":"http://127.0.0.1:48030/"}]' | xxd -p | tr -d '\n')"
             defaults write $d activeBackend -int 0
             defaults write $d VoiceKeys -bool true
-            defaults write $d wizardKeyEnabled -bool true
-            defaults write $d MeetingPrompts -bool true
             mkdir -p "$HOME/Wizard"
           fi
-      - name: First launch
+          defaults read /Applications/WizardOS.app/Contents/Info.plist CFBundleVersion
+      - name: Launch and watch the main thread
         run: |
           mkdir -p "$RUNNER_TEMP/ev"; ev="$RUNNER_TEMP/ev"
           ( open /Applications/WizardOS.app; echo "open returned $?" ) &
           for i in $(seq 1 30); do sleep 1; pid=$(pgrep -x Wizard | head -1); [ -n "$pid" ] && break; done
           echo "pid=$pid"
-          for t in 5 15 30 60; do
+          busy=0
+          for t in 3 10 30 60; do
             sleep $((t - ${prev:-0})); prev=$t
             screencapture -x "$ev/t$t.png" || true
-            [ -n "$pid" ] && sample "$pid" 2 -file "$ev/t$t-sample.txt" >/dev/null 2>&1
-            echo "--- t=$t"; grep -m1 "^Path:" "$ev/t$t-sample.txt" || true
-            awk '/main-thread|Main Thread/{f=1} f{print; n++} n>30{exit}' "$ev/t$t-sample.txt" | cut -c1-180
+            sample "$pid" 2 -file "$ev/t$t-sample.txt" >/dev/null 2>&1
+            idle=$(grep -c "__CFRunLoopServiceMachPort" "$ev/t$t-sample.txt" || true)
+            main=$(awk '/main-thread|Main Thread/{f=1} f&&/Wizard\)/{print; exit}' "$ev/t$t-sample.txt" | sed 's/^[ +!:|]*//' | cut -c1-120)
+            echo "t=$t main thread top Wizard frame: $main"
           done
-          ps -o pid,stat,etime,command -p "$pid" || true
-          pgrep -lf "Wizard" || true
-          log show --last 3m --style compact --predicate 'process == "Wizard" OR process == "Wizard Host" OR (process == "syspolicyd" AND eventMessage CONTAINS "Wizard")' > "$ev/log.txt" 2>&1 || true
-          grep -v "^$" "$ev/log.txt" | tail -40 | cut -c1-250
-          ls -la "$HOME/Library/Application Support/Wizard MVP" 2>&1 || true
-          ls "$HOME/Library/Logs/DiagnosticReports" 2>&1 | tail -5 || true
+          echo "hidutil left running: $(pgrep -x hidutil | wc -l)"
+          hidutil property --get UserKeyMapping || true
+          ls -la "$HOME/Library/Application Support/Wizard MVP/logs" 2>&1 || true
+          cat "$HOME/Library/Application Support/Wizard MVP/logs/app-hang.log" 2>/dev/null || echo "no app-hang.log"
+          log show --last 3m --style compact --predicate 'process == "Wizard"' 2>/dev/null | grep -i "Wizard key\|hang\|not answering" | head
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: probe-241-${{ matrix.os }}-${{ matrix.qtn }}
+          name: probe-241-${{ matrix.os }}-${{ matrix.app }}-${{ matrix.state }}
           path: ${{ runner.temp }}/ev
