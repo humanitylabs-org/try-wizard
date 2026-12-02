@@ -1103,8 +1103,28 @@ def wake_up_failure(state: dict[str, Any], text: str, detail: Any = None) -> web
         else:
             message = f"The brain refused the sign-in ({said}). Connect it again."
         return web.json_response({"error": message, "brainRejected": True, **public_state()}, status=502)
-    return web.json_response({"error": f"The brain didn't answer: {said or 'no reply'}. Try again, or change the brain.",
-                              **public_state()}, status=502)
+    name = str(state.get("name") or "Your Wizard")
+    # The provider's own words stay out of the sentence: the page shows them under Details.
+    return web.json_response({"error": f"{name} didn't answer. Try again, or choose another brain.",
+                              "detail": said or "no reply", **public_state()}, status=502)
+
+
+# The ChatGPT sign-in works but the account's plan doesn't include this model, e.g. a free account on Sol: "HTTP 400:
+# The 'gpt-6-sol' model is not supported when using Codex with a ChatGPT account." Another model on the same sign-in
+# often answers, so setup tries the next ones before giving up.
+_MODEL_UNAVAILABLE = re.compile(r"model is not supported|not supported when using codex|model[_ ]not[_ ]found|"
+                                r"does not have access to (?:the )?model|model \S+ (?:is not|isn't) available",
+                                re.IGNORECASE)
+MODEL_TRIES = 3   # other models to try on the same ChatGPT sign-in, each one costs a Hermes restart
+
+
+def plan_refused(state: dict[str, Any], said: str) -> web.Response:
+    """No ChatGPT model this account may use answered: stay on the wake-up step and send the owner back to the brain."""
+    name = str(state.get("name") or "your Wizard")
+    return web.json_response({
+        "error": f"Your ChatGPT account doesn't include a model {name} can use right now. Choose another brain, "
+                 "or sign in with a different ChatGPT account.",
+        "detail": said, "planRefused": True, **public_state()}, status=502)
 
 
 async def post_verify(_: web.Request) -> web.Response:
@@ -1120,6 +1140,22 @@ async def post_verify(_: web.Request) -> web.Response:
         target = found
     elif not await wait_hermes_ready(timeout=60):
         return json_error("Your Wizard's mind is still starting. Try again in a moment.", 503)
+    outcome = await wake_up_once(name, target)
+    if isinstance(outcome, web.Response):
+        return outcome
+    ok, text, detail = outcome
+    brain = state.get("brain") if isinstance(state.get("brain"), dict) else {}
+    said = _provider_said(text or (str(detail) if detail else ""))
+    if not ok and brain.get("kind") == "chatgpt" and _MODEL_UNAVAILABLE.search(said):
+        return await try_other_chatgpt_models(state, name, said)
+    if not ok:
+        return wake_up_failure(state, text, detail)
+    save_state(verified=True, verifyReply=text)
+    return web.json_response({"reply": text, **public_state()})
+
+
+async def wake_up_once(name: str, target: tuple[str, str] | None = None) -> tuple[bool, str, Any] | web.Response:
+    """One wake-up turn on a throwaway session: (answered, text, detail)."""
     status, session = await hermes("POST", "/api/sessions", {"source": "wizard-setup", "title": f"Wake-up check {secrets.token_hex(3)}"},
                                    timeout=30, target=target)
     session_id = _session_id(session)
@@ -1138,9 +1174,49 @@ async def post_verify(_: web.Request) -> web.Response:
     text = _reply_text(reply).strip()
     if status >= 300 or not text or _turn_failed(reply):
         detail = (reply.get("error") or status) if isinstance(reply, dict) else (str(reply)[:300] or status)
-        return wake_up_failure(state, text, detail)
-    save_state(verified=True, verifyReply=text)
-    return web.json_response({"reply": text, **public_state()})
+        return False, text, detail
+    return True, text, None
+
+
+async def try_other_chatgpt_models(state: dict[str, Any], name: str, said: str) -> web.Response:
+    """The plan doesn't include the default ChatGPT model: make the next models in Hermes' list the agent's model, one
+    at a time, and keep the first that answers. The owner only sees the Wizard wake up (or, if none answers, the plan
+    message), never the provider's refusal."""
+    brain = dict(state.get("brain") or {})
+    # A refused model's long-context twin (gpt-6-sol-900k next to gpt-6-sol) is refused too: skip it.
+    family = lambda m: re.sub(r"-\d+k$", "", m)
+    refused = {family(str(brain.get("model") or ""))}
+    try:
+        listed = (await asyncio.to_thread(brain_exec, "codexmodels")).get("models") or []
+    except Exception:
+        log_failure("Listing the ChatGPT models")
+        listed = []
+    tries = 0
+    for model in listed:
+        if not isinstance(model, str) or not model or family(model) in refused:
+            continue
+        if tries == MODEL_TRIES:
+            break
+        tries += 1
+        try:
+            await asyncio.to_thread(brain_exec, "usemodel", {"model": model})
+            await restart_hermes()
+        except Exception:
+            log_failure(f"Switching the ChatGPT model to {model}")
+            continue
+        outcome = await wake_up_once(name)
+        if isinstance(outcome, web.Response):
+            return outcome
+        ok, text, detail = outcome
+        if ok:
+            brain["model"] = model
+            save_state(brain=brain, verified=True, verifyReply=text)
+            return web.json_response({"reply": text, **public_state()})
+        said = _provider_said(text or (str(detail) if detail else "")) or said
+        refused.add(family(model))
+        if not _MODEL_UNAVAILABLE.search(said):
+            return wake_up_failure(load_state(), text, detail)
+    return plan_refused(state, said)
 
 
 # The owner's first message (shown in the Setup preview bubble too). The agent's `wizard-guide` system skill answers

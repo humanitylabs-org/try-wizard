@@ -5,6 +5,8 @@ Commands (one JSON object per output line):
   apikey          stdin {"provider": "anthropic"|"openrouter", "key": "..."}
   codex           ChatGPT device login: prints {"status":"waiting","userCode":...}, then {"status":"signed-in",...}
   soul            stdin {"name": "..."}: write SOUL.md
+  codexmodels     the ChatGPT (openai-codex) models Hermes knows, preferred first: {"models": [...]}
+  usemodel        stdin {"model": "..."}: make that ChatGPT model the agent's model (the sign-in stays)
 """
 import json
 import os
@@ -82,6 +84,29 @@ def codex():
                                            "label": "ChatGPT account"}})
 
 
+def codexmodels():
+    """Hermes' own ChatGPT model list for this sign-in (its catalog when it can reach it), preferred first."""
+    models = []
+    try:
+        from hermes_cli.codex_models import get_codex_model_ids
+        models = list(get_codex_model_ids())
+    except Exception:
+        pass
+    if not models:
+        from hermes_cli.models import _PROVIDER_MODELS
+        models = list(_PROVIDER_MODELS.get("openai-codex") or [])
+    say({"models": [m for m in models if isinstance(m, str) and m]})
+
+
+def usemodel():
+    model = str(json.loads(sys.stdin.read() or "{}").get("model", "")).strip()
+    if not model or len(model) > 120 or any(ch.isspace() for ch in model):
+        raise RuntimeError("Choose a ChatGPT model.")
+    from hermes_cli.auth_codex import _codex_base_url
+    set_model("openai-codex", _codex_base_url(), model)
+    say({"ok": True, "provider": "openai-codex", "model": model})
+
+
 def soul():
     name = " ".join(str(json.loads(sys.stdin.read() or "{}").get("name", "")).split())[:40] or "Wizard"
     from hermes_constants import get_hermes_home
@@ -108,7 +133,8 @@ def soul():
 
 if __name__ == "__main__":
     try:
-        {"apikey": apikey, "codex": codex, "soul": soul}[sys.argv[1]]()
+        {"apikey": apikey, "codex": codex, "soul": soul, "codexmodels": codexmodels,
+         "usemodel": usemodel}[sys.argv[1]]()
     except Exception as error:  # surfaced to the onboarding page
         say({"error": str(error) or error.__class__.__name__})
         sys.exit(1)

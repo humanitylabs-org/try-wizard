@@ -30,6 +30,17 @@ NEW_ENGINE_OK = {"object": "hermes.session.chat.completion", "status": "complete
 OLD_ENGINE_OK_NO_USAGE = {"object": "hermes.session.chat.completion", "session_id": "api_1",
                           "message": {"role": "assistant", "content": "Hello, I'm Merlin."},
                           "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}
+SOL_400_TEXT = ("ChatGPT or Codex Subscription rejected the request and retrying won't help. Pick another model with "
+                "/model, or check the details in `~/./logs/agent.log`.\n\nProvider said: HTTP 400: The 'gpt-6-sol' "
+                "model is not supported when using Codex with a ChatGPT account.")
+
+
+def plan_400(model):
+    return {"object": "hermes.session.chat.completion", "status": "failed", "session_id": "api_1",
+            "message": {"role": "assistant", "content": SOL_400_TEXT.replace("gpt-6-sol", model)},
+            "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}
+
+
 NEW_ENGINE_429 = {"object": "hermes.session.chat.completion", "status": "failed", "session_id": "api_1",
                   "message": {"role": "assistant", "content": "API call failed after 3 retries.\n\n"
                                                               "Provider said: HTTP 429: rate limited"},
@@ -80,7 +91,7 @@ class WakeUp(unittest.TestCase):
         if path == "/api/sessions":
             return 200, {"object": "hermes.session", "session": {"id": "api_1"}}
         if path.endswith("/chat"):
-            return 200, self.reply
+            return 200, (self.reply_for_model() if getattr(self, "reply_for_model", None) else self.reply)
         return 200, {}
 
     async def fake_shell(self, method, path, body=None, **_):
@@ -140,7 +151,10 @@ class WakeUp(unittest.TestCase):
         self.assertEqual(status, 502, data)
         self.assertFalse(data.get("brainRejected"))
         self.assertIn("didn't answer", data["error"])
-        self.assertIn("HTTP 429", data["error"])
+        # The provider's own words go under Details, not into the sentence.
+        self.assertNotIn("HTTP 429", data["error"])
+        self.assertIn("HTTP 429", data["detail"])
+        self.assertFalse(data.get("planRefused"))
         self.assertFalse(self.state()["verified"])
 
     def test_chatgpt_sign_in_refused_says_sign_in_again(self):
@@ -151,6 +165,75 @@ class WakeUp(unittest.TestCase):
         self.assertEqual(status, 502, data)
         self.assertTrue(data.get("brainRejected"))
         self.assertIn("Sign in with ChatGPT again", data["error"])
+
+    def chatgpt_plan(self, works):
+        """A free ChatGPT plan: the sign-in is fine, only the models in `works` answer."""
+        server.save_state(brain={"kind": "chatgpt", "provider": "openai-codex", "model": "gpt-6-sol",
+                                 "label": "ChatGPT account"})
+        self.model = "gpt-6-sol"
+        self.switches = []
+
+        def brain(command, payload=None, **_):
+            if command == "codexmodels":
+                return {"models": ["gpt-6-sol", "gpt-6-sol-900k", "gpt-6-luna", "gpt-6-luna-900k", "gpt-5.6-terra",
+                                   "gpt-5.6-luna", "gpt-5.6-mini"]}
+            if command == "usemodel":
+                self.model = payload["model"]; self.switches.append(self.model)
+                return {"ok": True}
+            return {}
+
+        async def restart():
+            self.calls.append(("restart", self.model))
+
+        def reply():
+            return NEW_ENGINE_OK if self.model in works else plan_400(self.model)
+
+        self.reply_for_model = reply
+        for p in (patch.object(server, "brain_exec", side_effect=brain),
+                  patch.object(server, "restart_hermes", side_effect=restart)):
+            p.start(); self.patches.append(p)
+
+    def test_a_chatgpt_plan_without_the_default_model_wakes_up_on_the_next_one(self):
+        self.chatgpt_plan(works={"gpt-6-luna"})
+        status, data = self.post("/api/verify")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["reply"], "Hello, I'm Merlin, glad to be awake.")
+        self.assertEqual(self.switches, ["gpt-6-luna"])
+        self.assertIn(("restart", "gpt-6-luna"), self.calls)
+        self.assertTrue(self.state()["verified"])
+        self.assertEqual(self.state()["brain"]["model"], "gpt-6-luna")
+
+    def test_a_chatgpt_plan_with_no_usable_model_asks_for_another_brain(self):
+        self.chatgpt_plan(works=set())
+        status, data = self.post("/api/verify")
+        self.assertEqual(status, 502, data)
+        self.assertTrue(data.get("planRefused"), data)
+        self.assertFalse(data.get("brainRejected"))
+        self.assertIn("doesn't include a model Merlin can use", data["error"])
+        self.assertNotIn("HTTP 400", data["error"])
+        self.assertIn("not supported when using Codex", data["detail"])
+        self.assertEqual(len(self.switches), server.MODEL_TRIES)
+        self.assertNotIn("gpt-6-sol", self.switches)
+        # A refused model's long-context twin is never tried.
+        self.assertEqual(self.switches, ["gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"])
+        self.assertFalse(self.state()["verified"])
+
+    def test_an_api_key_brain_never_switches_models(self):
+        self.chatgpt_plan(works=set())
+        server.save_state(brain={"kind": "apikey", "provider": "anthropic", "model": "claude", "label": "Anthropic key"})
+        status, data = self.post("/api/verify")
+        self.assertEqual(status, 502, data)
+        self.assertEqual(self.switches, [])
+        self.assertFalse(data.get("planRefused"))
+
+    def test_page_offers_only_choose_another_brain_when_the_plan_has_no_model(self):
+        page = (SERVER.parent / "static/index.html").read_text()
+        body = page.split("async function verify()", 1)[1].split("\n}\n", 1)[0]
+        plan = body.split("if (err.data?.planRefused) {", 1)[1].split("return\n", 1)[0]
+        self.assertIn("$('#next3').textContent = 'Choose another brain'", plan)
+        self.assertIn("$('#next3').onclick = () => show(2)", plan)
+        self.assertIn("$('#back3').classList.add('hidden')", plan)
+        self.assertIn("$('#why3Text').textContent = err.data.detail", body)
 
     def test_setup_does_not_finish_without_a_brain_that_answered(self):
         status, data = self.post("/api/finish")
