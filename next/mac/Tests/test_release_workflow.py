@@ -491,7 +491,7 @@ class EarlyPromotion(unittest.TestCase):
         done, out, summary, log = self.run_read('341')
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual((out['version'], out['build'], out['early']), ('0.8.30', '341', 'true'))
-        self.assertIn('asked by @JanMesaric (admin): the 72h soak is skipped', summary)
+        self.assertIn('asked by @JanMesaric (admin), without the 72h soak', summary)
         self.assertIn('collaborators/JanMesaric/permission', log)
 
     def test_read_step_already_public_is_nothing_to_promote(self):

@@ -73,7 +73,7 @@ jobs:
           CHOSEN: ${{ github.event_name == 'workflow_dispatch' && inputs.build || '' }}
         run: |
           set -euo pipefail
-          CHOSEN=$(printf '%s' "$CHOSEN" | tr -d '[:space:]')
+          CHOSEN=$(printf '%s' "${CHOSEN:-}" | tr -d '[:space:]')
           if [[ -n "$CHOSEN" ]]; then
             [[ "$CHOSEN" =~ ^[1-9][0-9]*$ ]] || { echo "::error::build must be a tester build number, for example 339" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
             # Only a human admin skips the soak. Fails closed: an unreadable answer is a refusal. A re-run is checked
@@ -83,7 +83,7 @@ jobs:
               [[ "$role" == admin ]] || {
                 echo "::error::only a repository admin can promote a tester build early; @$who is '${role:-unknown}'" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
             done
-            echo "Early promotion of build $CHOSEN asked by @$GITHUB_ACTOR (admin): the 72h soak is skipped." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "Early promotion of build $CHOSEN asked by @$GITHUB_ACTOR (admin), without the 72h soak." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           live=$(curl -fsS "$DOWNLOADS/mac/appcast.xml?train=$GITHUB_RUN_ID" \
             | grep -o '<sparkle:version>[0-9]*</sparkle:version>' | tr -dc '0-9\n' | sort -n | tail -1 || true)
@@ -203,7 +203,7 @@ jobs:
           # Landing page first, the feed last: apps see the new build only when everything else is in place.
           put mac/index.html "$t/index.html" 'text/html; charset=utf-8'
           put mac/appcast.xml "$t/feed.xml" application/xml
-          [[ "$EARLY" != true ]] || echo "Promoted early by @$GITHUB_ACTOR (skipped the 72h soak)" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "${EARLY:-}" != true ]] || echo "Promoted early by @$GITHUB_ACTOR (skipped the 72h soak)" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "promoted=true" >> "$GITHUB_OUTPUT"
 
   release:
