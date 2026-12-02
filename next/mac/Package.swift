@@ -38,7 +38,9 @@ let package = Package(
         .target(name: "WizardGuestUpdateNotice", path: "Shared", exclude: ["Shared.swift"], sources: ["GuestUpdateNotice.swift"]),
         .testTarget(name: "WizardGuestUpdateNoticeTests", dependencies: ["WizardGuestUpdateNotice"], path: "Tests/GuestUpdateNotice"),
         .target(name: "WizardLaunchSafety", path: "Shared", exclude: ["Shared.swift"], sources: ["LaunchSafety.swift"]),
-        .testTarget(name: "WizardLaunchSafetyTests", dependencies: ["WizardLaunchSafety"], path: "Tests/LaunchSafety")
+        .testTarget(name: "WizardLaunchSafetyTests", dependencies: ["WizardLaunchSafety"], path: "Tests/LaunchSafety"),
+        .target(name: "WizardLoopbackOwner", path: "Shared", exclude: ["Shared.swift"], sources: ["LoopbackOwner.swift"]),
+        .testTarget(name: "WizardLoopbackOwnerTests", dependencies: ["WizardLoopbackOwner"], path: "Tests/LoopbackOwner")
     ],
     swiftLanguageModes: [.v5]
 )
