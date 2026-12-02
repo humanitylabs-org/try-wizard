@@ -222,6 +222,8 @@ watch_launch() { # $1 label: open $DEST, watch $BUNDLE_ID; 0 pass, 1 fail, 3 inc
     fi
     if [[ -n "$pid" && "$window" -ge 1 && $hung -eq 0 ]]; then
       (( held_from == 0 )) && { held_from=$now; say "$pass: up at ${now}s (pid $pid, window on screen, main thread: $state); holding ${HOLD}s"
+        # Runs from a random /private/var/folders/.../AppTranslocation/ path when macOS translocated the quarantined copy.
+        say "$pass: running from $(/usr/bin/python3 -c 'import json,sys; a=json.loads(sys.argv[1])["apps"]; print(a[0]["path"] if a else "?")' "$status")"
         screencapture -x "$EVIDENCE/$pass-up.png" 2>/dev/null || true; }
       if (( now - held_from >= HOLD )); then
         if (( answered == 0 )); then
