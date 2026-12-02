@@ -448,6 +448,9 @@ jobs:
           name: mac-stage
           path: ${{ runner.temp }}/stage
 
+      - name: Self-test - the checks must catch a control app that hangs
+        run: next/mac/tools/launch-smoke.sh --self-test "$RUNNER_TEMP/launch-evidence/self-test"
+
       - name: Install, approve and open like a person would; fail on a hang
         env:
           DMG_URL: ${{ inputs.dmg_url }}

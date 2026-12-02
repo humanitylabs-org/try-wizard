@@ -135,6 +135,8 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertNotIn('secrets.', test)
         self.assertNotIn('environment:', test)
         self.assertIn('next/mac/tools/launch-smoke.sh "$dmg" "$RUNNER_TEMP/launch-evidence"', test)
+        # The detector proves itself on a hung control app first, so a broken probe can't pass a hanging build.
+        self.assertLess(test.index('launch-smoke.sh --self-test'), test.index('launch-smoke.sh "$dmg"'))
         # Pull requests run it too (build runs in check mode); only the dmg_url run may skip the build.
         self.assertIn("needs.build.result == 'success'", test)
         self.assertIn("inputs.dmg_url != '' && needs.build.result == 'skipped'", test)
@@ -158,6 +160,8 @@ class ReleaseWorkflow(unittest.TestCase):
         probe = (ROOT / 'next/mac/tools/launch-probe.swift').read_text()
         self.assertIn('CGWindowListCopyWindowInfo', probe)
         self.assertIn('CGSEventIsAppUnresponsive', probe)
+        self.assertIn('AXUIElementSetMessagingTimeout', probe)
+        self.assertIn('while true { sleep(60) }', (ROOT / 'next/mac/tools/launch-smoke-hang.swift').read_text())
 
     def test_tag_runs_after_a_publish_that_followed_a_skipped_upgrade_test(self):
         """try-wizard#195: an if without a status function gets an implicit success(), false after a skipped job."""

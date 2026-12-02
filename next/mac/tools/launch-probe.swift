@@ -5,6 +5,8 @@
 //   launch-probe status <bundle-id>     {"apps":[{pid,path,finished,active}], "windows":[...], "unresponsive":{pid: bool}}
 //   launch-probe activate <bundle-id>   bring the app forward (gives the window server events the app must answer)
 //   launch-probe onscreen               every on-screen window's owner (e.g. a Gatekeeper dialog from CoreServicesUIAgent)
+//   launch-probe ping <pid> [timeout]   an Apple event the app must answer on its main thread (needs Automation consent)
+//   launch-probe ax <pid> [timeout]     an Accessibility request the app must answer on its main thread (needs AX trust)
 //
 // "Not responding" is CGSEventIsAppUnresponsive, the flag behind the Dock's and Force Quit's "(Not Responding)": the
 // app's main thread has left window-server events unanswered for several seconds. It is private API, looked up at run
@@ -102,7 +104,29 @@ case ("ping", let pidText) where Int32(pidText) != nil:
     default: result = "error"
     }
     emit(["result": result, "code": code, "ms": Int(Date().timeIntervalSince(start) * 1000)])
+case ("ax", let pidText) where Int32(pidText) != nil:
+    // Accessibility asks the app itself (its main thread answers AX requests), so a hung app times out
+    // (kAXErrorCannotComplete) while a live one answers at once. Needs the Accessibility grant, which GitHub's macOS
+    // runners give the runner's processes; without it the result is "untrusted" and the script relies on the rest.
+    let pid = Int32(pidText)!
+    let timeout = Float(args.count > 3 ? (Double(args[3]) ?? 5) : 5)
+    guard AXIsProcessTrusted() else { emit(["result": "untrusted", "code": -25211, "ms": 0]); break }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, timeout)
+    let start = Date()
+    var value: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value)
+    let ms = Int(Date().timeIntervalSince(start) * 1000)
+    let count = (value as? [AnyObject])?.count ?? 0
+    let result: String
+    switch err {
+    case .success, .attributeUnsupported, .noValue: result = "answered"
+    case .cannotComplete: result = ms >= Int(timeout * 1000) - 250 ? "timeout" : "error"
+    case .apiDisabled, .notImplemented: result = "untrusted"
+    default: result = "error"
+    }
+    emit(["result": result, "code": Int(err.rawValue), "ms": ms, "windows": count])
 default:
-    FileHandle.standardError.write("usage: launch-probe status|activate <bundle-id> | launch-probe onscreen\n".data(using: .utf8)!)
+    FileHandle.standardError.write("usage: launch-probe status|activate <bundle-id> | onscreen | ping|ax <pid> [timeout]\n".data(using: .utf8)!)
     exit(2)
 }
