@@ -34,7 +34,9 @@ let package = Package(
         .target(name: "WizardReadyUpdate", path: "Shared", exclude: ["Shared.swift"], sources: ["ReadyUpdate.swift"]),
         .testTarget(name: "WizardReadyUpdateTests", dependencies: ["WizardReadyUpdate"], path: "Tests/ReadyUpdate"),
         .target(name: "WizardLeaseRetry", path: "Shared", exclude: ["Shared.swift"], sources: ["LeaseRetry.swift"]),
-        .testTarget(name: "WizardLeaseRetryTests", dependencies: ["WizardLeaseRetry"], path: "Tests/LeaseRetry")
+        .testTarget(name: "WizardLeaseRetryTests", dependencies: ["WizardLeaseRetry"], path: "Tests/LeaseRetry"),
+        .target(name: "WizardGuestUpdateNotice", path: "Shared", exclude: ["Shared.swift"], sources: ["GuestUpdateNotice.swift"]),
+        .testTarget(name: "WizardGuestUpdateNoticeTests", dependencies: ["WizardGuestUpdateNotice"], path: "Tests/GuestUpdateNotice")
     ],
     swiftLanguageModes: [.v5]
 )
