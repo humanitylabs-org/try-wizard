@@ -58,7 +58,7 @@ for i in $(seq 1 40); do
 done
 echo "after $(python3 -c "import time;print('%.1f'%(time.time()-$T))")s: $(st)"
 bash "$HERE/qa.sh" "snapshot /tmp/wq-permission.png"; sleep 2; mv -f /tmp/wq-permission.png "$EV/permission-wait.png" 2>/dev/null
-stop; pkill -f "tar -xJf - -C $AS/os-staging" 2>/dev/null
+stop; pkill -f "tar -xJSf - -C $AS/os-staging" 2>/dev/null
 [ -e "$AS/os" ] && { echo "FAIL: current OS changed during a held read"; exit 1; }
 rm -rf "$AS/os-staging"
 [ -n "$ok1" ] && echo "EXTERNAL_PERMISSION_MESSAGE_OK" || { echo "FAIL: no permission message"; exit 1; }
