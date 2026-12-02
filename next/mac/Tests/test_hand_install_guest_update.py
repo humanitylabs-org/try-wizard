@@ -74,7 +74,9 @@ class HandInstallGuestUpdateTests(unittest.TestCase):
         # A failure says the old disk is back; it never deletes the owner's rollback copy.
         done = block(self.apply, 'WizardGuestActivation.shared.onDone', 'WizardGuestActivation.shared.activate()')
         self.assertIn('guest-rolled-back', done)
-        self.assertIn('previous', done)
+        # The words live in Shared/GuestUpdateNotice.swift since try-wizard#228 (test_guest_update_notice.py).
+        self.assertIn('WizardGuestUpdateNotice.finishFailed(error, rolledBack: rolledBack', done)
+        self.assertIn('Your previous', (MAC / 'Shared/GuestUpdateNotice.swift').read_text())
         self.assertNotIn('removeItem(at: WizardGuestActivation.backup)', done)
         self.assertIn('self.onGuestFinished()', done)
 

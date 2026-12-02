@@ -205,8 +205,10 @@ final class NoticeBarView: NSView {
                 "appPath": Bundle.main.bundleURL.path, "releaseID": release.releaseID,
                 "from": build, "to": build, "guestPatch": true, "applyGuest": true], WizardUpdate.journal)
             ownership.release()
-            WizardGuestActivation.shared.onProgress = { [weak self] text in
-                self?.show("guest-activating", text); self?.onActivationStatus("Adding the latest \(WizardOSName.text) setup to this Mac…", false)
+            WizardGuestActivation.shared.onProgress = { [weak self] raw in
+                let text = WizardGuestUpdateNotice.progress(raw)   // try-wizard#228: say what a rollback does
+                self?.show("guest-activating", text)
+                self?.onActivationStatus(text == WizardGuestUpdateNotice.rollingBack ? text : "Adding the latest \(WizardOSName.text) setup to this Mac…", false)
             }
             WizardGuestActivation.shared.onDone = { [weak self] error in
                 guard let self else { return }
@@ -217,7 +219,9 @@ final class NoticeBarView: NSView {
                     try? FileManager.default.removeItem(at: WizardGuestActivation.backup)
                 }
                 // A failed try put the downloaded disk back: carry on with it rather than stop the first start.
-                self.show(error == nil ? "installed" : "failed", error.map { "The latest setup couldn't be added (\($0)); \(WizardOSName.text) starts as downloaded." } ?? "\(WizardOSName.text) is set up with the latest local software")
+                // try-wizard#228: why it didn't go in, in owner words; offerBundledGuest then adds Finish updating.
+                if let error { NSLog("Wizard: fresh-install guest update did not go in: %@", error) }
+                self.show(error == nil ? "installed" : "failed", error.map { WizardGuestUpdateNotice.freshInstallFailed($0, osName: WizardOSName.text) } ?? "\(WizardOSName.text) is set up with the latest local software")
                 self.onGuestFinished()
             }
             WizardGuestActivation.shared.activate()
@@ -433,9 +437,10 @@ final class NoticeBarView: NSView {
                 "appPath": Bundle.main.bundleURL.path, "releaseID": release.releaseID,
                 "from": build, "to": build, "guestPatch": true, "applyGuest": true], WizardUpdate.journal)
             ownership.release()
-            WizardGuestActivation.shared.onProgress = { [weak self] text in
+            WizardGuestActivation.shared.onProgress = { [weak self] raw in
+                let text = WizardGuestUpdateNotice.progress(raw)
                 self?.show("guest-activating", text)
-                self?.onActivationStatus("Finishing the update of \(WizardOSName.text) on this Mac (about a minute)…", false)
+                self?.onActivationStatus(text == WizardGuestUpdateNotice.rollingBack ? text : "Finishing the update of \(WizardOSName.text) on this Mac (about a minute)…", false)
             }
             WizardGuestActivation.shared.onDone = { [weak self] error in
                 guard let self else { return }
@@ -444,9 +449,9 @@ final class NoticeBarView: NSView {
                 self.onGuestFinished()
                 if let error {
                     let rolledBack = WizardUpdate.json(WizardUpdate.journal)["phase"] as? String == "guest-rolled-back"
-                    self.show("guest-pending", "Wizard couldn't finish updating (\(error)). "
-                              + (rolledBack ? "Your previous \(WizardOSName.text) disk is back, with your data. " : "Your previous disk is kept. ")
-                              + Self.finishText + " again later.", button: "Try again")
+                    NSLog("Wizard: bundled guest update did not go in: %@", error)
+                    self.show("guest-pending", WizardGuestUpdateNotice.finishFailed(error, rolledBack: rolledBack, osName: WizardOSName.text)
+                              + " " + Self.finishText + " again later.", button: "Try again")
                 } else {
                     self.show("installed", "Wizard finished updating — build \(build)")
                 }
@@ -681,11 +686,12 @@ final class NoticeBarView: NSView {
                   (release.guestPatch != nil) == journal["guestPatch"] as? Bool else { throw WizardUpdate.error("Installed release does not match the approved transaction") }
             if release.guestPatch != nil, journal["applyGuest"] as? Bool == true {
                 activatingGuest = true; preparing = true; onFreeze(true)
-                WizardGuestActivation.shared.onProgress = { [weak self] text in self?.show("guest-activating", text) }
+                WizardGuestActivation.shared.onProgress = { [weak self] text in self?.show("guest-activating", WizardGuestUpdateNotice.progress(text)) }
                 WizardGuestActivation.shared.onDone = { [weak self] error in
                     guard let self else { return }
                     self.activatingGuest = false; self.releaseLease(); self.onGuestFinished()
-                    self.show(error == nil ? "installed" : "failed", error ?? "Wizard and local software updated — build \(current)")
+                    if let error { NSLog("Wizard: app update's guest part did not go in: %@", error) }
+                    self.show(error == nil ? "installed" : "failed", error.map { WizardGuestUpdateNotice.appUpdateFailed($0, osName: WizardOSName.text) } ?? "Wizard and local software updated — build \(current)")
                     if error == nil { WizardRollbackCleanup.start() }
                 }
                 WizardGuestActivation.shared.activate()
