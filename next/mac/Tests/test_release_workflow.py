@@ -154,7 +154,7 @@ class ReleaseWorkflow(unittest.TestCase):
         script = (ROOT / 'next/mac/tools/launch-smoke.sh').read_text()
         subprocess.run(['bash', '-n', str(ROOT / 'next/mac/tools/launch-smoke.sh')], check=True)
         self.assertTrue(os.access(ROOT / 'next/mac/tools/launch-smoke.sh', os.X_OK))
-        for needle in ('com.apple.quarantine', 'sample "$pid" 10', "log show --last 5m", 'process CONTAINS "Wizard"',
+        for needle in ('com.apple.quarantine', 'sample "$pid" 10', "log show --last 5m", 'process CONTAINS', 'LOG_PROCESS=Wizard',
                        '/usr/bin/open "$DEST"', 'approved unquarantined', 'LAUNCH_WAIT:-60'):
             self.assertIn(needle, script)
         probe = (ROOT / 'next/mac/tools/launch-probe.swift').read_text()
