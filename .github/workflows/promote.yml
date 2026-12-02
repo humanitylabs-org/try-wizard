@@ -21,10 +21,18 @@ name: Mac promote
 #
 # On for everyone (wizard-os#720 approved; no repository variable).
 # "Run workflow" on main promotes right away when a build is due, or repeats a promotion that stopped half way.
+# Early promotion (try-wizard#232): Run workflow with "build" set promotes exactly that tester build now, skipping only
+# the 72h soak. Only a repository admin may do it (bots with write are refused); everything else above still holds.
 on:
   schedule:
     - cron: '47 */6 * * *'
   workflow_dispatch:
+    inputs:
+      build:
+        description: 'Tester build to make public now, skipping the 72h soak (admins only, e.g. 339). Empty: the usual soak rule.'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -51,6 +59,7 @@ jobs:
       version: ${{ steps.pick.outputs.version }}
       build: ${{ steps.pick.outputs.build }}
       key: ${{ steps.pick.outputs.key }}
+      early: ${{ steps.pick.outputs.early }}
     steps:
       - name: Check out
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -60,13 +69,28 @@ jobs:
         id: pick
         env:
           GH_TOKEN: ${{ github.token }}
+          # Never interpolated into the script: only read as a variable and checked to be digits.
+          CHOSEN: ${{ github.event_name == 'workflow_dispatch' && inputs.build || '' }}
         run: |
           set -euo pipefail
+          CHOSEN=$(printf '%s' "${CHOSEN:-}" | tr -d '[:space:]')
+          if [[ -n "$CHOSEN" ]]; then
+            [[ "$CHOSEN" =~ ^[1-9][0-9]*$ ]] || { echo "::error::build must be a tester build number, for example 339" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+            # Only a human admin skips the soak. Fails closed: an unreadable answer is a refusal. A re-run is checked
+            # against whoever started it as well as the original actor.
+            for who in "$GITHUB_ACTOR" "${GITHUB_TRIGGERING_ACTOR:-$GITHUB_ACTOR}"; do
+              role=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$who/permission" --jq .permission 2> /dev/null || true)
+              [[ "$role" == admin ]] || {
+                echo "::error::only a repository admin can promote a tester build early; @$who is '${role:-unknown}'" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+            done
+            echo "Early promotion of build $CHOSEN asked by @$GITHUB_ACTOR (admin), without the 72h soak." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           live=$(curl -fsS "$DOWNLOADS/mac/appcast.xml?train=$GITHUB_RUN_ID" \
             | grep -o '<sparkle:version>[0-9]*</sparkle:version>' | tr -dc '0-9\n' | sort -n | tail -1 || true)
           [[ "$live" =~ ^[0-9]+$ ]] || { echo "::error::could not read the live mac/appcast.xml build"; exit 1; }
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
-          picked=$(python3 next/mac/tools/release-train-pick.py "$RUNNER_TEMP/releases.json" "$live" 2> "$RUNNER_TEMP/why")
+          picked=$(python3 next/mac/tools/release-train-pick.py "$RUNNER_TEMP/releases.json" "$live" ${CHOSEN:+"$CHOSEN"} 2> "$RUNNER_TEMP/why") || {
+            echo "::error::Public build $live. $(cat "$RUNNER_TEMP/why")" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
           echo "Public build $live. $(cat "$RUNNER_TEMP/why")" | tee -a "$GITHUB_STEP_SUMMARY"
           [[ -n "$picked" ]] || exit 0
           # Fails closed: an unreadable answer stops the promotion.
@@ -78,6 +102,7 @@ jobs:
           key=$(tr -d '[:space:]' < next/mac/release/sparkle-public-key.txt)
           [[ "$key" =~ ^[A-Za-z0-9+/]{43}=$ ]] || { echo "::error::bad Sparkle public key"; exit 1; }
           printf 'version=%s\nbuild=%s\nkey=%s\n' "$version" "$build" "$key" >> "$GITHUB_OUTPUT"
+          [[ -z "$CHOSEN" ]] || echo "early=true" >> "$GITHUB_OUTPUT"
           echo "### Promote WizardOS $version (build $build) to mac/" >> "$GITHUB_STEP_SUMMARY"
 
   promote:
@@ -105,6 +130,7 @@ jobs:
           VERSION: ${{ needs.read.outputs.version }}
           BUILD: ${{ needs.read.outputs.build }}
           KEY: ${{ needs.read.outputs.key }}
+          EARLY: ${{ needs.read.outputs.early }}
         run: |
           set -euo pipefail
           for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN CLOUDFLARE_ACCOUNT_ID; do
@@ -177,6 +203,7 @@ jobs:
           # Landing page first, the feed last: apps see the new build only when everything else is in place.
           put mac/index.html "$t/index.html" 'text/html; charset=utf-8'
           put mac/appcast.xml "$t/feed.xml" application/xml
+          [[ "${EARLY:-}" != true ]] || echo "Promoted early by @$GITHUB_ACTOR (skipped the 72h soak)" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "promoted=true" >> "$GITHUB_OUTPUT"
 
   release:

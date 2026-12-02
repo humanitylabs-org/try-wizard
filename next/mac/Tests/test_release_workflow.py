@@ -384,6 +384,170 @@ class ReleaseLanes(unittest.TestCase):
         self.assertIn('--prerelease=false --latest', js['release'])
 
 
+FAKE_PROMOTE_GH = r"""#!/usr/bin/env bash
+echo "gh $*" >> "$GH_LOG"
+case "$*" in
+  *collaborators/*/permission*) a="$*"; who=${a#*collaborators/}; who=${who%%/*}
+    python3 -c 'import json,os,sys; r=json.loads(os.environ["GH_ROLES"]).get(sys.argv[1]); print(r or ""); sys.exit(0 if r else 1)' "$who" ;;
+  *search/issues*) echo "$GH_BLOCKERS" ;;
+  *releases*) cat "$GH_RELEASES" ;;
+  *) exit 1 ;;
+esac
+"""
+FAKE_PROMOTE_CURL = """#!/usr/bin/env bash
+echo "<rss><channel><item><sparkle:version>$LIVE</sparkle:version></item></channel></rss>"
+"""
+
+
+class EarlyPromotion(unittest.TestCase):
+    """try-wizard#232: an admin's Run workflow can name one tester build and skip only the 72h soak."""
+
+    def picker(self):
+        spec = importlib.util.spec_from_file_location('pick', ROOT / 'next/mac/tools/release-train-pick.py')
+        pick = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pick)
+        return pick
+
+    @staticmethod
+    def releases(now):
+        from datetime import timedelta
+
+        def rel(version, build, age, pre=True, draft=False, tag=None):
+            return dict(tag_name=tag or f'v{version}', name=f'WizardOS {version} for Mac (build {build})', prerelease=pre,
+                        draft=draft, published_at=None if age is None else (now - timedelta(hours=age)).isoformat())
+        return [rel('0.8.28', 339, 30, pre=False), rel('0.8.29', 340, 5), rel('0.8.30', 341, 4), rel('0.8.31', 342, 1),
+                rel('0.8.32', 343, None, draft=True), rel('0.8.33', 344, 2, tag='v9.9.9'), rel('0.8.34', 345, 1, pre=False)]
+
+    def test_picker_explicit_build(self):
+        from datetime import datetime, timezone
+        pick = self.picker()
+        now = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+        rels = self.releases(now)
+        # Younger than 72h: picked anyway, and not the newest.
+        found, refused, why = pick.pick_build(rels, 339, 341, now)
+        self.assertEqual((found, refused), (('0.8.30', 341), False))
+        self.assertIn('chosen by an admin, 4.0h old', why)
+        # Already the public feed: nothing to do, not a failure.
+        found, refused, why = pick.pick_build(rels, 339, 339, now)
+        self.assertEqual((found, refused), (None, False))
+        self.assertEqual(why, 'build 339 is already the public feed: nothing to promote')
+        # Not above live.
+        found, refused, why = pick.pick_build(rels, 341, 340, now)
+        self.assertEqual((found, refused, why), (None, True, 'refused: build 340 is not above public build 341'))
+        # Not a tester prerelease: unknown, draft, wrong tag, or not a prerelease.
+        for build in (350, 343, 344, 345):
+            found, refused, why = pick.pick_build(rels, 339, build, now)
+            self.assertEqual((found, refused), (None, True), build)
+            self.assertTrue(why.startswith(f'refused: build {build} is not a tester build'), why)
+        # Empty input: the soak rule, unchanged.
+        self.assertEqual(pick.pick(rels, 339, now), (None, 'WAITING: build 340 (0.8.29) is 5.0h old; tester builds are promoted at 72h'))
+
+    def test_picker_command_line(self):
+        from datetime import datetime, timezone
+        rels = self.releases(datetime.now(timezone.utc))
+        with tempfile.TemporaryDirectory(prefix='try-wizard-232-') as tmp:
+            Path(tmp, 'r.json').write_text(json.dumps([rels]))
+            run = lambda *a: subprocess.run(['python3', str(ROOT / 'next/mac/tools/release-train-pick.py'), str(Path(tmp, 'r.json')), *a],
+                                            capture_output=True, text=True)
+            done = run('339', '342')
+            self.assertEqual((done.returncode, done.stdout), (0, '0.8.31 342\n'))
+            done = run('339', '339')
+            self.assertEqual((done.returncode, done.stdout), (0, ''))
+            self.assertIn('already the public feed: nothing to promote', done.stderr)
+            for bad in ('338', '350', 'abc', '0'):
+                done = run('339', bad)
+                self.assertEqual((done.returncode, done.stdout), (2, ''), bad)
+                self.assertTrue(done.stderr.startswith('refused: '), done.stderr)
+            for empty in ([], ['']):
+                done = run('339', *empty)
+                self.assertEqual((done.returncode, done.stdout), (0, ''))
+                self.assertTrue(done.stderr.startswith('WAITING: build 340'), done.stderr)
+
+    def run_read(self, chosen='', actor='JanMesaric', triggering=None, live=339, blockers=0, roles=None):
+        """Runs promote.yml's read step as written, with stand-ins for gh and curl."""
+        from datetime import datetime, timezone
+        step = promote_jobs()['read']
+        script = re.search(r'(?ms)^        run: \|\n(.*)', step).group(1)
+        script = '\n'.join(line[10:] for line in script.splitlines())
+        roles = roles or {'JanMesaric': 'admin', 'jdefleur': 'admin', 'defleur-agents': 'write', 'someone': 'read'}
+        with tempfile.TemporaryDirectory(prefix='try-wizard-232-') as tmp:
+            for name, body in (('gh', FAKE_PROMOTE_GH), ('curl', FAKE_PROMOTE_CURL)):
+                Path(tmp, name).write_text(body)
+                Path(tmp, name).chmod(0o755)
+            Path(tmp, 'rel.json').write_text(json.dumps([self.releases(datetime.now(timezone.utc))]))
+            for name in ('out', 'summary', 'gh.log'):
+                Path(tmp, name).write_text('')
+            env = dict(os.environ, PATH=f'{tmp}:{os.environ["PATH"]}', GH_LOG=str(Path(tmp, 'gh.log')),
+                       GH_RELEASES=str(Path(tmp, 'rel.json')), GH_ROLES=json.dumps(roles), GH_BLOCKERS=str(blockers),
+                       LIVE=str(live), GITHUB_REPOSITORY='humanitylabs-org/try-wizard', GITHUB_RUN_ID='1',
+                       GITHUB_ACTOR=actor, GITHUB_TRIGGERING_ACTOR=triggering or actor, RUNNER_TEMP=tmp,
+                       GITHUB_OUTPUT=str(Path(tmp, 'out')), GITHUB_STEP_SUMMARY=str(Path(tmp, 'summary')),
+                       DOWNLOADS='https://downloads.example', CHOSEN=chosen)
+            done = subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True, cwd=ROOT)
+            out = dict(line.split('=', 1) for line in Path(tmp, 'out').read_text().splitlines())
+            return done, out, Path(tmp, 'summary').read_text(), Path(tmp, 'gh.log').read_text()
+
+    def test_read_step_admin_promotes_a_young_build(self):
+        done, out, summary, log = self.run_read('341')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual((out['version'], out['build'], out['early']), ('0.8.30', '341', 'true'))
+        self.assertIn('asked by @JanMesaric (admin), without the 72h soak', summary)
+        self.assertIn('collaborators/JanMesaric/permission', log)
+
+    def test_read_step_already_public_is_nothing_to_promote(self):
+        done, out, summary, _ = self.run_read('339')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(out, {})
+        self.assertIn('Public build 339. build 339 is already the public feed: nothing to promote', summary)
+
+    def test_read_step_refuses_non_admins_before_picking(self):
+        for actor, triggering in (('defleur-agents', None), ('someone', None), ('ghost', None), ('jdefleur', 'defleur-agents')):
+            done, out, summary, log = self.run_read('341', actor=actor, triggering=triggering)
+            self.assertEqual(done.returncode, 1, actor)
+            self.assertEqual(out, {})
+            self.assertIn('only a repository admin can promote a tester build early', summary)
+            self.assertNotIn('releases', log)
+
+    def test_read_step_refusals_fail_the_run(self):
+        for chosen, words in (('338', 'not above public build 339'), ('350', 'is not a tester build'),
+                              ('34x', 'must be a tester build number')):
+            done, out, summary, _ = self.run_read(chosen)
+            self.assertEqual(done.returncode, 1, chosen)
+            self.assertEqual(out, {})
+            self.assertIn(words, summary)
+
+    def test_read_step_blocker_still_holds(self):
+        done, out, summary, _ = self.run_read('341', blockers=2)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(out, {})
+        self.assertIn('HELD: 2 open release-blocker issue(s)', summary)
+
+    def test_read_step_without_a_build_is_unchanged(self):
+        # No input (schedule, or plain Run workflow): no permission lookup, the soak rule decides.
+        for actor in ('github-actions[bot]', 'defleur-agents'):
+            done, out, summary, log = self.run_read('', actor=actor)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(out, {})
+            self.assertNotIn('permission', log)
+            self.assertIn('WAITING: build 340 (0.8.29)', summary)
+        done, out, _, _ = self.run_read('', live=338)
+        self.assertEqual(out, {})
+
+    def test_workflow_input_and_summary(self):
+        text = PROMOTE.read_text()
+        self.assertIn('  workflow_dispatch:\n    inputs:\n      build:\n', text)
+        self.assertIn("default: ''", text)
+        js = promote_jobs()
+        self.assertIn("CHOSEN: ${{ github.event_name == 'workflow_dispatch' && inputs.build || '' }}", js['read'])
+        self.assertNotIn('${{ inputs.build }}', text.split('\njobs:\n', 1)[1], 'never interpolate the input into a script')
+        self.assertIn('early: ${{ steps.pick.outputs.early }}', js['read'])
+        self.assertIn('EARLY: ${{ needs.read.outputs.early }}', js['promote'])
+        promote = js['promote']
+        self.assertIn('Promoted early by @$GITHUB_ACTOR (skipped the 72h soak)', promote)
+        self.assertLess(promote.index('put mac/appcast.xml'), promote.index('Promoted early by'))
+        self.assertIn('Make a Mac tester build public now', (ROOT / 'next/mac/DOWNLOADS.md').read_text())
+
+
 class StageRelease(unittest.TestCase):
     def test_appcast_template_has_one_signature_placeholder(self):
         stage = stage_module()
