@@ -13,10 +13,10 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-struct PSN { var high: UInt32 = 0; var low: UInt32 = 0 }
-typealias PSNForPID = @convention(c) (pid_t, UnsafeMutablePointer<PSN>) -> Int32
+// A ProcessSerialNumber is two UInt32s (high, low); passed as a pointer to the first, which C accepts.
+typealias PSNForPID = @convention(c) (Int32, UnsafeMutablePointer<UInt32>) -> Int32
 typealias MainConnection = @convention(c) () -> Int32
-typealias IsUnresponsive = @convention(c) (Int32, UnsafePointer<PSN>) -> Bool
+typealias IsUnresponsive = @convention(c) (Int32, UnsafeMutablePointer<UInt32>) -> Bool
 
 let defaultHandle = UnsafeMutableRawPointer(bitPattern: -2)  // RTLD_DEFAULT
 _ = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
@@ -31,9 +31,11 @@ func unresponsive(_ pid: pid_t) -> Bool? {
           let conn = symbol(["CGSMainConnectionID", "SLSMainConnectionID", "_CGSDefaultConnection"], MainConnection.self),
           let check = symbol(["CGSEventIsAppUnresponsive", "SLSEventIsAppUnresponsive"], IsUnresponsive.self)
     else { return nil }
-    var psn = PSN()
-    guard psnFor(pid, &psn) == 0 else { return nil }
-    return check(conn(), &psn)
+    let psn = UnsafeMutablePointer<UInt32>.allocate(capacity: 2)
+    defer { psn.deallocate() }
+    psn.initialize(repeating: 0, count: 2)
+    guard psnFor(pid, psn) == 0 else { return nil }
+    return check(conn(), psn)
 }
 
 func windows(_ pids: Set<pid_t>?) -> [[String: Any]] {
@@ -50,7 +52,7 @@ func windows(_ pids: Set<pid_t>?) -> [[String: Any]] {
     }
 }
 
-func emit(_ object: Any) {
+func emit(_ object: [String: Any]) {
     let data = try! JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     print(String(data: data, encoding: .utf8)!)
 }
@@ -62,8 +64,9 @@ case ("status", let id) where !id.isEmpty:
     let pids = Set(apps.map(\.processIdentifier))
     var flags: [String: Any] = [:]
     for pid in pids { flags[String(pid)] = unresponsive(pid).map { $0 as Any } ?? NSNull() }
-    emit(["apps": apps.map { ["pid": $0.processIdentifier, "path": $0.bundleURL?.path ?? "",
-                              "finished": $0.isFinishedLaunching, "active": $0.isActive] },
+    let list: [[String: Any]] = apps.map { ["pid": $0.processIdentifier, "path": $0.bundleURL?.path ?? "",
+                                            "finished": $0.isFinishedLaunching, "active": $0.isActive] }
+    emit(["apps": list,
           "windows": windows(pids), "unresponsive": flags])
 case ("activate", let id) where !id.isEmpty:
     let apps = NSRunningApplication.runningApplications(withBundleIdentifier: id)
