@@ -74,6 +74,21 @@ finally marks the GitHub release latest. To stop a tester build reaching everyon
 `release-blocker`.
 The temporary R2 credentials in `mac-publish` must include the `mac-beta/` prefix.
 
+### Make a Mac tester build public now (try-wizard#232)
+
+A new tester build starts when a PR raising `next/mac/release/version.json` (`version`, and a `build` above the last
+one) merges to `main`; ask the builder to cut one. `release.yml` then publishes it to `mac-beta/` and tags it as a
+GitHub prerelease `WizardOS <version> for Mac (build <build>)`.
+
+To make one tester build public without waiting for the 72-hour soak (for example a build that fixes a bug for new
+users): **Actions › Mac promote › Run workflow**, branch `main`, and type its build number in **build** (e.g. `339`).
+Only a repository admin can do this (today Jan, James, Miguel and Oscar); anyone else, bots included, is refused and the
+run fails. Everything except the soak still holds: the build must be a published tester prerelease above the live
+`mac/appcast.xml`, an open `release-blocker` issue in the org still holds it, and the same signature and byte-for-byte
+checks run before `mac/appcast.xml` is switched. The run's summary says `Promoted early by @<you> (skipped the 72h
+soak)`. A build that is already public answers `already the public feed: nothing to promote`; a refused build says why
+in the summary. Leave **build** empty for the usual rule.
+
 "Run workflow" on `main` runs the same pipeline as a dry run by default: it publishes to `mac-dryrun/` only and never
 touches `mac/appcast.xml` or `index.html`. Until the Sparkle key is in `mac-sign`, a run builds and stops before signing.
 
