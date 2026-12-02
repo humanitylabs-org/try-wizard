@@ -7,14 +7,19 @@ permissions:
   contents: read
 jobs:
   launch:
-    runs-on: macos-15
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         # How the app looks to macOS after Open Anyway: quarantine flags user-approved (0x40) and/or
         # assessed (0x80), moved by Finder (no translocation) or not; plus an spctl allow rule.
-        qtn: ['00c1', '01c1', '0043', '00c3', 'spctl']
+        os: ['macos-26', 'macos-15']
+        qtn: ['none', '01c1', '00c3', 'leftover']
+        exclude:
+          - {os: macos-15, qtn: none}
+          - {os: macos-15, qtn: '01c1'}
+          - {os: macos-15, qtn: '00c3'}
     steps:
       - name: Install the public DMG like an owner
         run: |
@@ -26,16 +31,25 @@ jobs:
           ditto "$mnt/WizardOS.app" /Applications/WizardOS.app
           hdiutil detach "$mnt"
           now=$(printf %x $(date +%s))
-          if [ "${{ matrix.qtn }}" = spctl ]; then
-            xattr -w com.apple.quarantine "0083;$now;Safari;" /Applications/WizardOS.app
-            sudo spctl --add --label WizardOS241 /Applications/WizardOS.app || echo "spctl add failed"
-            spctl --assess -vv /Applications/WizardOS.app || true
+          sw_vers
+          if [ "${{ matrix.qtn }}" = none ] || [ "${{ matrix.qtn }}" = leftover ]; then
+            xattr -d com.apple.quarantine /Applications/WizardOS.app 2>/dev/null || true
           else
             xattr -w com.apple.quarantine "${{ matrix.qtn }};$now;Safari;" /Applications/WizardOS.app
           fi
           xattr -l /Applications/WizardOS.app
           defaults delete org.humanitylabs.wizard.mvp 2>/dev/null || true
           rm -rf "$HOME/Library/Application Support/Wizard MVP"
+          if [ "${{ matrix.qtn }}" = leftover ]; then
+            # An owner who used WizardOS before and wiped only the app and its data folder: preferences stay.
+            d=org.humanitylabs.wizard.mvp
+            defaults write $d backends -data "$(printf '[{"kind":"thisMac","name":"This Mac","url":"http://127.0.0.1:48030/"}]' | xxd -p | tr -d '\n')"
+            defaults write $d activeBackend -int 0
+            defaults write $d VoiceKeys -bool true
+            defaults write $d wizardKeyEnabled -bool true
+            defaults write $d MeetingPrompts -bool true
+            mkdir -p "$HOME/Wizard"
+          fi
       - name: First launch
         run: |
           mkdir -p "$RUNNER_TEMP/ev"; ev="$RUNNER_TEMP/ev"
@@ -58,5 +72,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: probe-241-${{ matrix.qtn }}
+          name: probe-241-${{ matrix.os }}-${{ matrix.qtn }}
           path: ${{ runner.temp }}/ev
