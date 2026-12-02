@@ -1932,6 +1932,32 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     }
 }
 
+// MARK: - Hang recorder (try-wizard#241)
+
+/// If the window ever stops answering macOS for 5 s, write down where: the launch step or timer the main thread was
+/// in, and a `sample` of the process when macOS lets us take one. A freeze on one owner's Mac then names its cause in
+/// `logs/app-hang.log` instead of being a bare "not responding".
+enum WizardHangRecorder {
+    static let watch = WizardHangWatch { seconds, step in record(seconds, step) }
+    static var log: URL { WizardShared.logsDir.appendingPathComponent("app-hang.log") }
+    static func start() { watch.start() }
+    static func step(_ name: String) { watch.step(name) }
+
+    private static func record(_ seconds: TimeInterval, _ step: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let line = "\(stamp) build \(build): main thread not answering for \(Int(seconds)) s, in \(step)\n"
+        NSLog("Wizard: %@", line.trimmingCharacters(in: .newlines))
+        let fm = FileManager.default
+        try? fm.createDirectory(at: WizardShared.logsDir, withIntermediateDirectories: true)
+        if let h = try? FileHandle(forWritingTo: log) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
+        else { try? Data(line.utf8).write(to: log) }
+        // Where exactly: macOS's own sampler, bounded, off the main thread (this runs on the watch thread).
+        let out = WizardShared.logsDir.appendingPathComponent("app-hang-\(stamp.replacingOccurrences(of: ":", with: "-")).txt")
+        _ = WizardBoundedProcess.run("/usr/bin/sample", [String(getpid()), "2", "-file", out.path], timeout: 15)
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -1956,6 +1982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)   // a failed tar must surface as a write error, not kill the app
         if WizardBundleRelaunch.renameAndRelaunchIfNeeded() { return }
+        WizardHangRecorder.start()   // try-wizard#241: a stalled launch names its step in logs/app-hang.log
         NSApp.appearance = NSAppearance(named: .darkAqua)
         UserDefaults.standard.removeObject(forKey: "PWAIcon")   // try-wizard#86: the PWA icon is the bundle icon now; the old switch is gone
         UserDefaults.standard.removeObject(forKey: "PrivateFirstSetup")   // try-wizard#134: the old private-first switch is gone
@@ -1964,15 +1991,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         UserDefaults.standard.removeObject(forKey: "NowPlaying")   // try-wizard#142: Now Playing is on for everyone; the switch is gone
         UserDefaults.standard.removeObject(forKey: "AppUpdates")   // try-wizard#126: update state for the page is on for everyone; the switch is gone
         UserDefaults.standard.removeObject(forKey: "UpdateDeadlines")   // try-wizard#128: update deadlines are on for everyone; the switch is gone
+        WizardHangRecorder.step("launch: menus")
         buildMenus()
         installQAHooks()
+        WizardHangRecorder.step("launch: window")
         controller = WizardWindowController()
         controller.window?.delegate = self
         installAppWindows()
         controller.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
         installQuitGuard()
+        WizardHangRecorder.step("launch: Wizard key")
         installWizardKey()
+        WizardHangRecorder.step("launch: meetings and voice keys")
         installMeetings()
         WizardUpdater.shared.isRecording = { MeetingRecorder.shared.session != nil || VoiceKeys.shared.state["mode"] as? String != "idle" }
         WizardUpdater.shared.admitWebRestart = { [weak self] done in
@@ -2007,9 +2038,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                    actions: [("Try Again", #selector(WizardWindowController.retry)),
                                              ("Quit Wizard", #selector(WizardWindowController.quitWizard))])
         }
+        WizardHangRecorder.step("launch: updater")
         WizardUpdater.shared.start()
         WizardUpdater.shared.watchOSUpdates()
+        WizardHangRecorder.step("launch: first screen")
         if !WizardUpdater.shared.activatingGuest { controller.begin() }
+        WizardHangRecorder.step("running")
     }
 
     // MARK: Every Wizard app as its own Dock icon (try-wizard#147)
@@ -2178,7 +2212,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let b = WizardBindings.current.first(where: { $0.key == String(c) }), let p = b.open { self?.openView(p) }
         }
         key.install()
-        if CapsLockRemap.enabled { CapsLockRemap.install() }
+        // Off the main thread and time-limited: hidutil can be slow on a real Mac (try-wizard#241).
+        if CapsLockRemap.enabled { CapsLockRemap.installInBackground() }
 
         WizardBindings.refresh(origin: wizardOrigin)
         bindingsTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
@@ -2254,7 +2289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func applicationWillTerminate(_ notification: Notification) {
         // Leave the keyboard as we found it when Wizard isn't running.
-        if CapsLockRemap.active { CapsLockRemap.remove() }
+        CapsLockRemap.removeBeforeQuit()
         // Chunks already on disk upload at next launch; flush the current partial chunk now.
         if let s = MeetingRecorder.shared.session { s.me.stop(); s.them?.stop(); MeetingSpool.shared.markDone(s.meetingId) }
     }
@@ -2404,6 +2439,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "update-state": try? WizardUpdate.write(WizardUpdater.shared.snapshot, WizardUpdate.dir.appendingPathComponent("qa.json"))
         case "update-host-start": HostControl.ensureRunning()
         case "update-quit": NSApp.terminate(nil)
+        case "stall":
+            // QA for the hang recorder (try-wizard#241): hold the main thread like a stuck system call would.
+            WizardHangRecorder.step("qa: stall")
+            Thread.sleep(forTimeInterval: min(Double(arg) ?? 8, 30))
+            WizardHangRecorder.step("running")
         case "choose-this-mac": addThisMac()
         case "reload": controller.begin()
         case "voice-retry": controller.perform(NSSelectorFromString("retryLocalVoice"))
