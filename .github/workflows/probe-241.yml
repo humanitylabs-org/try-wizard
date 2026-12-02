@@ -40,6 +40,7 @@ jobs:
         app: ['branch', 'public']
         state: ['approved', 'leftover']
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         if: matrix.app == 'branch'
         with: {name: branch-dmg, path: '${{ runner.temp }}'}
@@ -82,6 +83,18 @@ jobs:
           hidutil property --get UserKeyMapping || true
           ls -la "$HOME/Library/Application Support/Wizard MVP/logs" 2>&1 || true
           cat "$HOME/Library/Application Support/Wizard MVP/logs/app-hang.log" 2>/dev/null || echo "no app-hang.log"
+          if [ "${{ matrix.app }}" = branch ] && [ "${{ matrix.state }}" = approved ]; then
+            echo "=== hang recorder: QA stall of 9 s on the main thread"
+            pkill -x Wizard; sleep 2
+            defaults write org.humanitylabs.wizard.mvp QAHooks -bool YES
+            open /Applications/WizardOS.app; sleep 8
+            swiftc -o "$RUNNER_TEMP/notify" "$GITHUB_WORKSPACE/next/mac/tools/update-qa-notify.swift" 2>/dev/null || true
+            "$RUNNER_TEMP/notify" stall 9; sleep 25
+            cat "$HOME/Library/Application Support/Wizard MVP/logs/app-hang.log" || echo "NO app-hang.log"
+            ls -la "$HOME/Library/Application Support/Wizard MVP/logs"
+            f=$(ls "$HOME/Library/Application Support/Wizard MVP/logs"/app-hang-*.txt 2>/dev/null | head -1)
+            [ -n "$f" ] && { cp "$f" "$ev/"; grep -m3 -n "qa(\|Thread.sleep\|nanosleep" "$f" | cut -c1-160; } || echo "no sample file"
+          fi
           log show --last 3m --style compact --predicate 'process == "Wizard"' 2>/dev/null | grep -i "Wizard key\|hang\|not answering" | head
       - uses: actions/upload-artifact@v4
         if: always()

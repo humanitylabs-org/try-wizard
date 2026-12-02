@@ -2439,6 +2439,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "update-state": try? WizardUpdate.write(WizardUpdater.shared.snapshot, WizardUpdate.dir.appendingPathComponent("qa.json"))
         case "update-host-start": HostControl.ensureRunning()
         case "update-quit": NSApp.terminate(nil)
+        case "stall":
+            // QA for the hang recorder (try-wizard#241): hold the main thread like a stuck system call would.
+            WizardHangRecorder.step("qa: stall")
+            Thread.sleep(forTimeInterval: min(Double(arg) ?? 8, 30))
+            WizardHangRecorder.step("running")
         case "choose-this-mac": addThisMac()
         case "reload": controller.begin()
         case "voice-retry": controller.perform(NSSelectorFromString("retryLocalVoice"))
