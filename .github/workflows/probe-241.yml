@@ -1,0 +1,64 @@
+name: probe-241 (temporary, removed before merge)
+on:
+  pull_request:
+    paths: ['.github/workflows/probe-241.yml', 'next/mac/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  launch:
+    runs-on: macos-15
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        dmg: ['mac-beta/339/Wizard-0.8.28.dmg', 'mac/332/Wizard-0.8.21.dmg']
+    steps:
+      - name: Install the public DMG like an owner (quarantined)
+        run: |
+          set -x
+          sw_vers; spctl --status || true
+          curl -fsSL -o "$RUNNER_TEMP/w.dmg" "https://downloads.aiwizards.com/${{ matrix.dmg }}"
+          mnt=$(mktemp -d); hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$RUNNER_TEMP/w.dmg"
+          ls -la "$mnt"
+          sudo rm -rf /Applications/WizardOS.app
+          ditto "$mnt/WizardOS.app" /Applications/WizardOS.app
+          hdiutil detach "$mnt"
+          xattr -w com.apple.quarantine "0083;$(printf %x $(date +%s));Safari;" /Applications/WizardOS.app
+          xattr -l /Applications/WizardOS.app
+          defaults delete org.humanitylabs.wizard.mvp 2>/dev/null || true
+          rm -rf "$HOME/Library/Application Support/Wizard MVP"
+      - name: First launch
+        run: |
+          mkdir -p "$RUNNER_TEMP/ev"
+          probe() {
+            tag=$1
+            open /Applications/WizardOS.app || echo "open failed $?"
+            for i in $(seq 1 30); do sleep 1; pid=$(pgrep -x Wizard | head -1); [ -n "$pid" ] && break; done
+            echo "pid=$pid"
+            sleep 25
+            pgrep -lf Wizard || true
+            screencapture -x "$RUNNER_TEMP/ev/$tag.png" || true
+            if [ -n "$pid" ]; then
+              sample "$pid" 3 -file "$RUNNER_TEMP/ev/$tag-sample.txt" >/dev/null 2>&1 || true
+              sed -n '1,/^Thread_/p;/com.apple.main-thread/,/^ *$/p' "$RUNNER_TEMP/ev/$tag-sample.txt" | head -120
+              lsappinfo info -only name,pid "$pid" || true
+            fi
+            log show --last 2m --style compact --predicate 'process == "Wizard" OR process == "Wizard Host"' > "$RUNNER_TEMP/ev/$tag-log.txt" 2>&1 || true
+            tail -40 "$RUNNER_TEMP/ev/$tag-log.txt"
+            ls -la "$HOME/Library/Application Support/Wizard MVP" 2>&1 || true
+            defaults read org.humanitylabs.wizard.mvp 2>&1 | head -40 || true
+            ls -la "$HOME/Library/Logs/DiagnosticReports" 2>&1 | tail -5 || true
+          }
+          probe fresh
+          osascript -e 'tell application id "org.humanitylabs.wizard.mvp" to quit' || true
+          sleep 5; pkill -x Wizard || true; sleep 2
+          echo "=== second launch: prefs kept (This Mac chosen), data folder wiped (like the issue) ==="
+          defaults write org.humanitylabs.wizard.mvp backends -data "$(printf '[{"kind":"thisMac","name":"This Mac","url":"http://127.0.0.1:48030/"}]' | xxd -p | tr -d '\n')"
+          rm -rf "$HOME/Library/Application Support/Wizard MVP"
+          probe wiped
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-241-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/ev
