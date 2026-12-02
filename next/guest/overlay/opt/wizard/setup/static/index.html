@@ -41,6 +41,7 @@
   .primary:disabled { opacity: .45; cursor: default; box-shadow: none; }
   .ghost { background: transparent; color: var(--dim); padding-left: 0; }
   .choices { display: grid; gap: 12px; }
+  #pfChoices + .note + #stdChoices { margin-top: 12px; }
   .choice { text-align: left; background: #0f0e18; border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px;
     color: var(--text); font-weight: 500; display: flex; gap: 14px; align-items: center; transition: border .2s, transform .1s; }
   .choice:hover { border-color: #4a3f99; }
@@ -110,15 +111,22 @@
   <section data-step="2" class="hidden">
     <h1>Connect <span class="wname">its</span> brain</h1>
     <p class="lead" id="lead2">Your Wizard thinks with a language model. Pick how it connects. You can change this later.</p>
-    <!-- Private first (try-wizard#134, wizard-os DECISIONS #115; when the Mac or the box asks, try-wizard#171): Tinfoil
-         leads and is the only brain here; its sign-in is the wizard-tinfoil app's own, in the Welcome that follows. -->
+    <!-- Tinfoil (try-wizard#227: private mode is standard, offered on every box). With the box's private-first route
+         (try-wizard#134) it leads alone and its sign-in is the wizard-tinfoil app's own, in the Welcome that follows;
+         without it (every Mac disk so far) the owner pastes a Tinfoil API key here and setup makes the private agent. -->
     <div class="choices hidden" id="pfChoices">
-      <button class="choice" data-kind="private"><span class="ico">🔒</span><div><b>Tinfoil</b><span>Private AI. You sign in to Tinfoil in the next step.</span></div><span class="tag">Recommended</span></button>
+      <button class="choice" data-kind="private"><span class="ico">🔒</span><div><b>Tinfoil</b><span id="pfSub">Private AI. You sign in to Tinfoil in the next step.</span></div><span class="tag">Recommended</span></button>
     </div>
     <p class="note hidden" id="pfNote" style="margin-top:14px">Want Claude or ChatGPT too? Add one later as a second agent. Your private agent and its apps stay private.</p>
     <div class="choices" id="stdChoices">
-      <button class="choice" data-kind="chatgpt"><span class="ico">✦</span><div><b>Sign in with ChatGPT</b><span>Use your ChatGPT plan. Sign-in opens in your Mac browser.</span></div><span class="tag">Recommended</span></button>
+      <button class="choice" data-kind="chatgpt"><span class="ico">✦</span><div><b>Sign in with ChatGPT</b><span>Use your ChatGPT plan. Sign-in opens in your Mac browser.</span></div><span class="tag" id="chatgptTag">Recommended</span></button>
       <button class="choice" data-kind="apikey"><span class="ico">🔑</span><div><b>Use an API key</b><span>Anthropic or OpenRouter.</span></div></button>
+    </div>
+
+    <div class="sub" id="sub-private">
+      <label for="tinfoilKey">Tinfoil API key</label>
+      <input id="tinfoilKey" type="password" placeholder="Paste your Tinfoil key" autocomplete="off">
+      <p class="note" style="margin-top:10px">Make one at <b>dash.tinfoil.sh</b>, under API Keys. It stays on this Mac, with your private agent. Starting it takes a minute or two the first time.</p>
     </div>
 
     <div class="sub" id="sub-chatgpt">
@@ -231,18 +239,26 @@ $('#next1').addEventListener('click', async () => {
 // 2. Brain
 function applyPrivateFirst() {
   const on = pf.on === true
-  $('#pfChoices').classList.toggle('hidden', !on); $('#pfNote').classList.toggle('hidden', !on)
+  // Tinfoil is offered on every box (try-wizard#227); private first on = it is the only choice (try-wizard#134).
+  const offered = on || pf.offered === true
+  const direct = offered && !on && pf.supported !== true
+  $('#pfChoices').classList.toggle('hidden', !offered); $('#pfNote').classList.toggle('hidden', !on)
   $('#stdChoices').classList.toggle('hidden', on)
+  $('#chatgptTag').classList.toggle('hidden', offered)
+  $('#pfSub').textContent = direct ? 'Private AI. Paste your Tinfoil API key.' : 'Private AI. You sign in to Tinfoil in the next step.'
   $('#lead2').textContent = on
     ? 'Your Wizard thinks privately with Tinfoil, so your chats and apps stay private.'
     : 'Your Wizard thinks with a language model. Pick how it connects. You can change this later.'
   if (on && brainKind !== 'private') { brainKind = null; $('#next2').textContent = 'Connect'; $('#next2').disabled = true }
 }
+// Setup asks for the Tinfoil key itself when the box has no private-first route (try-wizard#227).
+const tinfoilHere = () => pf.supported !== true
 $$('.choice').forEach((btn) => btn.addEventListener('click', () => {
   brainKind = btn.dataset.kind
   $$('.choice').forEach((b) => b.classList.toggle('sel', b === btn))
   $('#sub-chatgpt').classList.toggle('show', brainKind === 'chatgpt')
   $('#sub-apikey').classList.toggle('show', brainKind === 'apikey')
+  $('#sub-private').classList.toggle('show', brainKind === 'private' && tinfoilHere())
   $('#err2').textContent = ''
   $('#next2').textContent = brainKind === 'chatgpt' ? 'Waiting for sign-in…' : 'Connect'
   $('#next2').disabled = brainKind === 'chatgpt'
@@ -334,15 +350,24 @@ $('#codexReopen').addEventListener('click', () => {
   if (attempt) api('/api/brain/chatgpt/open', { method: 'POST', body: JSON.stringify({ attempt }) }).catch(() => {})
 })
 $('#key').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#next2').click() })
+$('#tinfoilKey').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#next2').click() })
 
 $('#next2').addEventListener('click', async () => {
   $('#err2').textContent = ''
   if (brainKind === 'private') {
-    const btn = $('#next2'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>Connecting'
+    const btn = $('#next2'); btn.disabled = true
+    btn.innerHTML = tinfoilHere() ? '<span class="spinner"></span>Starting your private agent' : '<span class="spinner"></span>Connecting'
     try {
-      // The Welcome in Wizard UX takes over: Connect your AI, Tinfoil first, signed in inside the Tinfoil app.
-      const data = await api('/api/brain/private', { method: 'POST', body: '{}' })
-      location.replace(data.target)
+      await stopCodex()
+      // With the box's private-first route the Welcome in Wizard UX takes over (Connect your AI, Tinfoil first,
+      // signed in inside the Tinfoil app). Without it setup makes the private agent with this key (try-wizard#227).
+      const body = tinfoilHere() ? { key: $('#tinfoilKey').value } : {}
+      const data = await api('/api/brain/private', { method: 'POST', body: JSON.stringify(body) })
+      if (data.target) { location.replace(data.target); return }
+      $('#tinfoilKey').value = ''
+      state = data
+      btn.disabled = false; btn.textContent = 'Connect'
+      show(3)
       return
     } catch (err) { $('#err2').textContent = err.message }
     btn.disabled = false; btn.textContent = 'Connect'
@@ -392,6 +417,13 @@ $('#next3').addEventListener('click', () => { if (!$('#next3').onclick) show(4) 
 // and the key box empty, so the owner pastes the right key. Never shown as the Wizard's first words.
 function brainRefused(message, brain) {
   show(2)
+  if (brain?.kind === 'private') {
+    const choice = $('.choice[data-kind="private"]')
+    if (choice && brainKind !== 'private') choice.click()
+    $('#tinfoilKey').value = ''
+    $('#next2').textContent = 'Connect'; $('#next2').disabled = false
+    $('#tinfoilKey').focus()
+  }
   if (brain?.kind === 'apikey' && !pf.on) {
     const choice = $('.choice[data-kind="apikey"]')
     if (choice && brainKind !== 'apikey') choice.click()

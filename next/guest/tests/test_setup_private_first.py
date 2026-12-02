@@ -157,7 +157,22 @@ class PrivateFirstSetup(unittest.TestCase):
         self.assertNotIn("kind: 'free'", page)
         self.assertNotIn('"free"', (SETUP / "hermes_brain.py").read_text())
 
-    def test_private_brain_refused_while_off(self):
+    def test_choosing_tinfoil_is_the_ask_on_a_box_with_the_route(self):
+        # try-wizard#227: Tinfoil is offered on every box; with the route, choosing it turns private first on and
+        # hands over to the Welcome (it used to be refused until the Mac or the box had asked).
+        service = FakeAgentService()
+        (_, state), (status, body) = self.run_with(service, [("GET", "/api/state", None), ("POST", "/api/brain/private", {})])
+        self.assertTrue(state["privateFirst"]["offered"])
+        self.assertTrue(state["privateFirst"]["supported"])
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["target"], f"{server.PUBLIC_UX_ORIGIN}{server.UX_PATH}")
+        self.assertTrue(service.on)
+        saved = json.loads((self.root / "setup.json").read_text())
+        self.assertTrue(saved["done"])
+        self.assertTrue(saved["privateFirst"])
+
+    def test_private_brain_refused_when_forced_off(self):
+        os.environ["WIZARD_PRIVATE_FIRST"] = "0"
         service = FakeAgentService()
         [(status, body)] = self.run_with(service, [("POST", "/api/brain/private", {})])
         self.assertEqual(status, 409)
