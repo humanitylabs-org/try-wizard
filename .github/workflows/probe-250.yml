@@ -1,0 +1,65 @@
+name: probe-250 (temporary, removed before merge)
+on:
+  push:
+    branches: ['builder/250-*']
+    paths: ['.github/workflows/probe-250.yml']
+permissions:
+  contents: read
+jobs:
+  launch:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ['xcode-27', 'macos-26']
+        build: ['343/Wizard-0.8.32', '344/Wizard-0.8.33', '346/Wizard-0.8.35']
+    steps:
+      - name: Launch the published DMG from /Applications and ~/Applications
+        run: |
+          set -u
+          sw_vers; uname -a
+          ev="$RUNNER_TEMP/ev"; mkdir -p "$ev"
+          curl -fsSL -o "$RUNNER_TEMP/w.dmg" "https://downloads.aiwizards.com/mac-beta/${{ matrix.build }}.dmg"
+          mnt=$(mktemp -d); hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$RUNNER_TEMP/w.dmg" >/dev/null
+          ditto "$mnt/WizardOS.app" "$RUNNER_TEMP/src.app"; hdiutil detach "$mnt" >/dev/null
+          codesign -dvvv "$RUNNER_TEMP/src.app" 2>&1 | grep -E "Identifier|Format|CodeDirectory|Signature|Runtime|TeamIdentifier" || true
+          one() {  # $1 label, $2 dest, $3 quarantine value or none
+            label=$1; dest=$2; q=$3
+            pkill -9 -x Wizard 2>/dev/null; pkill -9 -f "Wizard Host" 2>/dev/null; sleep 1
+            rm -rf /Applications/WizardOS.app "$HOME/Applications/WizardOS.app"
+            mkdir -p "$(dirname "$dest")"
+            ditto "$RUNNER_TEMP/src.app" "$dest"
+            [ "$q" = none ] || xattr -w com.apple.quarantine "$q;$(printf %x $(date +%s));Safari;" "$dest"
+            defaults delete org.humanitylabs.wizard.mvp 2>/dev/null || true
+            rm -rf "$HOME/Library/Application Support/Wizard MVP"
+            echo "=== $label: $dest quarantine=$q"
+            xattr "$dest" | tr '\n' ' '; echo
+            spctl -a -vv "$dest" 2>&1 | head -3
+            start=$(date '+%Y-%m-%d %H:%M:%S')
+            ( open "$dest" >/dev/null 2>&1 ) &
+            pid=""
+            for i in $(seq 1 20); do sleep 1; pid=$(pgrep -x Wizard | head -1); [ -n "$pid" ] && break; done
+            sleep 12
+            if [ -z "$pid" ]; then echo "RESULT $label: no process"; return; fi
+            sample "$pid" 1 -file "$ev/$label-sample.txt" >/dev/null 2>&1
+            vmmap -summary "$pid" 2>&1 | grep -i -E "launched-suspended|has not started|Physical footprint:" | head -3
+            if grep -q "_dyld_start" "$ev/$label-sample.txt" && ! grep -q "main  (in Wizard)\|main (in Wizard)" "$ev/$label-sample.txt"; then st=STUCK_IN_DYLD; else st=RUNNING; fi
+            echo "RESULT $label: $st"
+            grep -m3 -E "_dyld_start|main \(in Wizard\)|NSApplicationMain" "$ev/$label-sample.txt" | sed 's/^[ +!:|]*//' | cut -c1-100
+            screencapture -x "$ev/$label.png" 2>/dev/null || true
+            log show --start "$start" --style compact --predicate 'process == "syspolicyd" OR process == "amfid" OR process == "CoreServicesUIAgent" OR (process == "kernel" AND (eventMessage CONTAINS "ASP" OR eventMessage CONTAINS "AMFI"))' 2>/dev/null | grep -v "^Timestamp" | grep -i -E "wizard|ASP:|AMFI|prompt|policy|notariz|GK|scan" | cut -c1-260 | head -25 > "$ev/$label-log.txt"
+            cat "$ev/$label-log.txt"
+          }
+          one sys-none /Applications/WizardOS.app none
+          one usr-none "$HOME/Applications/WizardOS.app" none
+          one sys-approved /Applications/WizardOS.app 01c1
+          one usr-approved "$HOME/Applications/WizardOS.app" 01c1
+          one sys-quar /Applications/WizardOS.app 0083
+          one usr-quar "$HOME/Applications/WizardOS.app" 0083
+          pkill -9 -x Wizard 2>/dev/null; true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-250-${{ matrix.os }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/ev
