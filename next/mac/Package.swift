@@ -40,7 +40,9 @@ let package = Package(
         .target(name: "WizardLaunchSafety", path: "Shared", exclude: ["Shared.swift"], sources: ["LaunchSafety.swift"]),
         .testTarget(name: "WizardLaunchSafetyTests", dependencies: ["WizardLaunchSafety"], path: "Tests/LaunchSafety"),
         .target(name: "WizardLoopbackOwner", path: "Shared", exclude: ["Shared.swift"], sources: ["LoopbackOwner.swift"]),
-        .testTarget(name: "WizardLoopbackOwnerTests", dependencies: ["WizardLoopbackOwner"], path: "Tests/LoopbackOwner")
+        .testTarget(name: "WizardLoopbackOwnerTests", dependencies: ["WizardLoopbackOwner"], path: "Tests/LoopbackOwner"),
+        .target(name: "WizardInstallLocation", path: "Shared", exclude: ["Shared.swift"], sources: ["InstallLocation.swift"]),
+        .testTarget(name: "WizardInstallLocationTests", dependencies: ["WizardInstallLocation"], path: "Tests/InstallLocation")
     ],
     swiftLanguageModes: [.v5]
 )
