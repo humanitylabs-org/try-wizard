@@ -310,8 +310,20 @@ final class CallDetector {
         }
     }
 
+    /// Core Audio answers from coreaudiod, which a busy or changing audio device can hold up: ask it off the main
+    /// thread and act on the answer there (try-wizard#241). One scan at a time.
+    private let scanQueue = DispatchQueue(label: "wizard.call-detector", qos: .utility)
+    private var scanning = false
     func check() {
-        micUsers = Self.inputUsers()
+        guard !scanning else { return }
+        scanning = true
+        scanQueue.async { [weak self] in
+            let users = Self.inputUsers()
+            DispatchQueue.main.async { self?.scanning = false; self?.checked(users) }
+        }
+    }
+    private func checked(_ users: [String]) {
+        micUsers = users
         guard Self.enabled, !MeetingRecorder.shared.isRecording, CallPrompt.shared.current == nil else { return }
         // Apps that stopped using the mic can prompt again next time.
         promptedApps = promptedApps.intersection(Set(micUsers))

@@ -9,6 +9,9 @@ Transcriber, and so on. The Mac window always opens this server first:
 * onboarding complete   -> redirect into the Wizard UX served by the wizard-shell app
 
 Brains (applied inside the hermes-agent engine container with stock Hermes code, see hermes_brain.py):
+* claude -> a Claude subscription sign-in, the same one the wizard-claude app runs (Claude Code's one-year
+            `setup-token`): the claude.ai sign-in page opens in the Mac's browser and the owner pastes back the code
+            it shows (try-wizard#251)
 * chatgpt-> Hermes' own OpenAI Codex device-code login; the sign-in page opens in the Mac's browser
 * apikey -> Anthropic or OpenRouter key saved to Hermes' .env
 Start free (the Nous free-tier starter brain) is no longer offered (try-wizard#208, James, 30 Nov 2026): WizardOS
@@ -36,7 +39,9 @@ the front door opens its Chats (`?agent=<id>`).
 from __future__ import annotations
 
 import asyncio
+import base64
 import errno
+import hashlib
 import json
 import os
 import secrets
@@ -70,11 +75,19 @@ PUBLIC_UX_ORIGIN = os.environ.get("WIZARD_PUBLIC_UX_ORIGIN", "http://127.0.0.1:4
 UX_PATH = "/wizard-os-home/"
 OPEN_URL_CMD = os.environ.get("WIZARD_OPEN_URL_CMD", "/opt/wizard/bin/wizard-open-url")
 CODEX_DEVICE_URL = "https://auth.openai.com/codex/device"
+# The Claude subscription sign-in link, exactly as the wizard-claude app's Claude Code builds it for `setup-token`
+# (claude.ai sign-in, inference only, paste-the-code redirect). hermes_brain.py `claude` finishes it with the same client.
+CLAUDE_AUTHORIZE_URL = "https://claude.com/cai/oauth/authorize"
+CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+CLAUDE_REDIRECT_URI = "https://platform.claude.com/oauth/code/callback"
+CLAUDE_SCOPE = "user:inference"
 
 _state_lock = threading.Lock()
 _codex: dict[str, Any] = {"status": "idle"}
 _codex_lock = threading.RLock()
 _codex_lifecycle = asyncio.Lock()
+# The one Claude sign-in in progress: {attempt, verifier, state, url}. Memory only (the verifier must never be stored).
+_claude: dict[str, Any] = {}
 _voice_retry_lock = asyncio.Lock()
 _voice_retry_at = -float("inf")
 VOICE_PATH = ROOT / "voice.json"
@@ -934,7 +947,7 @@ async def get_portrait(_: web.Request) -> web.StreamResponse:
     return web.FileResponse(PORTRAIT_PATH, headers={"Cache-Control": "no-store"})
 
 
-FREE_GONE = ("Start free is no longer part of setup. Sign in with ChatGPT, or use a Claude (Anthropic) "
+FREE_GONE = ("Start free is no longer part of setup. Sign in with Claude or ChatGPT, or use a Claude (Anthropic) "
              "or OpenRouter key.")
 
 
@@ -1037,6 +1050,93 @@ async def post_codex_cancel(request: web.Request) -> web.Response:
         return web.json_response({"status": "idle", "attempt": attempt})
 
 
+# ── brain: Claude (the Claude subscription sign-in of the wizard-claude app, try-wizard#251) ──
+# Claude's sign-in has no device code: the owner signs in on claude.ai in the Mac's browser, Anthropic's page shows a
+# code, and the owner pastes it here. Setup keeps the PKCE verifier in memory only; hermes_brain.py `claude` swaps the
+# code for the credential inside the Hermes engine, so the credential never passes through this server or the page.
+
+
+def _attempt_id(value: Any) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) else None
+
+
+def claude_sign_in_link(challenge: str, state: str) -> str:
+    from urllib.parse import urlencode
+    return CLAUDE_AUTHORIZE_URL + "?" + urlencode({
+        "code": "true", "client_id": CLAUDE_CLIENT_ID, "response_type": "code", "redirect_uri": CLAUDE_REDIRECT_URI,
+        "scope": CLAUDE_SCOPE, "code_challenge": challenge, "code_challenge_method": "S256", "state": state})
+
+
+def claude_pasted(text: Any) -> tuple[str, str]:
+    """(code, state) from what the owner pasted: Anthropic's `code#state`, or the whole callback address."""
+    text = "".join(str(text or "").split())
+    if "?" in text and "code=" in text:
+        from urllib.parse import parse_qs
+        query = parse_qs(urlsplit(text).query)
+        return (query.get("code") or [""])[0], (query.get("state") or [""])[0]
+    code, _, state = text.partition("#")
+    return code, state
+
+
+async def post_claude_start(request: web.Request) -> web.Response:
+    attempt = _attempt_id((await request.json()).get("attempt"))
+    if not attempt:
+        return json_error("A valid sign-in attempt ID is required.")
+    refused = await refuse_if_private_first()
+    if refused:
+        return refused
+    async with _codex_lifecycle:
+        with _codex_lock:
+            if _codex.get("status") != "idle":
+                return json_error("Cancel ChatGPT sign-in before changing brains.", 409)
+        verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode()
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        state = secrets.token_urlsafe(32)
+        url = claude_sign_in_link(challenge, state)
+        _claude.clear()
+        _claude.update(attempt=attempt, verifier=verifier, state=state, url=url)
+    opened = await asyncio.to_thread(open_on_mac, url)
+    return web.json_response({"status": "waiting", "attempt": attempt, "url": url, "openedOnMac": opened},
+                             headers={"Cache-Control": "no-store"})
+
+
+async def post_claude_open(request: web.Request) -> web.Response:
+    attempt = _attempt_id((await request.json()).get("attempt"))
+    if not attempt or _claude.get("attempt") != attempt:
+        return json_error("This sign-in is no longer current. Sign in with Claude again.", 409)
+    return web.json_response({"opened": await asyncio.to_thread(open_on_mac, _claude["url"]), "attempt": attempt})
+
+
+async def post_claude(request: web.Request) -> web.Response:
+    """The owner pasted Claude's code: finish the sign-in inside Hermes, then the wake-up check follows."""
+    body = await request.json()
+    attempt = _attempt_id(body.get("attempt"))
+    refused = await refuse_if_private_first()
+    if refused:
+        return refused
+    async with _codex_lifecycle:
+        with _codex_lock:
+            if _codex.get("status") != "idle":
+                return json_error("Cancel ChatGPT sign-in before changing brains.", 409)
+        if not attempt or _claude.get("attempt") != attempt:
+            return json_error("This sign-in is no longer current. Sign in with Claude again.", 409)
+        code, state = claude_pasted(body.get("code"))
+        if not code:
+            return json_error("Paste the code Claude showed you after you signed in.")
+        if state and state != _claude["state"]:
+            return json_error("That code is from another sign-in. Use the code from the page that just opened, "
+                              "or sign in with Claude again.")
+        try:
+            brain = await asyncio.to_thread(brain_exec, "claude", {
+                "code": code, "state": _claude["state"], "verifier": _claude["verifier"]})
+        except Exception as error:
+            return json_error(str(error) or "Claude sign-in failed. Sign in again.")
+        _claude.clear()  # a code works once; the next try starts a new sign-in
+        save_state(brain=brain, verified=False)
+        await restart_hermes()
+        return web.json_response(public_state())
+
+
 def _session_id(payload: Any) -> str | None:
     if isinstance(payload, dict):
         inner = payload.get("session")
@@ -1098,6 +1198,8 @@ def wake_up_failure(state: dict[str, Any], text: str, detail: Any = None) -> web
             message = f"{provider} didn't accept that key ({said}). Paste the right key and press Connect."
         elif brain.get("kind") == "chatgpt":
             message = f"ChatGPT didn't accept the sign-in ({said}). Sign in with ChatGPT again."
+        elif brain.get("kind") == "claude":
+            message = f"Claude didn't accept the sign-in ({said}). Sign in with Claude again."
         elif brain.get("kind") == "private":
             message = f"Tinfoil didn't accept that key ({said}). Paste the right Tinfoil API key and press Connect."
         else:
@@ -1436,6 +1538,9 @@ def build_app() -> web.Application:
         web.get("/api/brain/chatgpt", get_codex),
         web.post("/api/brain/chatgpt/open", post_codex_open),
         web.post("/api/brain/chatgpt/cancel", post_codex_cancel),
+        web.post("/api/brain/claude/start", post_claude_start),
+        web.post("/api/brain/claude/open", post_claude_open),
+        web.post("/api/brain/claude", post_claude),
         web.post("/api/verify", post_verify),
         web.post("/api/finish", post_finish),
         web.get("/api/phone", get_phone),

@@ -1,6 +1,11 @@
 [Unit]
 Description=Copy Tailscale Serve's Wizard paths into the Mac window's local ingress
 After=tailscaled.service wizard-local-proxy.service
+# Started by the 30 s timer and by wizard-local-routes.path on every App Manager publish (several writes per Store
+# install): never let systemd's start limit (5 in 10 s) fail the path unit and leave only the timer (try-wizard#248).
+StartLimitIntervalSec=0
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'if [ "$(/opt/wizard/bin/wizard-local-routes)" = changed ]; then systemctl reload wizard-local-proxy; fi'
+# Copies Serve's table, reloads the window's nginx only when a generated file changed, and copies again while the App
+# Manager is still writing links.json/apps.json.
+ExecStart=/opt/wizard/bin/wizard-local-routes --until-settled

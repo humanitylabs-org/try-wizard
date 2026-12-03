@@ -92,24 +92,24 @@ final class LoopbackBridge {
         self.hostPort = hostPort; self.guestPort = guestPort; self.vm = vm
     }
 
-    func start() {
-        fd = socket(AF_INET, SOCK_STREAM, 0)
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = hostPort.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let ok = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    /// Listening on its Mac port. A port another macOS user's Wizard holds stays unbound (try-wizard#234).
+    var isBound: Bool { fd >= 0 }
+    private(set) var lastErrno: Int32 = 0
+
+    /// Bind the Mac port (again, after a failure). Returns whether it is bound.
+    @discardableResult
+    func start() -> Bool {
+        if fd >= 0 { return true }
+        let (listening, code) = WizardLoopback.listen(port: hostPort)
+        guard listening >= 0 else {
+            lastErrno = code
+            log("bridge \(hostPort): bind/listen failed errno=\(code)"); return false
         }
-        guard ok == 0, listen(fd, 64) == 0 else {
-            log("bridge \(hostPort): bind/listen failed errno=\(errno)"); return
-        }
+        fd = listening; lastErrno = 0
         log("bridge 127.0.0.1:\(hostPort) -> guest vsock \(guestPort)")
         let t = Thread { [self] in
             while true {
-                let c = accept(fd, nil, nil)
+                let c = accept(listening, nil, nil)
                 if c < 0 { continue }
                 var one: Int32 = 1
                 setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -117,6 +117,7 @@ final class LoopbackBridge {
             }
         }
         t.start()
+        return true
     }
 
     private func connect(_ c: Int32) {
@@ -212,6 +213,11 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
     private var readyAt: Date?
     private var lastError: String?
     private var heldConnections: [VZVirtioSocketConnection] = []
+    /// Asked before every boot: nil = go, else why this WizardOS must not boot (try-wizard#234: another macOS user's
+    /// Wizard holds this Mac's Wizard ports, so this one would be unreachable and its window would show theirs).
+    var startBlocker: (() -> String?)?
+    /// host-status.json `loopback`: WizardLoopback.bound or .taken (try-wizard#234).
+    var loopback: String? { didSet { writeStatus() } }
 
     override init() {
         super.init()
@@ -229,6 +235,7 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
         cleanupColdSerial()
         Pipe2.dropAll()     // a forced stop doesn't call guestDidStop: never carry a connection into the new boot
         guard WizardShared.osInstalled else { state = .notInstalled; return }
+        if let blocked = startBlocker?() { fail(blocked); return }
         if let free = Self.freeBytes(), free < Self.minFreeToStart {
             fail(String(format: "Not enough free space on this Mac to run WizardOS safely (%.1f GB free, needs %.0f GB).",
                         Double(free) / 1e9, Double(Self.minFreeToStart) / 1e9))
@@ -639,6 +646,7 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
         if let r = readyAt { s["readyAt"] = r.timeIntervalSince1970 }
         if let secs = bootSeconds { s["bootSeconds"] = secs }
         if let e = lastError { s["error"] = e }
+        if let l = loopback { s["loopback"] = l }
         if let d = try? JSONSerialization.data(withJSONObject: s, options: [.prettyPrinted, .sortedKeys]) {
             try? d.write(to: WizardShared.statusFile, options: .atomic)
         }
@@ -710,7 +718,9 @@ final class HostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if WizardShared.devShell {
             bridges.append(LoopbackBridge(hostPort: WizardShared.devShellPort, guestPort: WizardShared.guestDevShellPort, vm: vm))
         }
-        bridges.forEach { $0.start() }
+        claimLoopback()
+        bridges.dropFirst(2).forEach { $0.start() }
+        vm.startBlocker = { [weak self] in self?.claimLoopback() }
 
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(command(_:)),
             name: Notification.Name("org.humanitylabs.wizard.mvp.host.command"), object: nil, suspensionBehavior: .deliverImmediately)
@@ -720,11 +730,30 @@ final class HostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         osUpdates.start()
         // A successful stop keeps the durable guest gate closed until the next local boot.
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            guard let self, self.vm.state == .running, !self.preparingUpdate, !self.guestPatchBusy,
+            guard let self, self.vm.state == .running, self.loopbackHeld, !self.preparingUpdate, !self.guestPatchBusy,
                   WizardShared.guestUpdatePayload == nil,
                   let token = WizardUpdate.json(WizardUpdate.maintenanceJournal)["token"] as? String else { return }
             WizardUpdate.releaseMaintenance(token)
         }
+    }
+
+    /// This Host holds the Mac's Wizard and setup ports, so what answers on them is its own WizardOS.
+    var loopbackHeld: Bool { bridges.prefix(2).allSatisfy(\.isBound) }
+
+    /// Bind the Wizard and setup ports (again: another macOS user's Wizard may have quit since). nil = held; else the
+    /// owner's words for why not, and host-status.json says `loopback: taken` so no probe trusts those ports
+    /// (try-wizard#234). Loopback ports are shared by every user on a Mac.
+    @discardableResult
+    func claimLoopback() -> String? {
+        let needed = Array(bridges.prefix(2))
+        for bridge in needed where !bridge.isBound { bridge.start() }
+        if let missing = needed.first(where: { !$0.isBound }) {
+            vm.loopback = WizardLoopback.taken
+            log("Wizard port \(missing.hostPort) is held by another program (another macOS user's Wizard?): not starting \(WizardOSName.text)")
+            return WizardLoopback.failure(port: missing.hostPort, errno: missing.lastErrno)
+        }
+        vm.loopback = WizardLoopback.bound
+        return nil
     }
 
     @objc func command(_ n: Notification) {
@@ -751,6 +780,8 @@ final class HostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
               let expires = request["expires"] as? Double, expires > Date().timeIntervalSince1970 else { return }
         let response = WizardUpdate.dir.appendingPathComponent("guest-response.json")
         if WizardUpdate.json(response)["nonce"] as? String == nonce { return }
+        // The lease would go to whatever answers on the Wizard port: never another macOS user's guest (try-wizard#234).
+        guard loopbackHeld else { try? WizardUpdate.write(["nonce": nonce, "state": "failed", "error": WizardLoopback.takenText], response); return }
         guestPatchBusy = true
         let apply: (String?) -> Void = { reason in
             if let reason { self.guestPatchBusy = false; try? WizardUpdate.write(["nonce": nonce, "state": "failed", "error": reason], response); return }
@@ -831,7 +862,9 @@ final class HostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         // A failed WizardOS has no agent work to protect: stop what is left (if anything) and update.
-        if self.vm.state == .stopped || self.vm.state == .notInstalled || self.vm.state == .error || WizardShared.coldBootstrapToken != nil { stopWhenIdle(nil) }
+        // Not holding the Wizard port = this WizardOS never booted, and the lease would reach another macOS user's
+        // guest (try-wizard#234): nothing of ours runs, so update without asking.
+        if self.vm.state == .stopped || self.vm.state == .notInstalled || self.vm.state == .error || WizardShared.coldBootstrapToken != nil || !loopbackHeld { stopWhenIdle(nil) }
         else { WizardUpdate.maintenance(nonce, onMissing: { [weak self] in self?.admitStandardGuest(stopWhenIdle) }, stopWhenIdle) }
     }
 
@@ -843,7 +876,9 @@ final class HostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .starting: text = "\(WizardOSName.text) is starting…"
         case .running: text = vm.bootSeconds.map { String(format: "Wizard is running (woke in %.1fs)", $0) } ?? "Wizard is running"
         case .stopping: text = "\(WizardOSName.text) is shutting down…"
-        case .error: text = "\(WizardOSName.text) hit a problem — see logs"
+        case .error: text = vm.loopback == WizardLoopback.taken
+            ? "\(WizardOSName.text) is running for another user on this Mac"
+            : "\(WizardOSName.text) hit a problem — see logs"
         }
         let line = osUpdates.statusText ?? text
         statusLine.title = line
