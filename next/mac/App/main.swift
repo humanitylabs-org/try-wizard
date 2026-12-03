@@ -810,6 +810,63 @@ enum WizardBundleRelaunch {
         NSLog("Wizard: renamed \(bundle.lastPathComponent) to \(target.lastPathComponent); reopening")
         exit(0)
     }
+
+    /// Opens `target` once this process has gone, so only one copy ever runs. False when that can't be arranged.
+    static func reopen(_ target: URL, after me: Int32) -> Bool {
+        let reopen = Process()
+        reopen.executableURL = URL(fileURLWithPath: "/bin/sh")
+        reopen.arguments = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; exec /usr/bin/open \"$2\"",
+                            "wizard-reopen", String(me), target.path]
+        do { try reopen.run(); return true } catch { return false }
+    }
+
+    /// try-wizard#250: opened from the DMG (or the translocated copy of a download), WizardOS installs itself into
+    /// ~/Applications and reopens from there, because some Macs never start an ad-hoc app in /Applications. True when
+    /// the app is about to reopen from ~/Applications: the caller must not start anything.
+    @MainActor static func installAndRelaunchIfNeeded() -> Bool {
+        let bundle = Bundle.main.bundleURL
+        let me = getpid()
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let target = WizardInstallLocation.target(home: home)
+        let facts = WizardInstallLocation.Facts(
+            bundle: bundle, home: home,
+            build: WizardInstallLocation.build(of: bundle) ?? Int.max,
+            installedBuild: WizardInstallLocation.build(of: target),
+            readOnlyVolume: (try? bundle.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly ?? false,
+            otherAppRunning: NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.appBundleID)
+                .contains { $0.processIdentifier != me },
+            hostRunning: !NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.hostBundleID).isEmpty,
+            updatePhase: WizardUpdate.json(WizardUpdate.journal)["phase"] as? String)
+        switch WizardInstallLocation.decide(facts) {
+        case .stay:
+            return false
+        case .open(let installed):
+            guard reopen(installed, after: me) else { return false }
+            NSLog("Wizard: \(installed.path) is already installed (build \(facts.installedBuild ?? 0)); opening it instead of \(bundle.path)")
+            exit(0)
+        case .install(let dest):
+            let fm = FileManager.default
+            let ok = WizardInstallLocation.install(
+                bundle, to: dest, pid: me,
+                copy: { WizardBoundedProcess.run("/usr/bin/ditto", [$0.path, $1.path], timeout: 120).status == 0 },
+                clearQuarantine: { WizardBoundedProcess.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", $0.path], timeout: 30).status == 0 },
+                trash: { old in
+                    var out: NSURL?
+                    do { try fm.trashItem(at: old, resultingItemURL: &out) } catch { return nil }
+                    return out as URL?
+                })
+            guard ok else {
+                NSLog("Wizard: couldn't install into \(dest.path); running from \(bundle.path)")
+                return false
+            }
+            guard reopen(dest, after: me) else {
+                NSLog("Wizard: installed \(dest.path) but couldn't reopen it; running from \(bundle.path)")
+                return false
+            }
+            NSLog("Wizard: installed into \(dest.path); reopening from there")
+            exit(0)
+        }
+    }
 }
 
 /// Double-click on the blank top bar, read from the system title-bar setting (issue #19).
@@ -1992,6 +2049,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)   // a failed tar must surface as a write error, not kill the app
         if WizardBundleRelaunch.renameAndRelaunchIfNeeded() { return }
+        if WizardBundleRelaunch.installAndRelaunchIfNeeded() { return }   // try-wizard#250: install into ~/Applications
         WizardHangRecorder.start()   // try-wizard#241: a stalled launch names its step in logs/app-hang.log
         NSApp.appearance = NSAppearance(named: .darkAqua)
         UserDefaults.standard.removeObject(forKey: "PWAIcon")   // try-wizard#86: the PWA icon is the bundle icon now; the old switch is gone
