@@ -225,7 +225,7 @@ held_in_dyld() { # $1 pid: 0 when macOS still holds the process before its first
   out=$(vmmap -summary "$pid" 2>&1 || $SUDO vmmap -summary "$pid" 2>&1 || true)
   grep -q 'launched-suspended' <<< "$out" && return 0
   out=$(sample "$pid" 1 2>/dev/null || $SUDO sample "$pid" 1 2>/dev/null || true)
-  grep -q '_dyld_start' <<< "$out" && ! grep -qE ' main  *\(in |NSApplicationMain|start  *\(in dyld\)' <<< "$out"
+  grep -q '_dyld_start' <<< "$out" && ! grep -qE ' main  *\(in |NSApplicationMain|[[:space:]]start  *\(in dyld\)' <<< "$out"  # not _dyld_start itself
 }
 
 watch_launch() { # $1 label: open $DEST, watch $BUNDLE_ID; 0 pass, 1 fail, 3 inconclusive
