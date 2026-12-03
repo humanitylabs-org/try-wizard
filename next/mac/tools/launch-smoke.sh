@@ -12,17 +12,25 @@
 #   - its main thread answers: an Accessibility request and an Apple event sent by pid come back within 5 s (each is
 #     used when this Mac lets the script send it; CI grants Accessibility), and the window server does not flag it
 #     "not responding" (the flag behind Force Quit's "(Not Responding)"). Hung = two failed checks in a row.
-# It runs this twice, from a fresh state each time:
+# It runs these passes, from a fresh state each time:
 #   approved       quarantine flags as after Privacy & Security > Open Anyway (user-approved bit 0x40; also
 #                  `spctl --add` where macOS still accepts it), Gatekeeper left as the machine has it
 #   unquarantined  quarantine attribute removed (`xattr -dr com.apple.quarantine`), the usual workaround
+#   dmg            (try-wizard#250) WizardOS double-clicked in the mounted DMG window, as the DMG tells owners: it must
+#                  install itself into ~/Applications and open its window from there. Skipped for a DMG from before
+#                  #250 (it still has the /Applications shortcut), and on a Mac whose ~/Applications already has
+#                  WizardOS unless CI=true.
+# Stuck in dyld (try-wizard#250): a process that is still held before its first instruction DYLD_WAIT seconds after
+# open (default 20; `vmmap` says "launched-suspended", or every main-thread sample is `_dyld_start`) fails at once,
+# named as such: that is macOS refusing to start the app (Gatekeeper), not the app hanging.
 #
 # The VM does not have to boot (GitHub's macOS runners have no nested virtualisation): a first-run screen, an error
 # overlay or a Host that can't start a VM all pass, as long as the window is up and the app's main thread answers.
 #
 # --self-test runs the same checks on a control app that opens a window and then blocks its main thread
-# (launch-smoke-hang.swift) and passes only if they call it hung, so a detector broken by a macOS update can't pass a
-# hanging release. CI runs it before the real test.
+# (launch-smoke-hang.swift) and passes only if they call it hung, then on a copy of it marked as an unapproved
+# download (macOS holds that one at `_dyld_start` behind Gatekeeper's dialog) and passes only if they call it stuck in
+# dyld; so a detector broken by a macOS update can't pass a hanging release. CI runs it before the real test.
 #
 # On failure it saves `sample <pid> 10` (app and Wizard Host), `log show --last 5m` for Wizard processes, a screenshot
 # and the probe timeline in the evidence dir, and exits 1. Exit 2 = the test itself could not run (bad DMG, no swiftc).
@@ -36,8 +44,9 @@ set -uo pipefail
 DMG_IN=${1:?usage: launch-smoke.sh <dmg path or URL> | --self-test [evidence dir]}
 EVIDENCE=${2:-$PWD/launch-smoke-evidence}
 LAUNCH_WAIT=${LAUNCH_WAIT:-60}
+DYLD_WAIT=${DYLD_WAIT:-20}
 HOLD=${HOLD:-20}
-PASSES=${PASSES:-approved unquarantined}
+PASSES=${PASSES:-approved unquarantined dmg}
 BUNDLE_ID=org.humanitylabs.wizard.mvp
 HOST_ID=org.humanitylabs.wizard.mvp.host
 DEST=/Applications/WizardOS.app
@@ -181,17 +190,51 @@ collect() { # $1 pass $2 reason: what the builder needs to see why it hung
   fi
 }
 
-run_pass() { # $1 pass; 0 pass, 1 fail, 3 inconclusive
+USER_APP="$HOME/Applications/WizardOS.app"
+run_pass() { # $1 pass; 0 pass, 1 fail, 3 inconclusive, 4 skipped
   say "---- pass: $1 ----"
   fresh
+  if [[ "$1" == dmg ]]; then
+    # try-wizard#250: the DMG tells owners to double-click WizardOS in its window; the app installs itself into
+    # ~/Applications and reopens from there.
+    if [[ -e "$MNT/Applications" ]]; then
+      echo "skipped: this DMG is from before try-wizard#250 (it still offers the /Applications shortcut)" > "$EVIDENCE/dmg-FAILED.txt"
+      return 4
+    fi
+    if [[ -e "$USER_APP" && "${CI:-}" != true ]]; then
+      echo "skipped: this Mac already has $USER_APP (the pass would replace it; runs on CI)" > "$EVIDENCE/dmg-FAILED.txt"
+      return 4
+    fi
+    rm -rf "$USER_APP"
+    local rc
+    OPEN_PATH=$SRC watch_launch dmg; rc=$?
+    (( rc == 0 )) || return $rc
+    if [[ "$RUNNING_PATH" != "$USER_APP" ]]; then
+      collect dmg "opened from the DMG, $APP_LABEL runs from ${RUNNING_PATH:-?}, not $USER_APP (it didn't install itself)"
+      return 1
+    fi
+    say "dmg: installed itself: $USER_APP (quarantine: $(xattr -p com.apple.quarantine "$USER_APP" 2>/dev/null || echo none))"
+    return 0
+  fi
   install_app "$1"
   watch_launch "$1"
 }
 
+held_in_dyld() { # $1 pid: 0 when macOS still holds the process before its first instruction (main thread at _dyld_start)
+  local pid=$1 out
+  out=$(vmmap -summary "$pid" 2>&1 || $SUDO vmmap -summary "$pid" 2>&1 || true)
+  grep -q 'launched-suspended' <<< "$out" && return 0
+  out=$(sample "$pid" 1 2>/dev/null || $SUDO sample "$pid" 1 2>/dev/null || true)
+  grep -q '_dyld_start' <<< "$out" && ! grep -qE ' main  *\(in |NSApplicationMain|start  *\(in dyld\)' <<< "$out"
+}
+
 watch_launch() { # $1 label: open $DEST, watch $BUNDLE_ID; 0 pass, 1 fail, 3 inconclusive
   local pass=$1 t0 now pid="" lastpid="" window=0 answered=0 hung=0 flagged=0 state ping ax axstate status held_from=0
+  local target=${OPEN_PATH:-$DEST}
+  RUNNING_PATH=""
   t0=$(date +%s)
-  /usr/bin/open "$DEST" 2> "$EVIDENCE/$pass-open.log" || say "open returned $?: $(cat "$EVIDENCE/$pass-open.log")"
+  # In the background: `open` itself waits while Gatekeeper shows a dialog.
+  ( /usr/bin/open "$target" 2> "$EVIDENCE/$pass-open.log" || say "open returned $?: $(cat "$EVIDENCE/$pass-open.log")" ) &
   while :; do
     now=$(( $(date +%s) - t0 ))
     status=$("$PROBE" status "$BUNDLE_ID")
@@ -216,6 +259,11 @@ watch_launch() { # $1 label: open $DEST, watch $BUNDLE_ID; 0 pass, 1 fail, 3 inc
     [[ "$state" == answered || "$axstate" == answered ]] && answered=1
     [[ "$axstate" == answered ]] && state="answered (accessibility)"
 
+    # try-wizard#250: held before its first instruction = macOS (Gatekeeper / system policy) never started it.
+    if [[ -n "$pid" && "$window" -lt 1 ]] && (( now >= DYLD_WAIT || hung >= 2 )) && held_in_dyld "$pid"; then
+      collect "$pass" "$APP_LABEL (pid $pid) is stuck in dyld ${now}s after open: macOS still holds it before its first instruction (launched-suspended, main thread at _dyld_start), no window"
+      return 1
+    fi
     if [[ -n "$pid" && $hung -ge 2 ]]; then
       collect "$pass" "$APP_LABEL (pid $pid) is not responding ${now}s after launch (main thread didn't answer, or the window server flags it unresponsive, twice in a row: ax=$axstate apple-event=$state flagged=$flagged)"
       return 1
@@ -223,7 +271,8 @@ watch_launch() { # $1 label: open $DEST, watch $BUNDLE_ID; 0 pass, 1 fail, 3 inc
     if [[ -n "$pid" && "$window" -ge 1 && $hung -eq 0 ]]; then
       (( held_from == 0 )) && { held_from=$now; say "$pass: up at ${now}s (pid $pid, window on screen, main thread: $state); holding ${HOLD}s"
         # Runs from a random /private/var/folders/.../AppTranslocation/ path when macOS translocated the quarantined copy.
-        say "$pass: running from $(/usr/bin/python3 -c 'import json,sys; a=json.loads(sys.argv[1])["apps"]; print(a[0]["path"] if a else "?")' "$status")"
+        RUNNING_PATH=$(/usr/bin/python3 -c 'import json,sys; a=json.loads(sys.argv[1])["apps"]; print(a[-1]["path"] if a else "")' "$status")
+        say "$pass: running from ${RUNNING_PATH:-?}"
         screencapture -x "$EVIDENCE/$pass-up.png" 2>/dev/null || true; }
       if (( now - held_from >= HOLD )); then
         if (( answered == 0 )); then
@@ -274,14 +323,31 @@ if (( SELF_TEST == 1 )); then
   LAUNCH_WAIT=40 HOLD=30
   watch_launch self-test; rc=$?
   quit_all
-  if (( rc == 1 )) && grep -q 'not responding' "$EVIDENCE/self-test-FAILED.txt" 2>/dev/null; then
-    mv "$EVIDENCE/self-test-FAILED.txt" "$EVIDENCE/self-test-detected.txt"
-    say "self-test PASS: the checks caught the hung control app ($(cat "$EVIDENCE/self-test-detected.txt"))"
-    echo "Launch test self-test: a hung control app is caught ($(sed 's/.*(main/(main/' "$EVIDENCE/self-test-detected.txt"))" >> "$SUMMARY"
+  if ! { (( rc == 1 )) && grep -q 'not responding' "$EVIDENCE/self-test-FAILED.txt" 2>/dev/null; }; then
+    say "self-test FAILED: the checks did not call a hung app hung (result $rc); the launch test can't be trusted"
+    echo "Launch test self-test **FAILED**: a hung control app was not caught; fix next/mac/tools/launch-smoke.sh" >> "$SUMMARY"
+    exit 1
+  fi
+  mv "$EVIDENCE/self-test-FAILED.txt" "$EVIDENCE/self-test-detected.txt"
+  say "self-test PASS: the checks caught the hung control app ($(cat "$EVIDENCE/self-test-detected.txt"))"
+  echo "Launch test self-test: a hung control app is caught ($(sed 's/.*(main/(main/' "$EVIDENCE/self-test-detected.txt"))" >> "$SUMMARY"
+
+  # try-wizard#250: the same control app marked as an unapproved browser download. macOS holds it before its first
+  # instruction (launched-suspended at _dyld_start) behind Gatekeeper's dialog: the checks must call it stuck in dyld.
+  say "---- self-test: the control app held at _dyld_start (unapproved download) ----"
+  dyl="$WORK/LaunchSmokeDyld/LaunchSmokeHang.app"; mkdir -p "$(dirname "$dyl")"; ditto "$ctl" "$dyl"
+  xattr -w com.apple.quarantine "0083;$(printf '%x' "$(date +%s)");Safari;$(uuidgen)" "$dyl"
+  DEST=$dyl LAUNCH_WAIT=45
+  watch_launch self-test-dyld; rc=$?
+  quit_all
+  if (( rc == 1 )) && grep -q 'stuck in dyld' "$EVIDENCE/self-test-dyld-FAILED.txt" 2>/dev/null; then
+    mv "$EVIDENCE/self-test-dyld-FAILED.txt" "$EVIDENCE/self-test-dyld-detected.txt"
+    say "self-test PASS: the checks caught the control app held in dyld ($(cat "$EVIDENCE/self-test-dyld-detected.txt"))"
+    echo "Launch test self-test: an app held at _dyld_start is caught" >> "$SUMMARY"
     exit 0
   fi
-  say "self-test FAILED: the checks did not call a hung app hung (result $rc); the launch test can't be trusted"
-  echo "Launch test self-test **FAILED**: a hung control app was not caught; fix next/mac/tools/launch-smoke.sh" >> "$SUMMARY"
+  say "self-test FAILED: the checks did not call an app held at _dyld_start stuck in dyld (result $rc); the launch test can't be trusted"
+  echo "Launch test self-test **FAILED**: an app held at _dyld_start was not caught; fix next/mac/tools/launch-smoke.sh" >> "$SUMMARY"
   exit 1
 fi
 
@@ -292,6 +358,9 @@ for pass in $PASSES; do
   case $rc in
     0) passed=$((passed + 1)) ;;
     3) echo "| $pass | inconclusive | $(cat "$EVIDENCE/$pass-FAILED.txt") |" >> "$EVIDENCE/summary.md"
+       rm -f "$EVIDENCE/$pass-FAILED.txt" ;;
+    4) say "$pass: $(cat "$EVIDENCE/$pass-FAILED.txt")"
+       echo "| $pass | skipped | $(cat "$EVIDENCE/$pass-FAILED.txt") |" >> "$EVIDENCE/summary.md"
        rm -f "$EVIDENCE/$pass-FAILED.txt" ;;
     *) failed=1; echo "| $pass | **FAIL** | $(cat "$EVIDENCE/$pass-FAILED.txt") |" >> "$EVIDENCE/summary.md" ;;
   esac

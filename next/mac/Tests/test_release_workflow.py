@@ -52,7 +52,9 @@ class ReleaseWorkflow(unittest.TestCase):
         text = WORKFLOW.read_text()
         self.assertNotIn('self-hosted', text)
         for runner in re.findall(r'runs-on:\s*(.+)', text):
-            self.assertIn(runner.strip(), ('macos-15', 'ubuntu-latest'))
+            self.assertIn(runner.strip(), ('macos-15', 'ubuntu-latest', '${{ matrix.os }}'))
+        # The launch test's matrix (try-wizard#250) is GitHub-hosted Apple silicon images only.
+        self.assertIn('os: [macos-15, xcode-27]', jobs()['launch-test'])
 
     def test_every_action_is_pinned_by_sha(self):
         for use in re.findall(r'uses:\s*(.+)', WORKFLOW.read_text()):
@@ -131,7 +133,10 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs.launch-test.result == 'success'", condition)
         test = jobs()['launch-test']
         self.assertIn('needs: build', test)
-        self.assertIn('runs-on: macos-15', test)   # Apple silicon
+        # Apple silicon, and (try-wizard#250) also the newest macOS image GitHub offers: xcode-27 runs macOS 27.
+        self.assertIn('runs-on: ${{ matrix.os }}', test)
+        self.assertIn('os: [macos-15, xcode-27]', test)
+        self.assertIn('fail-fast: false', test)
         self.assertNotIn('secrets.', test)
         self.assertNotIn('environment:', test)
         self.assertIn('next/mac/tools/launch-smoke.sh "$dmg" "$RUNNER_TEMP/launch-evidence"', test)
@@ -142,7 +147,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("inputs.dmg_url != '' && needs.build.result == 'skipped'", test)
         evidence = test.split('Upload the launch test', 1)[1]
         self.assertIn('if: always()', evidence)
-        self.assertIn('mac-launch-test-evidence', evidence)
+        self.assertIn('mac-launch-test-evidence-${{ matrix.os }}', evidence)
         # The dmg_url input reaches the shell through env, never interpolated into the script, and only from our CDN.
         self.assertIn('DMG_URL: ${{ inputs.dmg_url }}', test)
         self.assertEqual(test.count('${{ inputs.dmg_url }}'), 1)
@@ -155,8 +160,31 @@ class ReleaseWorkflow(unittest.TestCase):
         subprocess.run(['bash', '-n', str(ROOT / 'next/mac/tools/launch-smoke.sh')], check=True)
         self.assertTrue(os.access(ROOT / 'next/mac/tools/launch-smoke.sh', os.X_OK))
         for needle in ('com.apple.quarantine', 'sample "$pid" 10', "log show --last 5m", 'process CONTAINS', 'LOG_PROCESS=Wizard',
-                       '/usr/bin/open "$DEST"', 'approved unquarantined', 'LAUNCH_WAIT:-60'):
+                       '/usr/bin/open "$target"', 'approved unquarantined dmg', 'LAUNCH_WAIT:-60'):
             self.assertIn(needle, script)
+
+    def test_launch_smoke_names_a_process_held_in_dyld(self):
+        """try-wizard#250: macOS can hold the app before its first instruction (_dyld_start, launched-suspended), with
+        no window and no log of ours. The launch test fails on it after DYLD_WAIT seconds and says so, proves that on a
+        control app held behind Gatekeeper's dialog, and checks the DMG's own install path (~/Applications)."""
+        script = (ROOT / 'next/mac/tools/launch-smoke.sh').read_text()
+        self.assertIn('DYLD_WAIT=${DYLD_WAIT:-20}', script)
+        held = script[script.index('held_in_dyld() {'):]
+        held = held[:held.index('\n}\n')]
+        for needle in ('vmmap -summary', 'launched-suspended', '_dyld_start'):
+            self.assertIn(needle, held)
+        watch = script[script.index('watch_launch() {'):]
+        self.assertLess(watch.index('held_in_dyld "$pid"'), watch.index('is not responding'))
+        self.assertIn('is stuck in dyld', watch)
+        self.assertIn('( /usr/bin/open "$target"', watch)   # open waits while Gatekeeper shows a dialog
+        selftest = script[script.index('if (( SELF_TEST == 1 )); then'):]
+        self.assertIn('xattr -w com.apple.quarantine "0083;', selftest)
+        self.assertIn("grep -q 'stuck in dyld'", selftest)
+        dmg = script[script.index('run_pass() {'):script.index('held_in_dyld() {')]
+        self.assertIn('USER_APP="$HOME/Applications/WizardOS.app"', script)
+        self.assertIn('OPEN_PATH=$SRC watch_launch dmg', dmg)
+        self.assertIn('"$RUNNING_PATH" != "$USER_APP"', dmg)
+        self.assertIn('"$MNT/Applications"', dmg)   # a DMG from before #250 is skipped, not failed
         probe = (ROOT / 'next/mac/tools/launch-probe.swift').read_text()
         self.assertIn('CGWindowListCopyWindowInfo', probe)
         self.assertIn('CGSEventIsAppUnresponsive', probe)
@@ -732,6 +760,9 @@ class StageRelease(unittest.TestCase):
         self.assertIn('WizardOS 0.8.0', page)
         self.assertIn('build 310', page)
         self.assertIn('ab' * 32, page)
+        # try-wizard#250: the page says how the DMG installs (double-click in its window, ~/Applications).
+        self.assertIn('double-click WizardOS in its window', page)
+        self.assertIn('Applications folder in your home folder', page)
 
 
 if __name__ == '__main__':

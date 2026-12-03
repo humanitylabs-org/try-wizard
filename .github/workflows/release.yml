@@ -20,11 +20,13 @@ name: Mac release
 #              candidate updates itself to a test-only copy with the build raised by one (built by build, signed by
 #              sign, never published). Real Sparkle installs over a loopback feed; next/mac/tools/upgrade-test.py.
 #              publish waits for it, so a candidate whose updater is broken never reaches the live feed.
-#  launch-test (try-wizard#241) macos-15 (Apple silicon), no secrets, no environment. Every run, pull requests included,
-#              before publish: the built DMG is installed like a download on a clean Mac (quarantine set, then approved
-#              as Open Anyway leaves it; then with quarantine removed), opened with `open`, and must show a window and
-#              keep its main thread answering for 20s. A hang saves `sample` + `log show` as mac-launch-test-evidence and
-#              publish never runs. next/mac/tools/launch-smoke.sh. "Run workflow" with dmg_url tests an already
+#  launch-test (try-wizard#241, #250) macos-15 and xcode-27 (macOS 27, the newest image), Apple silicon, no secrets, no
+#              environment. Every run, pull requests included, before publish: the built DMG is installed in /Applications
+#              like a download on a clean Mac (quarantine set, then approved as Open Anyway leaves it; then with
+#              quarantine removed), opened with `open`, and must show a window and keep its main thread answering for
+#              20s; then WizardOS is double-clicked in the DMG and must install itself into ~/Applications and open. A
+#              process macOS still holds at _dyld_start after 20s fails as "stuck in dyld". A hang saves `sample` + `log
+#              show` as mac-launch-test-evidence-<os> and publish never runs. next/mac/tools/launch-smoke.sh. "Run workflow" with dmg_url tests an already
 #              published DMG instead (no build, nothing signed or published; any branch).
 #  4. tag      a real release tags the released commit v<version> and writes a GitHub release with the links.
 #
@@ -427,14 +429,19 @@ jobs:
           retention-days: 14
 
   launch-test:
-    name: Launch test (fresh Mac, quarantined DMG install, 60s)
+    name: Launch test on ${{ matrix.os }} (fresh Mac, DMG install, 60s)
     needs: build
     # Every run that built something, pull requests included, and a dmg_url run (build skipped on purpose).
     if: >-
       !cancelled() && (needs.build.result == 'success'
       || (github.event_name == 'workflow_dispatch' && inputs.dmg_url != '' && needs.build.result == 'skipped'))
-    runs-on: macos-15
-    timeout-minutes: 20
+    # try-wizard#250: also on the newest macOS image GitHub offers (xcode-27 runs macOS 27); publish needs every leg.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - name: Check out
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -470,7 +477,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mac-launch-test-evidence
+          name: mac-launch-test-evidence-${{ matrix.os }}
           path: ${{ runner.temp }}/launch-evidence/
           if-no-files-found: warn
           retention-days: 30
