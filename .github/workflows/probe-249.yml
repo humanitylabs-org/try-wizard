@@ -70,7 +70,8 @@ jobs:
           setup "$RUNNER_TEMP/branch/WizardOS.app"
           s=$(state); want "switch off: menu item hidden" "$s" "s['menuItem']['hidden'] is True"
           qa reset-open; s=$(state); want "switch off: Reset can't open" "$s" "s['open'] is False"
-          screencapture -x "$ev/off.png"
+          osascript -e 'tell application "System Events" to tell process "Wizard" to click menu bar item 2 of menu bar 1' >/dev/null 2>&1; sleep 1.5
+          screencapture -x "$ev/off-menu.png"; osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1; sleep 0.5
           defaults write $ID ResetAction -bool YES
           s=$(state); want "switch on: item shown, ends in ellipsis, no shortcut" "$s" "s['menuItem']=={'title':'Reset WizardOS…','hidden':False,'key':''}"
           osascript -e 'tell application "System Events" to tell process "Wizard" to click menu bar item 2 of menu bar 1' >/dev/null 2>&1; sleep 1.5
