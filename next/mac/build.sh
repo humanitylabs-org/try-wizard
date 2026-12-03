@@ -25,7 +25,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$HOST/Contents/MacOS" 
 mkdir -p "$APP/Contents/Frameworks"
 ditto "$SPARKLE_DIR/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 "${SWIFTC[@]}" Shared/Shared.swift Shared/LoopbackOwner.swift Shared/DiskIdentity.swift Shared/Brand.swift Shared/UpdateContract.swift Shared/StandardAdmission.swift Shared/LeaseRetry.swift Shared/GuestPatchCommand.swift Shared/HostTermination.swift Host/OSUpdates.swift Host/main.swift -framework Virtualization -framework AppKit -framework IOKit -o "$HOST/Contents/MacOS/Wizard Host"
-"${SWIFTC[@]}" Shared/Shared.swift Shared/LoopbackOwner.swift Shared/DiskIdentity.swift Shared/Brand.swift Shared/UpdateContract.swift Shared/ShellToken.swift Shared/OSDownload.swift Shared/AppUpdateStatus.swift Shared/ReadyUpdate.swift Shared/BackupContract.swift Shared/DownloadDestinations.swift Shared/FrontDoorHandoff.swift Shared/RollbackRetirement.swift Shared/DragRegions.swift Shared/BundledGuestUpdate.swift Shared/GuestUpdateNotice.swift Shared/LaunchSafety.swift Shared/BundleName.swift Shared/DockApps.swift Shared/NowPlaying.swift Shared/AppLocation.swift Shared/HostHandover.swift App/WizardBackup.swift App/WizardKeys.swift App/MeetingCapture.swift App/MeetingUI.swift App/WizardGuestActivation.swift App/WizardRollbackCleanup.swift App/WizardDockApps.swift App/WizardUpdater.swift App/WizardNowPlaying.swift App/main.swift -F "$SPARKLE_DIR" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks -framework Security -framework UniformTypeIdentifiers -framework CryptoKit -framework WebKit -framework AppKit -framework ServiceManagement -framework Carbon -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework ScreenCaptureKit -framework ApplicationServices -framework CoreLocation -framework MediaPlayer -o "$APP/Contents/MacOS/Wizard"
+"${SWIFTC[@]}" Shared/Shared.swift Shared/LoopbackOwner.swift Shared/DiskIdentity.swift Shared/Brand.swift Shared/UpdateContract.swift Shared/ShellToken.swift Shared/OSDownload.swift Shared/AppUpdateStatus.swift Shared/ReadyUpdate.swift Shared/BackupContract.swift Shared/DownloadDestinations.swift Shared/FrontDoorHandoff.swift Shared/RollbackRetirement.swift Shared/DragRegions.swift Shared/BundledGuestUpdate.swift Shared/GuestUpdateNotice.swift Shared/LaunchSafety.swift Shared/InstallLocation.swift Shared/BundleName.swift Shared/DockApps.swift Shared/NowPlaying.swift Shared/AppLocation.swift Shared/HostHandover.swift App/WizardBackup.swift App/WizardKeys.swift App/MeetingCapture.swift App/MeetingUI.swift App/WizardGuestActivation.swift App/WizardRollbackCleanup.swift App/WizardDockApps.swift App/WizardUpdater.swift App/WizardNowPlaying.swift App/main.swift -F "$SPARKLE_DIR" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks -framework Security -framework UniformTypeIdentifiers -framework CryptoKit -framework WebKit -framework AppKit -framework ServiceManagement -framework Carbon -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework ScreenCaptureKit -framework ApplicationServices -framework CoreLocation -framework MediaPlayer -o "$APP/Contents/MacOS/Wizard"
 # Stop here rather than ship an app that macOS 14 kills at launch (a required symbol it doesn't have).
 python3 check-launch-symbols.py "$APP/Contents/MacOS/Wizard" "$HOST/Contents/MacOS/Wizard Host"
 
@@ -135,7 +135,19 @@ du -sh "$APP"
 
 if [[ "${DMG:-1}" == 1 ]]; then
   STAGE=$OUT/obj/dmg; rm -rf "$STAGE"; mkdir -p "$STAGE"
-  ditto "$APP" "$STAGE/WizardOS.app"; ln -s /Applications "$STAGE/Applications"
+  # try-wizard#250: no /Applications shortcut. Some Macs (macOS 26/27) hold an ad-hoc app in /Applications before it
+  # starts; opened from here, WizardOS installs itself into ~/Applications (Shared/InstallLocation.swift).
+  ditto "$APP" "$STAGE/WizardOS.app"
+  cat > "$STAGE/How to install WizardOS.txt" <<'TXT'
+To install WizardOS, double-click WizardOS in this window.
+
+The first time, macOS may say it can't check the app: open System Settings > Privacy & Security, choose Open Anyway,
+then double-click WizardOS here again.
+
+WizardOS then installs itself into the Applications folder in your home folder (~/Applications) and opens from there.
+Please don't drag it into the main Applications folder: on some Macs (macOS 26 and 27) an app that is not yet
+notarized by Apple never opens from there.
+TXT
   rm -f "$OUT/Wizard-$VER.dmg"
   # hdiutil create fails intermittently on busy machines (seen on GitHub-hosted macos-15); retry before giving up.
   for attempt in 1 2 3; do
