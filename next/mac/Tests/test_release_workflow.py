@@ -191,6 +191,25 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('AXUIElementSetMessagingTimeout', probe)
         self.assertIn('while true { sleep(60) }', (ROOT / 'next/mac/tools/launch-smoke-hang.swift').read_text())
 
+    def test_held_in_dyld_sample_fallback(self):
+        """try-wizard#250: when vmmap says nothing, a sample whose main thread is only at `_dyld_start` is held; one that
+        reached `start (in dyld)` / `main` is running. The `start (in dyld)` exclusion must not match `_dyld_start`."""
+        script = (ROOT / 'next/mac/tools/launch-smoke.sh').read_text()
+        held = script[script.index('held_in_dyld() {'):]
+        held = held[:held.index('\n}\n') + 3]
+        held_sample = 'Call graph:\n    800 Thread_1   DispatchQueue_1\n      800 _dyld_start  (in dyld) + 0  [0x1]\n'
+        running = ('Call graph:\n    800 Thread_1\n      800 start  (in dyld) + 1942  [0x1]\n'
+                   '        800 main  (in Wizard) + 12  [0x2]\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'vmmap').write_text('#!/bin/sh\necho "Process: Wizard"\n')
+            for text, want in ((held_sample, 0), (running, 1)):
+                Path(tmp, 'sample').write_text('#!/bin/sh\ncat <<\'EOF\'\n' + text + 'EOF\n')
+                for tool in ('vmmap', 'sample'):
+                    os.chmod(Path(tmp, tool), 0o755)
+                rc = subprocess.run(['bash', '-c', held + 'SUDO=; held_in_dyld 123'],
+                                    env={**os.environ, 'PATH': tmp + os.pathsep + os.environ['PATH']}).returncode
+                self.assertEqual(rc, want, text)
+
     def test_tag_runs_after_a_publish_that_followed_a_skipped_upgrade_test(self):
         """try-wizard#195: an if without a status function gets an implicit success(), false after a skipped job."""
         tag = jobs()['tag']
