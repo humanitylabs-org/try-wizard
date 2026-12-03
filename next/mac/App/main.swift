@@ -2220,16 +2220,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try? FileManager.default.removeItem(at: WizardReset.responseFile)
         HostControl.send("reset")
         let start = Date()
-        var sentQuit = false, forced = false
+        final class Tries { var sentQuit = false; var forced = false }
+        let tries = Tries()
         func poll() {
             let answer = WizardUpdate.json(WizardReset.responseFile)
             if answer["state"] as? String == "refused" { done(answer["error"] as? String ?? "Wizard Host is busy."); return }
             if !HostControl.isRunning { done(nil); return }
             let waited = Date().timeIntervalSince(start)
             // A Host from an older build doesn't know `reset`: its ordinary Quit stops WizardOS the same clean way.
-            if waited > 10, answer["state"] == nil, !sentQuit { sentQuit = true; HostControl.send("quit") }
-            if waited > 150, !forced {
-                forced = true
+            if waited > 10, answer["state"] == nil, !tries.sentQuit { tries.sentQuit = true; HostControl.send("quit") }
+            if waited > 150, !tries.forced {
+                tries.forced = true
                 NSLog("Wizard: Wizard Host didn't stop for the reset in 150 s; force-quitting it")
                 NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.hostBundleID)
                     .filter { $0.bundleURL?.resolvingSymlinksInPath() == HostControl.embeddedHostURL.resolvingSymlinksInPath() }

@@ -43,7 +43,7 @@ enum WizardReset {
         for kept in plan.keep { NSLog("Wizard reset: keeping \(kept.path.path) (\(kept.reason))") }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", WizardResetPlan.helperScript, "wizard-reset", pids.map(String.init).joined(separator: " ")]
+        p.arguments = ["-c", WizardResetPlan.helperScript, "wizard-reset", pids.map { String($0) }.joined(separator: " ")]
             + plan.delete.map(\.path)
         p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": FileManager.default.homeDirectoryForCurrentUser.path]
         p.standardInput = FileHandle.nullDevice
