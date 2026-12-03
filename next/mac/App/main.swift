@@ -2620,11 +2620,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "reset-click":
             WizardReset.current?.buttons.first(where: { $0.title == arg })?.performClick(nil)
         case "reset-state":
+            resetMenu.menuNeedsUpdate(NSMenu())   // what a person sees when they open the menu now
             let a = WizardReset.current
             let s: [String: Any] = ["open": a != nil, "title": a?.messageText ?? "", "text": a?.informativeText ?? "",
                                     "buttons": a?.buttons.map { ["title": $0.title, "enabled": $0.isEnabled, "destructive": $0.hasDestructiveAction, "key": $0.keyEquivalent] } ?? [],
                                     "menuItem": resetMenu.items.last.map { ["title": $0.title, "hidden": $0.isHidden, "key": $0.keyEquivalent] } ?? [:],
-                                    "active": WizardReset.active]
+                                    "active": WizardReset.active, "switchOn": WizardReset.isOn]
             if let d = try? JSONSerialization.data(withJSONObject: s, options: [.prettyPrinted, .sortedKeys]) { try? d.write(to: URL(fileURLWithPath: "/tmp/wizard-mvp-qa-reset.json")) }
         case "update-quit": NSApp.terminate(nil)
         case "stall":

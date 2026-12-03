@@ -108,10 +108,24 @@ final class WizardResetConfirmation: NSObject, NSTextFieldDelegate {
         self.window = window; self.localWizard = localWizard; self.offerBackUp = offerBackUp; self.backUpNote = backUpNote
     }
 
+    private var keys: Any?
+
+    /// Return, Enter and Esc always mean Cancel here, also while the RESET field has the keyboard (a text field
+    /// otherwise eats Return, and a first button titled Cancel loses NSAlert's own Esc).
     private func show(_ a: NSAlert, _ done: @escaping (NSApplication.ModalResponse) -> Void) {
         alert = a
-        if let window { a.beginSheetModal(for: window) { r in self.alert = nil; done(r) } }
-        else { NSApp.activate(ignoringOtherApps: true); let r = a.runModal(); alert = nil; done(r) }
+        keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak a] e in
+            guard let a, e.window === a.window, [36, 76, 53].contains(e.keyCode) else { return e }
+            a.buttons.first?.performClick(nil)
+            return nil
+        }
+        let finish = { (r: NSApplication.ModalResponse) in
+            if let k = self.keys { NSEvent.removeMonitor(k); self.keys = nil }
+            self.alert = nil
+            done(r)
+        }
+        if let window { a.beginSheetModal(for: window) { r in finish(r) } }
+        else { NSApp.activate(ignoringOtherApps: true); finish(a.runModal()) }
     }
 
     func start(_ done: @escaping (WizardReset.Choice) -> Void) {

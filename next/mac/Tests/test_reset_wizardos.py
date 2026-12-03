@@ -149,6 +149,7 @@ class Wiring(unittest.TestCase):
         self.assertIn('let go = a.addButton(withTitle: "Continue…")\n        go.hasDestructiveAction = true\n        go.keyEquivalent = ""', self.flow)
         self.assertIn('let go = a.addButton(withTitle: "Erase and reset")\n        go.hasDestructiveAction = true\n        go.keyEquivalent = ""\n        go.isEnabled = false', self.flow)
         self.assertIn('done(r == .alertSecondButtonReturn && WizardResetPlan.confirms(typed) ? .erase(trash: trash) : .cancel)', self.flow)
+        self.assertIn('[36, 76, 53].contains(e.keyCode) else { return e }\n            a.buttons.first?.performClick(nil)', self.flow)
         self.assertIn('func sync() { erase?.isEnabled = WizardResetPlan.confirms(field?.stringValue ?? "") }', self.flow)
         self.assertIn('NSButton(checkboxWithTitle: "Also move \\(name) to the Trash", target: nil, action: nil)\n        trash.state = .off', self.flow)
         self.assertIn('if offerBackUp { a.addButton(withTitle: "Back Up First…")', self.flow)
