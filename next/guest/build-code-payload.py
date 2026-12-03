@@ -51,6 +51,8 @@ CODE = (
     'etc/systemd/system/wizard-local-proxy.service',
     'etc/systemd/system/wizard-local-routes.service',
     'etc/systemd/system/wizard-local-routes.timer',
+    # Copies the routes the moment the App Manager publishes an app, not up to 30 s later.
+    'etc/systemd/system/wizard-local-routes.path',
     # A second DNS route next to the Mac's NAT DNS, so image pulls resolve on every Mac (try-wizard#155).
     'etc/systemd/resolved.conf.d/50-wizard-dns.conf',
     # TCP packets small enough for every path through the Mac's NAT, so TLS to Nous works (try-wizard#208).

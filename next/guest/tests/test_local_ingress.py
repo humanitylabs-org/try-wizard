@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run the actual ingress config with disposable HTTP upstreams, never a VM."""
-import http.client,http.server,importlib.machinery,importlib.util,json,pathlib,shutil,socket,subprocess,tempfile,threading,time,unittest
+import http.client,http.server,importlib.machinery,importlib.util,json,os,pathlib,shutil,socket,subprocess,sys,tempfile,threading,time,unittest
 GUEST=pathlib.Path(__file__).parents[1]
 CONFIG=GUEST/'overlay/opt/wizard/local-proxy.conf'
 OWNER_INC=GUEST/'overlay/opt/wizard/local-proxy-owner.inc'
@@ -58,6 +58,23 @@ class Routes(unittest.TestCase):
    m.main()
    self.assertIn('Tailscale-User-Login "";',(m.OUT/'owner.conf').read_text())
    self.assertIn('Tailscale-User-Login "owner@wizard.local";',(m.OUT/'shell-owner.conf').read_text())
+ def test_same_serve_table_writes_the_same_routes_in_every_process(self):
+  # A set's order differs per process (PYTHONHASHSEED): equal-length mounts came out shuffled, so the 30 s timer
+  # rewrote routes.conf and reloaded nginx on most runs (269 reloads in 3 h on a Mac).
+  serve={'Web':{'box.example-tailnet.ts.net:8796':{'Handlers':{f'/{n}/':{'Proxy':f'http://127.0.0.1:{9000+i}'} for i,n in enumerate(['aa','bb','cc','dd','ee','ff'])}}}}
+  code=('import importlib.machinery,importlib.util,json\n'
+        f'l=importlib.machinery.SourceFileLoader("r",{str(ROUTES)!r});s=importlib.util.spec_from_loader("r",l);m=importlib.util.module_from_spec(s);l.exec_module(m)\n'
+        f'print(json.dumps(m.handlers({serve!r},8796)))')
+  outs={subprocess.run([sys.executable,'-c',code],env={**os.environ,'PYTHONHASHSEED':str(seed)},capture_output=True,text=True,check=True).stdout for seed in range(8)}
+  self.assertEqual(len(outs),1,outs)
+ def test_routes_follow_the_app_managers_publish_not_only_the_timer(self):
+  # A just-installed app opened before the next 30 s tick had no window route: the shell answered its path and the
+  # Agent Service refused the window's owner header ("This app opens here only on the box's own Wizard address.").
+  unit=(GUEST/'overlay/etc/systemd/system/wizard-local-routes.path').read_text()
+  for line in ('PathChanged=/home/wizard/.wizard-os/links.json','PathChanged=/home/wizard/.wizard-os/apps.json',
+               'Unit=wizard-local-routes.service','WantedBy=paths.target'):
+   self.assertIn(line,unit.splitlines())
+  self.assertIn("'etc/systemd/system/wizard-local-routes.path'",(GUEST/'build-code-payload.py').read_text())
  def test_window_host_follows_serve_origin_or_stays(self):
   self.assertIn('set $wz_served_host "box.example-tailnet.ts.net:8796";',self.m.shell_conf(8796,'https://box.example-tailnet.ts.net:8796'))
   self.assertIn('set $wz_served_host $http_host;',self.m.shell_conf(8796,''))

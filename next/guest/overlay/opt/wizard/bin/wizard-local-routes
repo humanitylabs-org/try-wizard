@@ -105,7 +105,9 @@ def handlers(serve: dict, port: int) -> list[tuple[str, str]]:
             if u.path and not SAFE_PATH.match(u.path):
                 continue
             rows.append((mount, f"http://127.0.0.1:{u.port}{u.path}"))
-    return sorted(set(rows), key=lambda r: -len(r[0]))
+    # Equal-length mounts in a fixed order too: a set's order differs per process, so the same Serve table rewrote
+    # routes.conf and reloaded nginx on most runs.
+    return sorted(set(rows), key=lambda r: (-len(r[0]), r))
 
 
 def location(mount: str, target: str) -> str:
