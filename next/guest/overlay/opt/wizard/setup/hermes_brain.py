@@ -4,6 +4,9 @@
 Commands (one JSON object per output line):
   apikey          stdin {"provider": "anthropic"|"openrouter", "key": "..."}
   codex           ChatGPT device login: prints {"status":"waiting","userCode":...}, then {"status":"signed-in",...}
+  claude          stdin {"code", "state", "verifier"}: finish the Claude subscription sign-in (try-wizard#251) the
+                  way the wizard-claude app's Claude Code `setup-token` does (one-year credential, user:inference), save
+                  it as Hermes' ANTHROPIC_TOKEN and make Anthropic the agent's provider. The credential stays here.
   soul            stdin {"name": "..."}: write SOUL.md
   codexmodels     the ChatGPT (openai-codex) models Hermes knows, preferred first: {"models": [...]}
   usemodel        stdin {"model": "..."}: make that ChatGPT model the agent's model (the sign-in stays)
@@ -18,6 +21,12 @@ API_KEY_PROVIDERS = {
     "openrouter": {"env": "OPENROUTER_API_KEY", "base_url": "https://openrouter.ai/api/v1", "label": "OpenRouter"},
 }
 CODEX_DEVICE_URL = "https://auth.openai.com/codex/device"
+# Claude Code's own sign-in (the pinned CLI in the wizard-claude app): its `setup-token` asks only for inference and a
+# one-year credential, with the paste-the-code redirect. setup's server.py builds the matching sign-in link.
+CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+CLAUDE_REDIRECT_URI = "https://platform.claude.com/oauth/code/callback"
+CLAUDE_TOKEN_URLS = ("https://platform.claude.com/v1/oauth/token", "https://console.anthropic.com/v1/oauth/token")
+CLAUDE_YEAR_S = 31536000
 
 
 def say(obj):
@@ -59,9 +68,73 @@ def apikey():
     save_env_value(spec["env"], key)
     os.environ[spec["env"]] = key
     provider = str(body["provider"])
+    if provider == "anthropic":
+        # A Claude sign-in made earlier (`claude` below) sits in ANTHROPIC_TOKEN, which Hermes reads before
+        # ANTHROPIC_API_KEY: drop it, or the key the owner just pasted would never be used.
+        forget_claude_sign_in()
     model = default_model(provider)
     set_model(provider, spec["base_url"], model)
     say({"kind": "apikey", "provider": provider, "model": model, "label": f"{spec['label']} key"})
+
+
+def forget_claude_sign_in():
+    from hermes_cli.config import remove_env_value
+    remove_env_value("ANTHROPIC_TOKEN")
+    os.environ.pop("ANTHROPIC_TOKEN", None)
+
+
+def claude_exchange(payload):
+    """POST the code exchange to Anthropic's token endpoint (the live host first, the old one as fallback)."""
+    import urllib.error
+    import urllib.request
+    last = "Claude's sign-in service couldn't be reached. Try again in a moment."
+    for url in CLAUDE_TOKEN_URLS:
+        # Anthropic refuses token requests that look like a browser or claude-code; the CLI itself sends axios's.
+        request = urllib.request.Request(url, data=payload, method="POST", headers={
+            "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "axios/1.7.9"})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.loads(response.read().decode() or "{}")
+        except urllib.error.HTTPError as error:
+            if error.code in (404, 405) or error.code >= 500:
+                continue
+            try:
+                said = json.loads(error.read().decode() or "{}")
+            except ValueError:
+                said = {}
+            finally:
+                error.close()
+            detail = said.get("error_description") or said.get("error") if isinstance(said, dict) else ""
+            if isinstance(detail, dict):
+                detail = detail.get("message") or detail.get("type") or ""
+            if error.code == 429:
+                raise RuntimeError("Claude's sign-in is busy right now. Wait a minute, then sign in again.")
+            raise RuntimeError("Claude didn't accept that code" + (f" ({str(detail)[:120]})" if detail else "")
+                               + ". Sign in again and paste the new code.")
+        except (urllib.error.URLError, OSError, ValueError):
+            continue
+    raise RuntimeError(last)
+
+
+def claude():
+    body = json.loads(sys.stdin.read() or "{}")
+    code, state, verifier = (str(body.get(k, "")).strip() for k in ("code", "state", "verifier"))
+    if not code or not state or not verifier:
+        raise RuntimeError("Paste the whole code from the Claude page.")
+    result = claude_exchange(json.dumps({
+        "grant_type": "authorization_code", "code": code, "redirect_uri": CLAUDE_REDIRECT_URI,
+        "client_id": CLAUDE_CLIENT_ID, "code_verifier": verifier, "state": state, "expires_in": CLAUDE_YEAR_S,
+    }).encode())
+    credential = str(result.get("access_token") or "") if isinstance(result, dict) else ""
+    if not credential or any(ch.isspace() for ch in credential):
+        raise RuntimeError("Claude's sign-in finished without a usable sign-in. Sign in again.")
+    from hermes_cli.config import save_env_value
+    # Hermes reads ANTHROPIC_TOKEN first and treats it as a Claude subscription sign-in (Bearer + Claude Code identity).
+    save_env_value("ANTHROPIC_TOKEN", credential)
+    os.environ["ANTHROPIC_TOKEN"] = credential
+    model = default_model("anthropic")
+    set_model("anthropic", API_KEY_PROVIDERS["anthropic"]["base_url"], model)
+    say({"kind": "claude", "provider": "anthropic", "model": model, "label": "Claude account"})
 
 
 def codex():
@@ -133,7 +206,7 @@ def soul():
 
 if __name__ == "__main__":
     try:
-        {"apikey": apikey, "codex": codex, "soul": soul, "codexmodels": codexmodels,
+        {"apikey": apikey, "codex": codex, "claude": claude, "soul": soul, "codexmodels": codexmodels,
          "usemodel": usemodel}[sys.argv[1]]()
     except Exception as error:  # surfaced to the onboarding page
         say({"error": str(error) or error.__class__.__name__})
