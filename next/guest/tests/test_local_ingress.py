@@ -71,10 +71,47 @@ class Routes(unittest.TestCase):
   # A just-installed app opened before the next 30 s tick had no window route: the shell answered its path and the
   # Agent Service refused the window's owner header ("This app opens here only on the box's own Wizard address.").
   unit=(GUEST/'overlay/etc/systemd/system/wizard-local-routes.path').read_text()
-  for line in ('PathChanged=/home/wizard/.wizard-os/links.json','PathChanged=/home/wizard/.wizard-os/apps.json',
+  for line in ('PathChanged=/var/lib/tailscale/tailscaled.state','PathChanged=/home/wizard/.wizard-os/links.json','PathChanged=/home/wizard/.wizard-os/apps.json',
                'Unit=wizard-local-routes.service','WantedBy=paths.target'):
    self.assertIn(line,unit.splitlines())
   self.assertIn("'etc/systemd/system/wizard-local-routes.path'",(GUEST/'build-code-payload.py').read_text())
+  service=(GUEST/'overlay/etc/systemd/system/wizard-local-routes.service').read_text().splitlines()
+  # Several writes per Store install: systemd's start limit (5 in 10 s) must never turn the path unit off.
+  self.assertIn('StartLimitIntervalSec=0',service)
+  self.assertIn('ExecStart=/opt/wizard/bin/wizard-local-routes --until-settled',service)
+ def test_a_publish_during_a_copy_is_copied_too(self):
+  # systemd drops a path event that comes while the service runs. One Store install writes apps.json (the run starts,
+  # Serve has no route yet), then Serve + links.json during that run: the copy must go again, or the route waited 30 s.
+  with tempfile.TemporaryDirectory() as td:
+   td=pathlib.Path(td);links=td/'links.json';apps=td/'apps.json';links.write_text('{}');apps.write_text('{}')
+   m=self.m;m.OUT=td/'run';m.SHELL_COMPOSE=[];m.shell_port=lambda:8796;m.PUBLISHED=[links,apps];m.QUIET_SECONDS=0.3
+   reloads=td/'reloads';m.RELOAD_CMD=[sys.executable,'-c',f'open({str(reloads)!r},"a").write("r")']
+   serve={'Web':{'box.example-tailnet.ts.net:8796':{'Handlers':{'/files/':{'Proxy':'http://127.0.0.1:8794/files/'}}}}}
+   reads=[]
+   def ts(*a):
+    if a==('status',):return {'Self':{'UserID':1},'User':{'1':{'LoginName':'owner@wizard.local'}}}
+    reads.append(1);seen=json.loads(json.dumps(serve))
+    if len(reads)==1:   # the App Manager publishes right after this first copy read Serve
+     serve['Web']['box.example-tailnet.ts.net:8796']['Handlers']['/wizardos-tracker/']={'Proxy':'http://127.0.0.1:9796'}
+     links.write_text('{"tracker":1}')
+    return seen
+   m.tailscale_json=ts
+   m.main(['--until-settled'])
+   self.assertEqual(len(reads),2)
+   self.assertIn('wizardos\\-tracker',(m.OUT/'routes.conf').read_text())
+   self.assertEqual(reloads.read_text(),'rr')   # the first copy's files, then the tracker route
+   m.main(['--until-settled'])                  # nothing changed: one copy, no reload
+   self.assertEqual(len(reads),3)
+   self.assertEqual(reloads.read_text(),'rr')
+   # A publish just after a copy (the App Manager's Serve call is slow) lands while the service still runs: caught too.
+   def later():
+    serve['Web']['box.example-tailnet.ts.net:8796']['Handlers']['/late/']={'Proxy':'http://127.0.0.1:9797'}
+    apps.write_text('{"late":1}')
+   threading.Timer(0.1,later).start()
+   m.main(['--until-settled'])
+   self.assertEqual(len(reads),5)
+   self.assertIn('late/',(m.OUT/'routes.conf').read_text())
+   self.assertEqual(reloads.read_text(),'rrr')
  def test_window_host_follows_serve_origin_or_stays(self):
   self.assertIn('set $wz_served_host "box.example-tailnet.ts.net:8796";',self.m.shell_conf(8796,'https://box.example-tailnet.ts.net:8796'))
   self.assertIn('set $wz_served_host $http_host;',self.m.shell_conf(8796,''))

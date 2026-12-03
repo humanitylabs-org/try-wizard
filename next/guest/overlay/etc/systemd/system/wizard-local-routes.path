@@ -1,9 +1,12 @@
 [Unit]
 Description=Copy Tailscale Serve's Wizard paths into the Mac window as soon as the App Manager publishes an app
 [Path]
-# The App Manager writes links.json right after it adds an app's Serve route, and apps.json when the shell learns the
-# app's Wizard path. The 30 s timer alone left a just-installed app's first open without a window route; the shell then
-# answered it and the Agent Service refused the window ("This app opens here only on the box's own Wizard address.").
+# tailscaled rewrites its state file the moment Serve's config changes (the App Manager's `tailscale serve --bg`), well
+# before the Store reports the app installed. The App Manager writes links.json after it has gone through every app's
+# Serve route, and apps.json when the shell learns the app's Wizard path. The 30 s timer alone left a just-installed
+# app's first open without a window route; the shell then answered it and the Agent Service refused the window
+# ("This app opens here only on the box's own Wizard address.", try-wizard#248).
+PathChanged=/var/lib/tailscale/tailscaled.state
 PathChanged=/home/wizard/.wizard-os/links.json
 PathChanged=/home/wizard/.wizard-os/apps.json
 Unit=wizard-local-routes.service
