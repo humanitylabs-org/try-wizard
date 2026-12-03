@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ['xcode-27', 'macos-15']
+        os: ['xcode-27']
     steps:
       - uses: actions/download-artifact@v4
         with: {name: branch-dmg, path: '${{ runner.temp }}'}
@@ -63,7 +63,11 @@ jobs:
             log show --last 1m --style compact --predicate 'process == "Wizard"' 2>/dev/null | grep -E "Wizard: (installed|couldn|.*already installed)" | cut -c1-220 | head -3
           }
           mount_dmg() { hdiutil attach -nobrowse "$RUNNER_TEMP/branch.dmg" | tail -1 | awk -F'\t' '{print $NF}'; }
-          echo "=== DMG contents"; m=$(mount_dmg); ls -la "$m"; cat "$m/How to install WizardOS.txt"; hdiutil detach -force "$m" >/dev/null
+          echo "=== DMG contents"; m=$(mount_dmg); ls -la "$m"; cat "$m/How to install WizardOS.txt"
+          open "$m"; sleep 4; screencapture -x "$ev/after-dmg-window.png"; osascript -e 'tell application "Finder" to close every window'; hdiutil detach -force "$m" >/dev/null
+          curl -fsSL -o "$RUNNER_TEMP/before.dmg" https://downloads.aiwizards.com/mac-beta/346/Wizard-0.8.35.dmg
+          b=$(hdiutil attach -nobrowse "$RUNNER_TEMP/before.dmg" | tail -1 | awk -F'\t' '{print $NF}'); open "$b"; sleep 4; screencapture -x "$ev/before-dmg-window.png"
+          osascript -e 'tell application "Finder" to close every window'; hdiutil detach -force "$b" >/dev/null
           echo "=== 1. double-click WizardOS in the DMG window (read-only volume)"
           reset; m=$(mount_dmg); open "$m/WizardOS.app"; check 1-dmg "$U/Contents/MacOS"
           echo "=== 2. a browser download approved with Open Anyway that Gatekeeper translocates"
