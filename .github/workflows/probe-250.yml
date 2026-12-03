@@ -16,8 +16,9 @@ jobs:
         build: ['343/Wizard-0.8.32', '344/Wizard-0.8.33', '346/Wizard-0.8.35']
     steps:
       - name: Launch the published DMG from /Applications and ~/Applications
+        shell: bash --noprofile --norc {0}
         run: |
-          set -u
+          set +e
           sw_vers; uname -a
           ev="$RUNNER_TEMP/ev"; mkdir -p "$ev"
           curl -fsSL -o "$RUNNER_TEMP/w.dmg" "https://downloads.aiwizards.com/mac-beta/${{ matrix.build }}.dmg"
