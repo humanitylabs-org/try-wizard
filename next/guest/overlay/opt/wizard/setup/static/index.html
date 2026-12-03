@@ -123,6 +123,7 @@
     </div>
     <p class="note hidden" id="pfNote" style="margin-top:14px">Want Claude or ChatGPT too? Add one later as a second agent. Your private agent and its apps stay private.</p>
     <div class="choices" id="stdChoices">
+      <button class="choice" data-kind="claude"><span class="ico">✳</span><div><b>Sign in with Claude</b><span>Use your Claude plan. Sign-in opens in your Mac browser.</span></div></button>
       <button class="choice" data-kind="chatgpt"><span class="ico">✦</span><div><b>Sign in with ChatGPT</b><span>Use your ChatGPT plan. Sign-in opens in your Mac browser.</span></div><span class="tag" id="chatgptTag">Recommended</span></button>
       <button class="choice" data-kind="apikey"><span class="ico">🔑</span><div><b>Use an API key</b><span>Anthropic or OpenRouter.</span></div></button>
     </div>
@@ -131,6 +132,15 @@
       <label for="tinfoilKey">Tinfoil API key</label>
       <input id="tinfoilKey" type="password" placeholder="Paste your Tinfoil key" autocomplete="off">
       <p class="note" style="margin-top:10px">Make one at <b>dash.tinfoil.sh</b>, under API Keys. It stays on this Mac, with your private agent. Starting it takes a minute or two the first time.</p>
+    </div>
+
+    <!-- Claude (try-wizard#251): the wizard-claude app's Claude subscription sign-in. Claude shows a code after the
+         owner signs in; it is pasted here and setup finishes the sign-in inside Hermes. -->
+    <div class="sub" id="sub-claude">
+      <p class="note" id="claudeHelp">Opening Claude's sign-in page…</p>
+      <label for="claudeCode">Code from Claude</label>
+      <input id="claudeCode" type="text" placeholder="Paste the code Claude shows you" autocomplete="off" spellcheck="false">
+      <button class="ghost hidden" id="claudeReopen" style="margin-top:10px">Open the sign-in page again</button>
     </div>
 
     <div class="sub" id="sub-chatgpt">
@@ -262,14 +272,62 @@ $$('.choice').forEach((btn) => btn.addEventListener('click', () => {
   brainKind = btn.dataset.kind
   $$('.choice').forEach((b) => b.classList.toggle('sel', b === btn))
   $('#sub-chatgpt').classList.toggle('show', brainKind === 'chatgpt')
+  $('#sub-claude').classList.toggle('show', brainKind === 'claude')
   $('#sub-apikey').classList.toggle('show', brainKind === 'apikey')
   $('#sub-private').classList.toggle('show', brainKind === 'private' && tinfoilHere())
   $('#err2').textContent = ''
   $('#next2').textContent = brainKind === 'chatgpt' ? 'Waiting for sign-in…' : 'Connect'
-  $('#next2').disabled = brainKind === 'chatgpt'
+  $('#next2').disabled = brainKind === 'chatgpt' || brainKind === 'claude'
   if (brainKind === 'chatgpt') startCodex()
   else stopCodex()
+  if (brainKind === 'claude') queueCodex(startClaude, codexGeneration)
 }))
+
+// Claude (try-wizard#251): the sign-in page opens in the Mac browser; Claude then shows a code to paste back here.
+let claudeAttempt = null
+let claudeStarting = null
+async function startClaude() {
+  const attempt = crypto.randomUUID().replaceAll('-', '')
+  claudeAttempt = null; claudeStarting = attempt
+  $('#claudeCode').value = ''; $('#claudeReopen').classList.add('hidden')
+  $('#claudeHelp').textContent = 'Opening Claude\'s sign-in page…'
+  const s = await api('/api/brain/claude/start', { method: 'POST', body: JSON.stringify({ attempt }) })
+  if (claudeStarting !== attempt || brainKind !== 'claude') return
+  claudeAttempt = attempt
+  const help = $('#claudeHelp')
+  if (s.openedOnMac) {
+    help.innerHTML = 'We opened <b>claude.ai</b> in your Mac browser. Sign in with your Claude account and press <b>Authorize</b>. Claude then shows a code: copy it and paste it here.'
+  } else {
+    help.textContent = 'Open this sign-in page in your Mac browser, sign in with your Claude account and press Authorize. Claude then shows a code: copy it and paste it here. '
+    const link = document.createElement('a'); link.href = s.url; link.target = '_blank'; link.rel = 'noopener'
+    link.textContent = 'Claude sign-in page'; help.append(link)
+  }
+  $('#claudeReopen').classList.remove('hidden')
+  $('#claudeCode').focus()
+}
+$('#claudeCode').addEventListener('input', (e) => { if (brainKind === 'claude') $('#next2').disabled = !e.target.value.trim() || !claudeAttempt })
+$('#claudeCode').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !$('#next2').disabled) $('#next2').click() })
+$('#claudeReopen').addEventListener('click', () => {
+  const attempt = claudeAttempt
+  if (attempt) api('/api/brain/claude/open', { method: 'POST', body: JSON.stringify({ attempt }) })
+    .catch((err) => { if (err.status === 409 && brainKind === 'claude') queueCodex(startClaude, codexGeneration) })
+})
+async function connectClaude() {
+  const btn = $('#next2'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>Connecting'
+  const attempt = claudeAttempt
+  try {
+    state = await api('/api/brain/claude', { method: 'POST', body: JSON.stringify({ attempt, code: $('#claudeCode').value }) })
+    claudeAttempt = null; $('#claudeCode').value = ''
+    btn.textContent = 'Connect'
+    show(3)
+    return
+  } catch (err) {
+    $('#err2').textContent = err.message
+    // A used or stale sign-in can't be finished: start a fresh one (the page opens again in the Mac browser).
+    if (err.status === 409 && brainKind === 'claude') await queueCodex(startClaude, codexGeneration).catch(() => {})
+  }
+  btn.textContent = 'Connect'; btn.disabled = !$('#claudeCode').value.trim()
+}
 
 function invalidateCodex() {
   ++codexGeneration
@@ -379,6 +437,11 @@ $('#next2').addEventListener('click', async () => {
     return
   }
   if (brainKind === 'chatgpt') { $('#next2').textContent = 'Waiting for sign-in…'; $('#next2').disabled = true; startCodex(); return }
+  if (brainKind === 'claude') {
+    if (claudeAttempt && $('#claudeCode').value.trim()) await connectClaude()
+    else { $('#next2').textContent = 'Connect'; $('#next2').disabled = true; queueCodex(startClaude, codexGeneration) }
+    return
+  }
   const btn = $('#next2'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>Connecting'
   const kind = brainKind
   const stopped = stopCodex()
@@ -445,6 +508,11 @@ function brainRefused(message, brain) {
     $('#tinfoilKey').value = ''
     $('#next2').textContent = 'Connect'; $('#next2').disabled = false
     $('#tinfoilKey').focus()
+  }
+  if (brain?.kind === 'claude' && !pf.on) {
+    // A refused Claude sign-in: start a fresh one (the sign-in page opens again in the Mac browser).
+    const choice = $('.choice[data-kind="claude"]')
+    if (choice) choice.click()
   }
   if (brain?.kind === 'apikey' && !pf.on) {
     const choice = $('.choice[data-kind="apikey"]')
