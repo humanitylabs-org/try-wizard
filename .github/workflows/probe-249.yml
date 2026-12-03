@@ -1,0 +1,134 @@
+name: probe-249 (temporary, removed before merge)
+on:
+  push:
+    branches: ['builder/249-*']
+    paths: ['.github/workflows/probe-249.yml', 'next/mac/**']
+permissions:
+  contents: read
+env:
+  SPARKLE_VERSION: '2.10.0'
+  SPARKLE_SHA256: c2bf58aa8387266ac179357b1415d6f2635f044da8be41042af32425dae6da0c
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build this branch's app (ad-hoc, like a release)
+        env: {VER: 0.8.36, BUILD: '347', RELEASE_ID: '${{ github.sha }}', SIGN_IDENTITY: '-'}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/sparkle.tar.xz" "https://github.com/sparkle-project/Sparkle/releases/download/$SPARKLE_VERSION/Sparkle-$SPARKLE_VERSION.tar.xz"
+          echo "$SPARKLE_SHA256  $RUNNER_TEMP/sparkle.tar.xz" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/sparkle" && tar -xJf "$RUNNER_TEMP/sparkle.tar.xz" -C "$RUNNER_TEMP/sparkle"
+          export SPARKLE_DIR="$RUNNER_TEMP/sparkle"
+          SPARKLE_PUBLIC_KEY=$(tr -d '[:space:]' < next/mac/release/sparkle-public-key.txt)
+          export SPARKLE_PUBLIC_KEY SPARKLE_FEED="https://downloads.aiwizards.com/mac/appcast.xml"
+          python3 next/guest/build-code-payload.py --out "$RUNNER_TEMP/guest-update" --source-rev "$GITHUB_SHA"
+          export GUEST_UPDATE_PAYLOAD="$RUNNER_TEMP/guest-update"
+          next/mac/build.sh
+          ditto next/mac/dist/Wizard.app "$RUNNER_TEMP/branch/WizardOS.app"
+          xcrun swiftc -O next/mac/tools/update-qa-notify.swift -o "$RUNNER_TEMP/qa"
+          curl -fsSL -o "$RUNNER_TEMP/before.dmg" https://downloads.aiwizards.com/mac-beta/347/Wizard-0.8.36.dmg
+      - name: Reset WizardOS like an owner would
+        shell: bash --noprofile --norc {0}
+        run: |
+          set +e
+          sw_vers
+          ev="$RUNNER_TEMP/ev"; mkdir -p "$ev"; fails=0
+          U="$HOME/Applications/WizardOS.app"; D="$HOME/Library/Application Support/Wizard MVP"; F="$HOME/Wizard"
+          QA="$RUNNER_TEMP/qa"; ID=org.humanitylabs.wizard.mvp
+          qa() { "$QA" "$@"; sleep 1.2; }
+          state() { rm -f /tmp/wizard-mvp-qa-reset.json; qa reset-state; cat /tmp/wizard-mvp-qa-reset.json 2>/dev/null | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)))' || echo '{}'; }
+          want() { if echo "$2" | python3 -c "import json,sys; s=json.load(sys.stdin); sys.exit(0 if ($3) else 1)"; then echo "PASS $1"; else echo "FAIL $1: $2"; fails=$((fails+1)); fi; }
+          procs() { pgrep -lx Wizard; pgrep -lf 'Wizard Host.app/Contents/MacOS/Wizard Host'; }
+          clean() { pkill -9 -x Wizard; pkill -9 -f 'MacOS/Wizard Host'; sleep 1; rm -rf "$U" "$D" "$F" "$HOME/.Trash/WizardOS"* "$HOME/Library/Caches/$ID"* "$HOME/Library/WebKit/$ID"* "$HOME/Library/HTTPStorages/$ID"* "$HOME/Library/Saved Application State/$ID"*; defaults delete $ID 2>/dev/null; defaults delete $ID.host 2>/dev/null; }
+          setup() {  # $1 = app to install; a set-up Mac: a Wizard connected, a local WizardOS disk, a files folder, caches
+            clean; mkdir -p "$HOME/Applications" "$F" "$D/os/boot"; ditto "$1" "$U"
+            echo mine > "$F/my-note.txt"
+            echo '{"version":"0.4.0"}' > "$D/os/manifest.json"; : > "$D/os/boot/vmlinux"; : > "$D/os/boot/initrd"; mkfile -n 64m "$D/os/disk.img"
+            printf '{"path":"%s","explicit":true}' "$F" > "$D/files-folder.json"
+            mkdir -p "$HOME/Library/Caches/$ID/x" "$HOME/Library/Saved Application State/$ID.savedState"; echo c > "$HOME/Library/Caches/$ID/x/c"
+            mkdir -p "$HOME/Library/Caches/com.example.other"; echo keep > "$HOME/Library/Caches/com.example.other/keep"
+            defaults write $ID QAHooks -bool YES
+            open "$U"; sleep 8
+            qa connect "http://127.0.0.1:9/"; qa update-host-start; sleep 6
+            echo "   running: $(procs | tr '\n' ' ')"
+          }
+          echo "=== BEFORE (published 0.8.36): deleting the data folder while WizardOS runs"
+          b=$(hdiutil attach -nobrowse -readonly "$RUNNER_TEMP/before.dmg" | tail -1 | awk -F'\t' '{print $NF}')
+          setup "$b/WizardOS.app"; hdiutil detach -force "$b" >/dev/null
+          screencapture -x "$ev/before-running.png"
+          rm -rf "$D"; echo "   deleted $D at $(date +%T)"
+          for i in $(seq 1 20); do sleep 1; [ -e "$D" ] && { echo "   it came back after ${i}s: $(ls "$D" | tr '\n' ' ')"; break; }; done
+          [ -e "$D" ] || echo "   not back after 20 s while running"
+          echo "   quit the app window (Host keeps running): $(osascript -e 'quit app "WizardOS"' 2>&1)"; sleep 5
+          echo "   after quitting the app: data folder $( [ -e "$D" ] && echo "exists: $(ls "$D" | tr '\n' ' ')" || echo absent ); running: $(procs | tr '\n' ' ')"
+          open "$U"; sleep 6; echo "   reopened: data folder $( [ -e "$D" ] && echo "exists: $(ls "$D" | tr '\n' ' ')" || echo absent ); defaults: $(defaults read $ID 2>/dev/null | wc -l | tr -d ' ') lines"
+
+          echo "=== AFTER (this branch): switch off, nothing changes"
+          setup "$RUNNER_TEMP/branch/WizardOS.app"
+          s=$(state); want "switch off: menu item hidden" "$s" "s['menuItem']['hidden'] is True"
+          qa reset-open; s=$(state); want "switch off: Reset can't open" "$s" "s['open'] is False"
+          screencapture -x "$ev/off.png"
+          defaults write $ID ResetAction -bool YES
+          s=$(state); want "switch on: item shown, ends in ellipsis, no shortcut" "$s" "s['menuItem']=={'title':'Reset WizardOS…','hidden':False,'key':''}"
+          osascript -e 'tell application "System Events" to tell process "Wizard" to click menu bar item 2 of menu bar 1' >/dev/null 2>&1; sleep 1.5
+          screencapture -x "$ev/on-menu.png"; osascript -e 'tell application "System Events" to key code 53' >/dev/null 2>&1; sleep 0.5
+
+          echo "=== step 1: Return and Esc cancel"
+          qa reset-open; s=$(state); echo "   $s"
+          want "step 1 is open with Cancel first (Return), Continue… red, Back Up First…" "$s" "s['open'] and [b['title'] for b in s['buttons']]==['Cancel','Continue…','Back Up First…'] and s['buttons'][0]['key']=='\r' and s['buttons'][1]['destructive'] and s['buttons'][1]['key']==''"
+          want "step 1 lists what goes and what stays" "$s" "'its whole disk, with its chats, apps and memory' in s['text'] and 'your files folder (~/Wizard)' in s['text'] and 'any Wizard on another computer or server' in s['text'] and 'backup key saved in Keychain' in s['text']"
+          screencapture -x "$ev/step1.png"
+          qa reset-key return; s=$(state); want "Return cancels step 1" "$s" "s['open'] is False"
+          qa reset-open; qa reset-key escape; s=$(state); want "Esc cancels step 1" "$s" "s['open'] is False"
+          [ -e "$D/os/disk.img" ] && echo "PASS nothing erased after Return/Esc" || { echo "FAIL data gone after cancel"; fails=$((fails+1)); }
+
+          echo "=== step 2: only RESET enables Erase and reset; Return and Esc cancel"
+          qa reset-open; qa reset-click "Continue…"; s=$(state); echo "   $s"
+          want "step 2 open, Erase and reset red and disabled" "$s" "s['open'] and s['title']=='Type RESET to erase WizardOS' and [b['title'] for b in s['buttons']]==['Cancel','Erase and reset'] and s['buttons'][1]['enabled'] is False and s['buttons'][1]['destructive'] and s['buttons'][0]['key']=='\r'"
+          screencapture -x "$ev/step2-empty.png"
+          for w in reset Reset 'RESET ' RESE; do qa reset-type "$w"; s=$(state); want "typing '$w' keeps it disabled" "$s" "s['buttons'][1]['enabled'] is False"; done
+          qa reset-type RESET; s=$(state); want "typing RESET enables it" "$s" "s['buttons'][1]['enabled'] is True"
+          screencapture -x "$ev/step2-typed.png"
+          qa reset-key return; s=$(state); want "Return cancels step 2 even with RESET typed" "$s" "s['open'] is False"
+          qa reset-open; qa reset-click "Continue…"; qa reset-type RESET; qa reset-key escape; s=$(state); want "Esc cancels step 2" "$s" "s['open'] is False"
+          [ -e "$D/os/disk.img" ] && echo "PASS nothing erased after cancelling step 2" || { echo "FAIL data gone after cancel"; fails=$((fails+1)); }
+
+          echo "=== erase"
+          qa reset-open; qa reset-click "Continue…"; qa reset-type RESET
+          echo "   before erase: running: $(procs | tr '\n' ' ')"
+          "$QA" reset-click "Erase and reset"; t0=$(date +%s)
+          gone=""; for i in $(seq 1 30); do sleep 1; if [ ! -e "$D" ] && [ -z "$gone" ]; then gone=$i; fi; done
+          echo "   data folder gone after ${gone:-never} s; 30 s later: $( [ -e "$D" ] && echo "BACK: $(ls "$D")" || echo absent )"
+          [ -n "$gone" ] && [ ! -e "$D" ] && echo "PASS data folder gone within 30 s and stays gone" || { echo "FAIL data folder"; fails=$((fails+1)); }
+          [ -z "$(procs)" ] && echo "PASS no WizardOS or Wizard Host process" || { echo "FAIL still running: $(procs)"; fails=$((fails+1)); }
+          defaults read $ID >/dev/null 2>&1 && { echo "FAIL defaults read $ID works: $(defaults read $ID | head -5)"; fails=$((fails+1)); } || echo "PASS defaults read $ID fails"
+          defaults read $ID.host >/dev/null 2>&1 && { echo "FAIL host defaults remain"; fails=$((fails+1)); } || echo "PASS defaults read $ID.host fails"
+          [ "$(cat "$F/my-note.txt")" = mine ] && echo "PASS files folder untouched" || { echo "FAIL files folder"; fails=$((fails+1)); }
+          [ -e "$HOME/Library/Caches/com.example.other/keep" ] && echo "PASS other apps' caches untouched" || { echo "FAIL other caches"; fails=$((fails+1)); }
+          left=$(ls -d "$HOME/Library/Caches/$ID"* "$HOME/Library/WebKit/$ID"* "$HOME/Library/HTTPStorages/$ID"* "$HOME/Library/Saved Application State/$ID"* 2>/dev/null)
+          [ -z "$left" ] && echo "PASS caches, WebKit, HTTPStorages, saved state erased" || { echo "FAIL left: $left"; fails=$((fails+1)); }
+          [ -e "$U" ] && echo "PASS app stays installed (Trash box was off)" || { echo "FAIL app gone"; fails=$((fails+1)); }
+          log show --last 3m --style compact --predicate 'eventMessage CONTAINS "wizard-reset" OR eventMessage CONTAINS "Wizard reset"' 2>/dev/null | tail -5
+          echo "=== reopen: first run like a new Mac"
+          open "$U"; sleep 10; screencapture -x "$ev/reopened.png"
+          echo "   saved Wizards after reopening: $(defaults read $ID backends 2>/dev/null | wc -c | tr -d ' ') bytes (0 = none)"
+          pkill -9 -x Wizard; sleep 1
+
+          echo "=== erase with Also move WizardOS to the Trash"
+          setup "$RUNNER_TEMP/branch/WizardOS.app"; defaults write $ID ResetAction -bool YES
+          qa reset-open; qa reset-check-trash; qa reset-click "Continue…"; qa reset-type RESET; "$QA" reset-click "Erase and reset"
+          sleep 30
+          [ ! -e "$U" ] && ls "$HOME/.Trash" | grep -q '^WizardOS' && echo "PASS app is in the Trash: $(ls "$HOME/.Trash" | grep WizardOS)" || { echo "FAIL app not in Trash"; fails=$((fails+1)); }
+          [ ! -e "$D" ] && echo "PASS data folder gone" || { echo "FAIL data folder: $(ls "$D")"; fails=$((fails+1)); }
+          [ -z "$(procs)" ] && echo "PASS nothing relaunched in 30 s" || { echo "FAIL running: $(procs)"; fails=$((fails+1)); }
+          [ "$(cat "$F/my-note.txt")" = mine ] && echo "PASS files folder untouched" || { echo "FAIL files folder"; fails=$((fails+1)); }
+          clean
+          echo "FAILS=$fails"; [ "$fails" = 0 ]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-249
+          path: ${{ runner.temp }}/ev

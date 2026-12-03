@@ -457,6 +457,8 @@ enum HostControl {
 
     /// Internal MVP: start on demand, never register or change daily login services.
     static func ensureRunning() {
+        // Reset WizardOS… is erasing this Mac's WizardOS: nothing may start the Host again (try-wizard#249).
+        guard !WizardReset.active else { NSLog("Wizard: reset in progress; not launching Wizard Host"); return }
         guard !hasForeignRunner else { NSLog("Wizard: another candidate's Host is running; not launching or controlling it"); return }
         if !isRunning {
             let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = false; cfg.addsToRecentItems = false
@@ -2033,6 +2035,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let statusMenu = WizardStatusMenu()
     let statusActions = WizardStatusActions()
     var backup: WizardBackupController?
+    let resetMenu = WizardResetMenuSync()
     var bindingsTimer: Timer?
     var quitDeadline: TimeInterval = 0
     var quitTimer: Timer?
@@ -2149,6 +2152,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if controller.showsLocalSetup { showMainWindow(); continue }
             WizardAppWindows.shared.open(link.appId, path: link.path)
         }
+    }
+
+    // MARK: Reset WizardOS… (try-wizard#249)
+
+    /// What runs now that a reset must not cut short (the Host answers for its own WizardOS updates).
+    @MainActor func resetRefusal() -> String? {
+        WizardResetPlan.refusal(.init(backup: backup?.isBusy == true,
+                                      appUpdate: WizardUpdater.shared.isPreparing || WizardUpdater.shared.handoverActive,
+                                      installing: controller.installer.busy,
+                                      recording: WizardUpdater.shared.isRecording(),
+                                      foreignHost: HostControl.hasForeignRunner), name: WizardOSName.text)
+    }
+
+    @MainActor @objc func resetWizardOS(_ sender: Any?) {
+        guard WizardReset.isOn, !WizardReset.active, WizardReset.current == nil else { return }
+        showMainWindow()
+        if let why = resetRefusal() { WizardReset.tell("\(WizardOSName.text) can't be reset right now", why, window: controller.window); return }
+        let local = WizardShared.osInstalled
+        WizardReset.confirm(window: controller.window, localWizard: local, offerBackUp: local) { [weak self] choice in
+            guard let self else { return }
+            switch choice {
+            case .cancel: return
+            case .backUp: self.backup?.backUp()
+            case .erase(let trash): self.runReset(trash: trash)
+            }
+        }
+    }
+
+    @MainActor func runReset(trash: Bool) {
+        if let why = resetRefusal() { WizardReset.tell("\(WizardOSName.text) can't be reset right now", why, window: controller.window); return }
+        WizardReset.active = true
+        controller.showOverlay("Resetting \(WizardOSName.text)", "Stopping \(WizardOSName.text) on this Mac…", spinning: true)
+        stopHostForReset { [weak self] refusal in
+            guard let self else { return }
+            if let refusal {
+                WizardReset.active = false
+                self.controller.begin()
+                WizardReset.tell("\(WizardOSName.text) wasn't reset", refusal + "\n\nNothing was erased.", window: self.controller.window)
+                return
+            }
+            // An older build may have registered the Host as a login item: make sure it can't start again.
+            let login = SMAppService.loginItem(identifier: WizardShared.hostBundleID)
+            if login.status == .enabled || login.status == .requiresApproval { try? login.unregister() }
+            self.controller.showOverlay("Resetting \(WizardOSName.text)", "Erasing this Mac's \(WizardOSName.text) data…", spinning: true)
+            let plan = WizardReset.currentPlan()
+            // Let WebKit drop its own website data first, so nothing is written back while the app quits.
+            WKWebsiteDataStore.default().removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {
+                guard WizardReset.launchEraser(plan, waitFor: [getpid()]) else {
+                    WizardReset.active = false
+                    self.controller.begin()
+                    WizardReset.tell("\(WizardOSName.text) wasn't reset", "The eraser couldn't start. Nothing was erased.", window: self.controller.window)
+                    return
+                }
+                if trash { WizardReset.trashApp(Bundle.main.bundleURL) }
+                CapsLockRemap.removeBeforeQuit()
+                NSLog("Wizard: reset; quitting so the eraser can finish")
+                exit(0)
+            }
+        }
+    }
+
+    /// Asks this app's Wizard Host to stop WizardOS cleanly (forced only after its 90 s budget) and quit. nil = no
+    /// Host of ours is running any more; else why the reset can't go ahead (the Host is updating WizardOS, …).
+    @MainActor func stopHostForReset(_ done: @escaping (String?) -> Void) {
+        guard HostControl.isRunning else { done(nil); return }
+        try? FileManager.default.removeItem(at: WizardReset.responseFile)
+        HostControl.send("reset")
+        let start = Date()
+        var sentQuit = false, forced = false
+        func poll() {
+            let answer = WizardUpdate.json(WizardReset.responseFile)
+            if answer["state"] as? String == "refused" { done(answer["error"] as? String ?? "Wizard Host is busy."); return }
+            if !HostControl.isRunning { done(nil); return }
+            let waited = Date().timeIntervalSince(start)
+            // A Host from an older build doesn't know `reset`: its ordinary Quit stops WizardOS the same clean way.
+            if waited > 10, answer["state"] == nil, !sentQuit { sentQuit = true; HostControl.send("quit") }
+            if waited > 150, !forced {
+                forced = true
+                NSLog("Wizard: Wizard Host didn't stop for the reset in 150 s; force-quitting it")
+                NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.hostBundleID)
+                    .filter { $0.bundleURL?.resolvingSymlinksInPath() == HostControl.embeddedHostURL.resolvingSymlinksInPath() }
+                    .forEach { $0.forceTerminate() }
+            }
+            if waited > 160 { done("Wizard Host didn't stop. Quit it from its menu-bar icon, then try again."); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: poll)
+        }
+        poll()
     }
 
     @MainActor @objc func addAppsToDock(_ sender: Any?) {
@@ -2381,6 +2471,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appMenu.addItem(withTitle: "Hide Wizard", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Wizard", action: #selector(requestGuardedQuit(_:)), keyEquivalent: "q").target = self
+        // try-wizard#249: last, below Quit's group, no shortcut; hidden unless the ResetAction switch is on.
+        resetMenu.items = WizardReset.addMenuItem(to: appMenu, target: self, action: #selector(resetWizardOS(_:)))
+        appMenu.delegate = resetMenu
         appItem.submenu = appMenu
 
         let fileItem = NSMenuItem(); main.addItem(fileItem)
@@ -2507,6 +2600,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "update-busy": WizardUpdater.shared.qaBusy = arg == "on"
         case "update-state": try? WizardUpdate.write(WizardUpdater.shared.snapshot, WizardUpdate.dir.appendingPathComponent("qa.json"))
         case "update-host-start": HostControl.ensureRunning()
+        // Reset WizardOS… (try-wizard#249), driven like a person would: open it, press keys, type, click.
+        case "reset-open": resetWizardOS(nil)
+        case "reset-key":
+            guard let w = WizardReset.current?.window else { break }
+            let key = arg == "escape" ? "\u{1b}" : "\r"
+            if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                        windowNumber: w.windowNumber, context: nil, characters: key, charactersIgnoringModifiers: key,
+                                        isARepeat: false, keyCode: arg == "escape" ? 53 : 36) {
+                w.makeKeyAndOrderFront(nil)
+                NSApp.postEvent(e, atStart: false)
+            }
+        case "reset-type":
+            WizardReset.currentField?.stringValue = arg
+            WizardReset.fieldChanged()
+        case "reset-check-trash":
+            (WizardReset.current?.accessoryView as? NSButton)?.state = .on
+        case "reset-click":
+            WizardReset.current?.buttons.first(where: { $0.title == arg })?.performClick(nil)
+        case "reset-state":
+            let a = WizardReset.current
+            let s: [String: Any] = ["open": a != nil, "title": a?.messageText ?? "", "text": a?.informativeText ?? "",
+                                    "buttons": a?.buttons.map { ["title": $0.title, "enabled": $0.isEnabled, "destructive": $0.hasDestructiveAction, "key": $0.keyEquivalent] } ?? [],
+                                    "menuItem": resetMenu.items.last.map { ["title": $0.title, "hidden": $0.isHidden, "key": $0.keyEquivalent] } ?? [:],
+                                    "active": WizardReset.active]
+            if let d = try? JSONSerialization.data(withJSONObject: s, options: [.prettyPrinted, .sortedKeys]) { try? d.write(to: URL(fileURLWithPath: "/tmp/wizard-mvp-qa-reset.json")) }
         case "update-quit": NSApp.terminate(nil)
         case "stall":
             // QA for the hang recorder (try-wizard#241): hold the main thread like a stuck system call would.
