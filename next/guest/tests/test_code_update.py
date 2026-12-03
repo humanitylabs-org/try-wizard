@@ -78,6 +78,7 @@ class CodeOnlyPayload(unittest.TestCase):
                      'overlay/opt/wizard/bin/wizard-local-routes', 'overlay/opt/wizard/bin/wizard-shell-port',
                      'overlay/etc/systemd/system/wizard-local-proxy.service',
                      'overlay/etc/systemd/system/wizard-local-routes.timer',
+                     'overlay/etc/systemd/system/wizard-local-routes.path',
                      'overlay/etc/systemd/resolved.conf.d/50-wizard-dns.conf',
                      'overlay/opt/wizard/host-capabilities.json'):
             self.assertIn(need, files)
@@ -189,6 +190,9 @@ class CodeOnlyInstall(unittest.TestCase):
         self.assertEqual(len(nginx), 1)
         self.assertLess(nginx[0], calls.index('systemctl restart wizard-local-proxy wizard-setup'))
         self.assertIn('systemctl enable wizard-local-routes.timer', calls)
+        # A just-installed app's route reaches the window when the App Manager publishes it, not up to 30 s later.
+        self.assertIn('systemctl enable wizard-local-routes.path', calls)
+        self.assertLess(calls.index('systemctl restart wizard-local-proxy wizard-setup'), calls.index('systemctl start wizard-local-routes.path'))
         # Nothing touches images, the agent or the App Manager.
         for c in calls:
             self.assertNotIn('docker load', c)

@@ -19,17 +19,33 @@ the Host's maintenance lease included, is refused with access_required (try-wiza
 
 Writes /run/wizard-local-proxy/routes.conf, owner.conf, shell-owner.conf and shell.conf; prints "changed" when any
 changed (the caller reloads nginx). With no Tailscale login yet, owner.conf names no owner and only `/` is routed.
+
+`--until-settled` (wizard-local-routes.service, started by wizard-local-routes.path when Serve's config, links.json or
+apps.json changes) reloads the window's nginx itself when a file changed, and copies again while any of those
+files changes during a copy, a reload or the 1.5 s after it. systemd drops a path event that comes while the service
+still runs, and one Store install writes apps.json, then Serve and links.json, then apps.json again (try-wizard#248).
 """
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 OUT = Path(os.environ.get("WIZARD_LOCAL_ROUTES_DIR", "/run/wizard-local-proxy"))
 SHELL_PORT_CMD = ["/opt/wizard/bin/wizard-shell-port"]
+# What changes when the App Manager publishes an app: Serve's config (tailscaled's state file) and its own files.
+# wizard-local-routes.path watches the same three.
+PUBLISHED = [Path(p) for p in os.environ.get("WIZARD_PUBLISHED_FILES", "").split(os.pathsep) if p] or [
+    Path("/var/lib/tailscale/tailscaled.state"),
+    Path("/home/wizard/.wizard-os/links.json"),
+    Path("/home/wizard/.wizard-os/apps.json"),
+]
+SETTLE_PASSES = 20
+QUIET_SECONDS = float(os.environ.get("WIZARD_LOCAL_ROUTES_QUIET", "1.5"))
+RELOAD_CMD = os.environ.get("WIZARD_LOCAL_PROXY_RELOAD", "systemctl reload wizard-local-proxy").split()
 SAFE_PATH = re.compile(r"^/[A-Za-z0-9._~/-]*$")
 SAFE_LOGIN = re.compile(r"[^\s\"';{}\\]{1,320}")
 # The wizard-shell Service's compose files: the Mac runtime's override first, then Runtipi's merged copy.
@@ -105,7 +121,9 @@ def handlers(serve: dict, port: int) -> list[tuple[str, str]]:
             if u.path and not SAFE_PATH.match(u.path):
                 continue
             rows.append((mount, f"http://127.0.0.1:{u.port}{u.path}"))
-    return sorted(set(rows), key=lambda r: -len(r[0]))
+    # Equal-length mounts in a fixed order too: a set's order differs per process, so the same Serve table rewrote
+    # routes.conf and reloaded nginx on most runs.
+    return sorted(set(rows), key=lambda r: (-len(r[0]), r))
 
 
 def location(mount: str, target: str) -> str:
@@ -155,7 +173,18 @@ def write(name: str, text: str) -> bool:
     return True
 
 
-def main() -> int:
+def stamps() -> list:
+    out = []
+    for p in PUBLISHED:
+        try:
+            st = p.stat()
+            out.append((st.st_ino, st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append(None)
+    return out
+
+
+def copy_once() -> bool:
     status = tailscale_json("status")
     login = owner_login(status)
     port = shell_port()
@@ -169,8 +198,27 @@ def main() -> int:
     shell = shell_conf(port, origin)
     changed = [write("routes.conf", routes), write("owner.conf", owner), write("shell-owner.conf", shell_owner),
                write("shell.conf", shell)]
-    if any(changed):
-        print("changed")
+    return any(changed)
+
+
+def main(argv=None) -> int:
+    settle = "--until-settled" in (sys.argv[1:] if argv is None else argv)
+    if not settle:
+        if copy_once():
+            print("changed")
+        return 0
+    for _ in range(SETTLE_PASSES):
+        before = stamps()
+        if copy_once():
+            subprocess.run(RELOAD_CMD, check=False)
+            print("changed")
+        # Stay a moment and watch the files: a write while this runs gets no event of its own, and the App Manager's
+        # Serve call between its apps.json and links.json writes takes a while.
+        deadline = time.monotonic() + QUIET_SECONDS
+        while stamps() == before and time.monotonic() < deadline:
+            time.sleep(0.025)
+        if stamps() == before:
+            break
     return 0
 
 

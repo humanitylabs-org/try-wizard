@@ -68,7 +68,7 @@ Every Mac release built by `.github/workflows/release.yml` carries a code-only g
 `next/guest/overlay` reach Macs with the version bump. `next/guest/build-code-payload.py --out <dir>` assembles it:
 this repo's files for the setup page (front door) and the Mac window door (`local-proxy.conf`, `local-proxy-owner.inc`,
 `wizard-local-routes`, `wizard-shell-port`, `wizard-ux-bridge` and the `wizard-local-proxy`/`wizard-local-routes`
-units), the guest's second DNS route (`/etc/systemd/resolved.conf.d/50-wizard-dns.conf`, try-wizard#155), the guest-side installer and a `runtime-bom.json` with `"kind": "code-only"`. No images, no WAM, no agent
+units, including `wizard-local-routes.path`, which copies a just-published app's route at once, try-wizard#248), the guest's second DNS route (`/etc/systemd/resolved.conf.d/50-wizard-dns.conf`, try-wizard#155), the guest-side installer and a `runtime-bom.json` with `"kind": "code-only"`. No images, no WAM, no agent
 changes; a few hundred KB. The release contract still says `guestPatch: mac-stack-v1`, so installed apps apply it
 through the activation above (stopped-disk copy first, put back on failure).
 

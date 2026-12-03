@@ -26,6 +26,8 @@ BIN = 'opt/wizard/bin/'
 DNS = 'etc/systemd/resolved.conf.d/50-wizard-dns.conf'
 # Packets small enough for every path through the Mac's NAT (try-wizard#208): enabled and started on install.
 NET_MSS = 'etc/systemd/system/wizard-net-mss.service'
+# Re-copies Serve's paths into the window when the App Manager writes links.json/apps.json (a just-installed app).
+LOCAL_ROUTES_PATH = 'etc/systemd/system/wizard-local-routes.path'
 WINDOW_DOOR = ('opt/wizard/local-proxy.conf', 'opt/wizard/local-proxy-owner.inc', 'opt/wizard/bin/wizard-local-routes')
 HERMES_DATA = 'home/wizard/runtipi/app-data/wizardapps/hermes-agent/data'
 
@@ -156,6 +158,8 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
         run(['systemctl', 'daemon-reload'], check=True)
         if 'etc/systemd/system/wizard-local-routes.timer' in targets:
             run(['systemctl', 'enable', 'wizard-local-routes.timer'], check=True, stdout=subprocess.DEVNULL)
+        if LOCAL_ROUTES_PATH in targets:
+            run(['systemctl', 'enable', 'wizard-local-routes.path'], check=True, stdout=subprocess.DEVNULL)
         if NET_MSS in targets:
             run(['systemctl', 'enable', 'wizard-net-mss.service'], check=True, stdout=subprocess.DEVNULL)
     if NET_MSS in targets:
@@ -172,6 +176,8 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
     run(['systemctl', 'restart', 'wizard-local-proxy', 'wizard-setup'], check=True)
     if 'etc/systemd/system/wizard-local-routes.timer' in targets:
         run(['systemctl', 'start', 'wizard-local-routes.timer'], check=True)
+    if LOCAL_ROUTES_PATH in targets:
+        run(['systemctl', 'start', 'wizard-local-routes.path'], check=True)
     run(['systemctl', 'is-active', '--quiet', 'wizard-local-proxy', 'wizard-setup'], check=True)
 
     service_cid = check_output(['docker', 'ps', '-q', '--filter', 'label=com.docker.compose.service=wizard-shell'], text=True).strip()
