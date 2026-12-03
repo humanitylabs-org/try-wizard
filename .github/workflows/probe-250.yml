@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ['xcode-27', 'macos-26']
-        build: ['343/Wizard-0.8.32', '344/Wizard-0.8.33', '346/Wizard-0.8.35']
+        build: ['344/Wizard-0.8.33', '346/Wizard-0.8.35']
     steps:
       - name: Launch the published DMG from /Applications and ~/Applications
         shell: bash --noprofile --norc {0}
@@ -25,39 +25,39 @@ jobs:
           mnt=$(mktemp -d); hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$RUNNER_TEMP/w.dmg" >/dev/null
           ditto "$mnt/WizardOS.app" "$RUNNER_TEMP/src.app"; hdiutil detach "$mnt" >/dev/null
           codesign -dvvv "$RUNNER_TEMP/src.app" 2>&1 | grep -E "Identifier|Format|CodeDirectory|Signature|Runtime|TeamIdentifier" || true
-          one() {  # $1 label, $2 dest, $3 quarantine value or none
-            label=$1; dest=$2; q=$3
-            pkill -9 -x Wizard 2>/dev/null; pkill -9 -f "Wizard Host" 2>/dev/null; sleep 1
-            rm -rf /Applications/WizardOS.app "$HOME/Applications/WizardOS.app"
-            mkdir -p "$(dirname "$dest")"
-            ditto "$RUNNER_TEMP/src.app" "$dest"
-            [ "$q" = none ] || xattr -w com.apple.quarantine "$q;$(printf %x $(date +%s));Safari;" "$dest"
-            defaults delete org.humanitylabs.wizard.mvp 2>/dev/null || true
-            rm -rf "$HOME/Library/Application Support/Wizard MVP"
-            echo "=== $label: $dest quarantine=$q"
-            xattr "$dest" | tr '\n' ' '; echo
-            spctl -a -vv "$dest" 2>&1 | head -3
+          launch() {  # $1 label, $2 path
+            label=$1; dest=$2
+            pkill -9 -x Wizard 2>/dev/null; sleep 1
+            defaults delete org.humanitylabs.wizard.mvp 2>/dev/null; rm -rf "$HOME/Library/Application Support/Wizard MVP"
+            echo "=== $label: $dest"; xattr -l "$dest" | cut -c1-120
+            ls -lid "$dest/Contents/MacOS/Wizard" | cut -c1-40
             start=$(date '+%Y-%m-%d %H:%M:%S')
             ( open "$dest" >/dev/null 2>&1 ) &
-            pid=""
-            for i in $(seq 1 20); do sleep 1; pid=$(pgrep -x Wizard | head -1); [ -n "$pid" ] && break; done
+            pid=""; for i in $(seq 1 20); do sleep 1; pid=$(pgrep -x Wizard | head -1); [ -n "$pid" ] && break; done
             sleep 12
-            if [ -z "$pid" ]; then echo "RESULT $label: no process"; return; fi
+            [ -z "$pid" ] && { echo "RESULT $label: no process"; return; }
             sample "$pid" 1 -file "$ev/$label-sample.txt" >/dev/null 2>&1
-            vmmap -summary "$pid" 2>&1 | grep -i -E "launched-suspended|has not started|Physical footprint:" | head -3
-            if grep -q "_dyld_start" "$ev/$label-sample.txt" && ! grep -q "main  (in Wizard)\|main (in Wizard)" "$ev/$label-sample.txt"; then st=STUCK_IN_DYLD; else st=RUNNING; fi
+            if grep -q "main  *(in Wizard)" "$ev/$label-sample.txt"; then st=RUNNING; elif grep -q _dyld_start "$ev/$label-sample.txt"; then st=STUCK_IN_DYLD; else st=UNKNOWN; fi
             echo "RESULT $label: $st"
-            grep -m3 -E "_dyld_start|main \(in Wizard\)|NSApplicationMain" "$ev/$label-sample.txt" | sed 's/^[ +!:|]*//' | cut -c1-100
-            screencapture -x "$ev/$label.png" 2>/dev/null || true
-            log show --start "$start" --style compact --predicate 'process == "syspolicyd" OR process == "amfid" OR process == "CoreServicesUIAgent" OR (process == "kernel" AND (eventMessage CONTAINS "ASP" OR eventMessage CONTAINS "AMFI"))' 2>/dev/null | grep -v "^Timestamp" | grep -i -E "wizard|ASP:|AMFI|prompt|policy|notariz|GK|scan" | cut -c1-260 | head -25 > "$ev/$label-log.txt"
-            cat "$ev/$label-log.txt"
+            screencapture -x "$ev/$label.png" 2>/dev/null
+            log show --start "$start" --style compact --predicate 'process == "syspolicyd" OR process == "CoreServicesUIAgent" OR (process == "kernel" AND eventMessage CONTAINS "ASP")' 2>/dev/null | grep -i -E "ASP:|prompt|GKQuarantine|starting stopped|resum|provenance|policy|rule" | grep -v CFNetwork | cut -c1-240 | head -12
           }
-          one sys-none /Applications/WizardOS.app none
-          one usr-none "$HOME/Applications/WizardOS.app" none
-          one sys-approved /Applications/WizardOS.app 01c1
-          one usr-approved "$HOME/Applications/WizardOS.app" 01c1
-          one sys-quar /Applications/WizardOS.app 0083
-          one usr-quar "$HOME/Applications/WizardOS.app" 0083
+          A=/Applications/WizardOS.app; U="$HOME/Applications/WizardOS.app"; mkdir -p "$HOME/Applications"
+          # 1. a fresh browser download, first open: Gatekeeper's dialog (expected hang), which tags provenance
+          ditto "$RUNNER_TEMP/src.app" "$A"; xattr -w com.apple.quarantine "0083;$(printf %x $(date +%s));Safari;" "$A"
+          launch 1-sys-quarantined "$A"
+          # 2. quarantine removed, same copy (Miguel's xattr -dr)
+          xattr -dr com.apple.quarantine "$A"; launch 2-sys-dequarantined "$A"
+          # 3. that copy dittoed to ~/Applications
+          pkill -9 -x Wizard; ditto "$A" "$U"; launch 3-usr-copy-of-2 "$U"
+          # 4. that copy dittoed again into /Applications (new inode)
+          pkill -9 -x Wizard; rm -rf "$A"; ditto "$U" "$A"; launch 4-sys-fresh-copy "$A"
+          # 5. same in ~/Applications first: quarantined open, then dequarantined
+          pkill -9 -x Wizard; rm -rf "$A" "$U"; ditto "$RUNNER_TEMP/src.app" "$U"; xattr -w com.apple.quarantine "0083;$(printf %x $(date +%s));Safari;" "$U"
+          launch 5-usr-quarantined "$U"
+          xattr -dr com.apple.quarantine "$U"; launch 6-usr-dequarantined "$U"
+          # 7. the user copy moved (mv, same inode) into /Applications
+          pkill -9 -x Wizard; mv "$U" "$A"; launch 7-sys-moved-from-user "$A"
           pkill -9 -x Wizard 2>/dev/null; true
       - uses: actions/upload-artifact@v4
         if: always()
