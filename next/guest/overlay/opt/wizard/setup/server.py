@@ -569,15 +569,30 @@ async def connect_private_agent(body: Any) -> web.Response:
     return web.json_response({**public_state(), "privateFirst": await private_first()})
 
 
-async def private_agent_target(agent_id: str) -> tuple[str, str]:
-    """(origin, key) of the private agent's own Hermes API: its container on the runtime network, and the API key
-    the Agent Service wrote for it (agents/<id>/runtime.key, also its home/.env API_SERVER_KEY)."""
+async def private_agent_containers(agent_id: str) -> list[str]:
+    """The private agent's running Hermes container(s), by compose service, else by name."""
     r = await asyncio.to_thread(docker, "ps", "--filter", f"label=com.docker.compose.service=agent-{agent_id}",
                                 "--format", "{{.Names}}")
     names = r.stdout.split()
     if not names:   # an app runner that renames services: the agent's container is still named after its app id
         r = await asyncio.to_thread(docker, "ps", "--filter", f"name=agent-{agent_id}", "--format", "{{.Names}}")
         names = [n for n in r.stdout.split() if "tinfoil" not in n]
+    return names
+
+
+async def needs_install(agent_id: str) -> bool:
+    """True when no container of the agent runs, so nothing is starting that an install would restart (the Agent
+    Service keeps its old error until the agent's Hermes answers, e.g. on a second Try again)."""
+    try:
+        return not await private_agent_containers(agent_id)
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        return False
+
+
+async def private_agent_target(agent_id: str) -> tuple[str, str]:
+    """(origin, key) of the private agent's own Hermes API: its container on the runtime network, and the API key
+    the Agent Service wrote for it (agents/<id>/runtime.key, also its home/.env API_SERVER_KEY)."""
+    names = await private_agent_containers(agent_id)
     if not names:
         raise RuntimeError("not running")
     r = await asyncio.to_thread(docker, "inspect", names[0], "--format",
@@ -617,8 +632,8 @@ async def apply_private_agent(session: aiohttp.ClientSession, agent_id: str, lim
 
 async def wait_private_agent(agent_id: str, limit: float = PRIVATE_AGENT_START_S) -> tuple[str, str] | str:
     """Wait until the Agent Service says the private agent runs and its Hermes answers; the target, or why not.
-    An agent whose install or start failed (status `error`) is installed again every PRIVATE_AGENT_RETRY_S
-    (try-wizard#254); one that runs but doesn't answer yet (`not_responding`) is left to start."""
+    An agent whose install or start failed (status `error`, and no container of it runs) is installed again every
+    PRIVATE_AGENT_RETRY_S (try-wizard#254); one whose container runs but doesn't answer yet is left to start."""
     end, why = time.monotonic() + limit, "starting"
     next_apply, applied, failed = time.monotonic(), False, None
     async with aiohttp.ClientSession() as session:
@@ -648,7 +663,11 @@ async def wait_private_agent(agent_id: str, limit: float = PRIVATE_AGENT_START_S
                         pass
                 elif agent.get("status") == "error" and agent.get("status_detail") != "not_responding" \
                         and not applied and time.monotonic() < end and time.monotonic() >= next_apply \
-                        and AGENT_RUNTIME_TOKEN_FILE.is_file():   # without it only the Agent Service can start it
+                        and AGENT_RUNTIME_TOKEN_FILE.is_file():   # without it only the Agent Service starts agents
+                    if not await needs_install(agent_id):
+                        # Its container runs (an earlier install worked): it is starting, not failed.
+                        applied, why = True, "starting"
+                        continue
                     failed = await apply_private_agent(session, agent_id, end - time.monotonic())
                     next_apply = time.monotonic() + PRIVATE_AGENT_RETRY_S
                     if failed:
@@ -1321,6 +1340,9 @@ async def wake_up_once(name: str, target: tuple[str, str] | None = None) -> tupl
     try:
         status, reply = await hermes("POST", f"/api/sessions/{session_id}/chat", {"message": prompt}, timeout=180,
                                      target=target)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as error:
+        # A first turn that takes too long (or a dropped connection) is "didn't answer", not a disk error (#254).
+        status, reply = 504, {"error": "no reply in time" if isinstance(error, asyncio.TimeoutError) else "no reply"}
     finally:
         try:
             await hermes("DELETE", f"/api/sessions/{session_id}", timeout=15, target=target)

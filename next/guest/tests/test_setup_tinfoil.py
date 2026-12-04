@@ -290,6 +290,29 @@ class TinfoilWithoutPrivateFirstRoute(unittest.TestCase):
         self.assertIn("HTTP 401: Incorrect API key provided", body["error"])
         self.assertFalse(self.state()["verified"])
 
+    def test_a_wake_up_that_takes_too_long_says_it_did_not_answer(self):
+        # Seen on the Mac disk under load: the first turn ran past 180 s and the owner got "could not save this to its
+        # disk" (the timeout fell through to the generic error). It is a Wizard that didn't answer: Try again.
+        self.private_state()
+
+        async def hermes(method, path, body=None, **kw):
+            if path == "/api/sessions":
+                return 200, {"session": {"id": "api_1"}}
+            if method == "DELETE":
+                return 200, {}
+            raise asyncio.TimeoutError()
+
+        async def ready(agent_id, limit=0):
+            return "http://172.18.0.9:8642", "agent-key"
+
+        with patch.object(server, "wait_private_agent", side_effect=ready):
+            [(status, body)] = self.run_with(OldAgentService(), [("POST", "/api/verify", None)], hermes=hermes)
+        self.assertEqual(status, 502, body)
+        self.assertIn("didn't answer", body["error"])
+        self.assertEqual(body["detail"], "no reply in time")
+        self.assertNotIn("brainRejected", body)
+        self.assertFalse(self.state()["verified"])
+
     def test_an_agent_that_does_not_start_says_why(self):
         self.private_state()
 
@@ -325,7 +348,7 @@ class TinfoilWithoutPrivateFirstRoute(unittest.TestCase):
         app.router.add_post("/agents/{id}/apply", apply)
         return app, calls
 
-    def wait_with_runtime(self, service, answers, *, limit, healthy_after=None):
+    def wait_with_runtime(self, service, answers, *, limit, healthy_after=None, containers=()):
         """wait_private_agent against the runtime double; with healthy_after=N the agent's Hermes answers once the
         runtime has been asked N times (the Agent Service then reports it running)."""
         app, calls = self.runtime_double(answers)
@@ -353,8 +376,13 @@ class TinfoilWithoutPrivateFirstRoute(unittest.TestCase):
 
             async def target(_id):
                 return f"http://127.0.0.1:{ports[1]}", "agent-key"
+            def docker(*args, **_):
+                class R:   # `docker ps` for the agent's containers
+                    stdout = "".join(f"{n}\n" for n in containers)
+                return R()
             try:
                 with patch.object(server, "shell", shell), \
+                        patch.object(server, "docker", side_effect=docker), \
                         patch.object(server, "private_agent_target", side_effect=target), \
                         patch.object(server, "AGENT_RUNTIME_URL", f"http://127.0.0.1:{ports[0]}"), \
                         patch.object(server, "AGENT_RUNTIME_TOKEN_FILE", self.secrets / "runtime-token"), \
@@ -405,6 +433,17 @@ class TinfoilWithoutPrivateFirstRoute(unittest.TestCase):
                                        "_status": "error", "_detail": "runtime_failed"}
         why, calls = self.wait_with_runtime(service, [], limit=1.5)
         self.assertEqual(len(calls), 1)
+        self.assertEqual(why, "starting")
+
+    def test_try_again_while_its_container_starts_does_not_restart_it(self):
+        # A second Try again after an install worked: the Agent Service still says runtime_failed (its Hermes isn't up
+        # yet), but the agent's container runs. Installing again would stop and start a Hermes that is booting.
+        service = OldAgentService()
+        service.agents["qa-wizard"] = {"id": "qa-wizard", "privacy": "private", "model": {"provider": "tinfoil"},
+                                       "_status": "error", "_detail": "runtime_failed"}
+        why, calls = self.wait_with_runtime(service, [], limit=1,
+                                            containers=["agent-qa-wizard_wizardapps-agent-qa-wizard-1"])
+        self.assertEqual(calls, [])
         self.assertEqual(why, "starting")
 
     def test_an_agent_that_runs_but_does_not_answer_yet_is_not_reinstalled(self):
