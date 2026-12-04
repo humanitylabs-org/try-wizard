@@ -4,15 +4,8 @@ import AppKit
 /// (its app menu) and Wizard Host (its menu-bar menu). The rules (what is erased, what never is, when to refuse) are
 /// in Shared/ResetPlan.swift.
 ///
-/// Off by default: `defaults write org.humanitylabs.wizard.mvp ResetAction -bool YES` shows the item in both menus.
+/// On for everyone (try-wizard#249 show-and-tell): the item shows in both menus with no switch to flip.
 enum WizardReset {
-    static let key = "ResetAction"
-    /// Read from the app's defaults domain in both processes, so one switch covers the app and the Host.
-    static var isOn: Bool {
-        let defaults = Bundle.main.bundleIdentifier == WizardShared.appBundleID
-            ? UserDefaults.standard : UserDefaults(suiteName: WizardShared.appBundleID)
-        return defaults?.bool(forKey: key) == true
-    }
     /// The Host's answer to the app's `reset` command: {state: stopping|refused, error}.
     static var responseFile: URL { WizardShared.supportDir.appendingPathComponent("reset-response.json") }
     /// Set while a reset runs in the app: nothing may start Wizard Host again.
@@ -65,17 +58,14 @@ enum WizardReset {
         if let window { a.beginSheetModal(for: window, completionHandler: nil) } else { NSApp.activate(ignoringOtherApps: true); a.runModal() }
     }
 
-    /// The menu item, last in the menu below its own separator: shown only while the switch is on.
-    @MainActor static func addMenuItem(to menu: NSMenu, target: AnyObject, action: Selector) -> [NSMenuItem] {
+    /// The menu item, last in the menu below its own separator.
+    @MainActor static func addMenuItem(to menu: NSMenu, target: AnyObject, action: Selector) -> NSMenuItem {
         let gap = NSMenuItem.separator()
         let item = NSMenuItem(title: "Reset \(WizardOSName.text)…", action: action, keyEquivalent: "")
         item.target = target
         menu.addItem(gap); menu.addItem(item)
-        let items = [gap, item]
-        syncMenuItems(items)
-        return items
+        return item
     }
-    @MainActor static func syncMenuItems(_ items: [NSMenuItem]) { for i in items { i.isHidden = !isOn } }
 
     @MainActor private static var flow: WizardResetConfirmation?
 
@@ -187,10 +177,4 @@ final class WizardResetConfirmation: NSObject, NSTextFieldDelegate {
 
     func sync() { erase?.isEnabled = WizardResetPlan.confirms(field?.stringValue ?? "") }
     func controlTextDidChange(_ obj: Notification) { sync() }
-}
-
-/// Shows or hides the Reset WizardOS… item each time its menu opens, so flipping the switch needs no restart.
-final class WizardResetMenuSync: NSObject, NSMenuDelegate {
-    var items: [NSMenuItem] = []
-    func menuNeedsUpdate(_ menu: NSMenu) { MainActor.assumeIsolated { WizardReset.syncMenuItems(items) } }
 }
