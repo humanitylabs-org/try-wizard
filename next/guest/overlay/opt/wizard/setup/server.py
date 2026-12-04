@@ -169,6 +169,7 @@ def public_state() -> dict[str, Any]:
         "done": bool(state.get("done")),
         "firstSessionId": state.get("firstSessionId"),
         "uxOrigin": PUBLIC_UX_ORIGIN,
+        "bring": state.get("bring"),
     }
 
 
@@ -2177,6 +2178,199 @@ async def post_phone_open(request: web.Request) -> web.Response:
     return web.json_response({"opened": opened})
 
 
+# ── Bring what your old AI knows (try-wizard: Mac setup step after Waking) ──
+# The Mac (Host, BringFromMac.swift) says what this Mac has from Hermes and Claude Code and packs an allowlisted zip
+# of each into the owner's files folder (Inbox): chats, memories, instructions and skills, never sign-ins, keys or
+# settings. The Importer app reads them as History. Its own screen shows inside this step: this server passes
+# /importer/* to the app on the VM's loopback, so the page is same-origin with setup (the Importer only allows
+# being framed by its own origin). Only until setup is done.
+HOST_BRIDGE = (2, 9101)          # the Mac Host's vsock listener (same as wizard-open-url)
+BRING_SOURCES = ("hermes", "claude-code")
+IMPORTER_APP = "importer"
+IMPORTER_PORT = 8799             # the Importer's port inside its container (its loopback Host check uses it)
+WAM_DIR = Path(os.environ.get("WIZARD_WAM_DIR", str(Path.home() / "wizard-app-manager")))
+BRAND_APPS = STATIC / "vendor" / "brand-apps"
+_importer_install: dict[str, Any] = {"state": "idle"}
+_bring_found: dict[str, Any] = {}
+
+
+def mac_bridge(command: str, timeout: float = 8) -> dict[str, Any] | None:
+    """One `bring-*` command to the Mac Host; None when the Mac app is older or the bridge is down."""
+    try:
+        with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(HOST_BRIDGE)
+            s.sendall(command.encode() + b"\n")
+            data = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+    except (OSError, AttributeError):
+        return None
+    try:
+        out = json.loads(data.decode(errors="replace").strip() or "null")
+    except ValueError:
+        return None
+    return out if isinstance(out, dict) else None
+
+
+def importer_container() -> str:
+    r = docker("ps", "--filter", f"label=com.docker.compose.service={IMPORTER_APP}", "--format", "{{.Names}}", timeout=15)
+    return (r.stdout.strip().splitlines() or [""])[0]
+
+
+def importer_origin() -> str | None:
+    """http://127.0.0.1:<port> of the running Importer on the VM, or None."""
+    name = importer_container()
+    if not name:
+        return None
+    r = docker("port", name, f"{IMPORTER_PORT}/tcp", timeout=15)
+    for line in r.stdout.splitlines():
+        host, _, port = line.strip().rpartition(":")
+        if port.isdigit() and host in ("127.0.0.1", "0.0.0.0"):
+            return f"http://127.0.0.1:{port}"
+    return None
+
+
+def _install_importer() -> None:
+    """`wam install importer`, the App Manager's own install (Store index, pinned release), as this user."""
+    try:
+        r = subprocess.run(["python3", "-m", "wam", "install", IMPORTER_APP], cwd=str(WAM_DIR), capture_output=True,
+                           text=True, timeout=900)
+        ok = r.returncode == 0
+        for _ in range(60):
+            if importer_origin():
+                break
+            time.sleep(2)
+        else:
+            ok = False
+        if ok:
+            _importer_install.update(state="installed")
+        else:
+            print(f"importer install failed: {(r.stderr or r.stdout)[-800:]}", flush=True)
+            _importer_install.update(state="failed", error="The Importer didn't install. Try again, or skip this step.")
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"importer install failed: {error}", flush=True)
+        _importer_install.update(state="failed", error="The Importer didn't install. Try again, or skip this step.")
+
+
+def importer_state() -> dict[str, Any]:
+    if _importer_install.get("state") == "installing":
+        return {"installed": False, "installing": True}
+    installed = bool(importer_origin())
+    out: dict[str, Any] = {"installed": installed, "installing": False}
+    if not installed and _importer_install.get("state") == "failed":
+        out["error"] = _importer_install.get("error")
+    return out
+
+
+def start_importer_install() -> None:
+    if _importer_install.get("state") == "installing" or importer_origin():
+        return
+    _importer_install.clear()
+    _importer_install["state"] = "installing"
+    threading.Thread(target=_install_importer, daemon=True).start()
+
+
+def _found_view() -> dict[str, Any]:
+    """What this Mac has (cached for a minute: counting a big Hermes takes a moment)."""
+    if time.time() - _bring_found.get("at", 0) > 60:
+        scan = mac_bridge("bring-scan", timeout=30)
+        _bring_found.update(at=time.time(), found=(scan or {}).get("found") or [], bridge=scan is not None,
+                            shared=bool((scan or {}).get("shared")))
+    return {"found": [f for f in _bring_found.get("found", []) if f.get("id") in BRING_SOURCES],
+            "bridge": _bring_found.get("bridge", False), "shared": _bring_found.get("shared", False)}
+
+
+def setup_open() -> bool:
+    return not load_state().get("done")
+
+
+async def get_bring(_: web.Request) -> web.Response:
+    if not setup_open():
+        return json_error("Setup is finished.", 409)
+    found = await asyncio.to_thread(_found_view)
+    pack = await asyncio.to_thread(mac_bridge, "bring-status") or {"state": "idle"}
+    return web.json_response({**found, "pack": pack, "importer": await asyncio.to_thread(importer_state),
+                              "step": load_state().get("bring")})
+
+
+async def post_bring_start(request: web.Request) -> web.Response:
+    """Bring them in / Bring my AI: get the Importer ready, and pack what the owner ticked on the Mac."""
+    if not setup_open():
+        return json_error("Setup is finished.", 409)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    ids = [i for i in (body.get("ids") or []) if i in BRING_SOURCES] if isinstance(body, dict) else []
+    await asyncio.to_thread(start_importer_install)
+    if ids:
+        reply = await asyncio.to_thread(mac_bridge, "bring-pack " + ",".join(ids))
+        if not reply or not reply.get("ok"):
+            return json_error("Your Mac couldn't start copying. Try again." if reply else
+                              "This Wizard app can't bring things from your Mac. Update WizardOS for Mac, then try again.", 409)
+    return await get_bring(request)
+
+
+async def post_bring_done(request: web.Request) -> web.Response:
+    """Continue or Not now: remember it, and remove the zips the Mac made (they hold unscrubbed chats)."""
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    skipped = bool(body.get("skipped")) if isinstance(body, dict) else False
+    save_state(bring="skipped" if skipped else "done")
+    await asyncio.to_thread(mac_bridge, "bring-clean")
+    return web.json_response(public_state())
+
+
+_HOP = {"host", "origin", "referer", "connection", "keep-alive", "transfer-encoding", "te", "upgrade", "cookie",
+        "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "content-length", "accept-encoding"}
+
+
+async def importer_proxy(request: web.Request) -> web.StreamResponse:
+    """/importer/* -> the Importer app on this VM, only while setup is open. Streams both ways (exports are big)."""
+    if not setup_open():
+        return json_error("Setup is finished. Open the Importer in Wizard.", 404)
+    origin = await asyncio.to_thread(importer_origin)
+    if not origin:
+        return json_error("The Importer isn't ready yet.", 503)
+    tail = request.match_info.get("tail", "")
+    url = f"{origin}/{tail}" + (f"?{request.query_string}" if request.query_string else "")
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP}
+    headers["Host"] = f"127.0.0.1:{IMPORTER_PORT}"
+    if request.method not in ("GET", "HEAD"):
+        headers["Origin"] = f"http://127.0.0.1:{IMPORTER_PORT}"
+    if request.content_length is not None:
+        headers["Content-Length"] = str(request.content_length)
+    body = request.content if request.method not in ("GET", "HEAD") and request.can_read_body else None
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=3600)
+    async with aiohttp.ClientSession(timeout=timeout, auto_decompress=False) as session:
+        async with session.request(request.method, url, headers=headers, data=body, allow_redirects=False) as up:
+            out = web.StreamResponse(status=up.status)
+            for k, v in up.headers.items():
+                if k.lower() in ("content-type", "cache-control", "content-security-policy", "x-content-type-options",
+                                 "referrer-policy", "location", "content-encoding"):
+                    out.headers[k] = v
+            await out.prepare(request)
+            async for chunk in up.content.iter_chunked(1 << 16):
+                await out.write(chunk)
+            await out.write_eof()
+            return out
+
+
+async def brand_app_mark(request: web.Request) -> web.StreamResponse:
+    """The Importer's tiles use the shell's brand marks (/wizard-os-home/brand/apps/<id>.svg)."""
+    name = request.match_info.get("name", "")
+    path = BRAND_APPS / name
+    if not re.fullmatch(r"[a-z0-9-]+\.svg", name) or not path.is_file():
+        raise web.HTTPNotFound()
+    return web.FileResponse(path, headers={"Cache-Control": "max-age=3600"})
+
+
 def build_app() -> web.Application:
     app = web.Application(client_max_size=8 * 1024 * 1024, middlewares=[json_api_errors, same_origin_mutations])
     app.add_routes([
@@ -2206,6 +2400,11 @@ def build_app() -> web.Application:
         web.post("/api/agent-import", post_agent_import),
         web.post("/api/agent-import/undo", post_agent_import_undo),
         web.get("/api/agent-import", get_agent_import),
+        web.get("/api/bring", get_bring),
+        web.post("/api/bring/start", post_bring_start),
+        web.post("/api/bring/done", post_bring_done),
+        web.route("*", "/importer/{tail:.*}", importer_proxy),
+        web.get("/wizard-os-home/brand/apps/{name}", brand_app_mark),
         web.static("/static", STATIC),
     ])
     # Import by file so source-loaded contract tests and the systemd entrypoint use

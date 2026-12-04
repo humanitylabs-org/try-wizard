@@ -126,6 +126,18 @@
     --wz-surface: #17152a; --wz-surface-raised: #221f38; --wz-accent: var(--accent); --wz-on-accent: #fff; --wz-success: var(--ok); --wz-warning: #f2b56b; }
   .secondary { background: #221f38; color: var(--text); }
   .wait { color: var(--dim); font-size: 14px; display: flex; align-items: center; gap: 10px; }
+  /* 4. Bring what your old AI knows */
+  .card.wide { width: min(780px, 94vw); padding: 32px 36px 26px; }
+  .card.wide .dots { margin-bottom: 18px; }
+  #bringRows .choice .mark { width: 30px; height: 30px; border-radius: 8px; background: #fff; display: grid; place-items: center; flex: none; }
+  #bringRows .choice .mark img { width: 20px; height: 20px; }
+  .tick { margin-left: auto; width: 22px; height: 22px; border-radius: 7px; border: 1.5px solid #4a4670; display: grid; place-items: center;
+    color: white; font-size: 13px; font-weight: 700; flex: none; }
+  .choice.sel .tick { background: var(--accent); border-color: var(--accent); }
+  .bringframe { border: 1px solid var(--line); border-radius: 16px; overflow: hidden; background: #0e0d16; }
+  .bringframe iframe { display: block; width: 100%; height: min(540px, calc(100vh - 300px)); border: 0; background: transparent; }
+  .link { background: none; color: var(--dim); font-weight: 500; font-size: 14px; padding: 6px 0; margin-top: 14px;
+    text-decoration: underline; text-underline-offset: 3px; }
   .wait .spinner { border-color: #9a96b555; border-top-color: var(--accent2); margin: 0; }
 </style>
 <link rel="stylesheet" href="/static/vendor/controls.css">
@@ -135,7 +147,7 @@
 <main class="card">
   <div class="top">
     <img class="logo" src="/static/wizard-mark-white.png" alt="Wizard" width="40" height="48">
-    <div class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i></div>
+    <div class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i></div>
   </div>
 
   <!-- 1. Name -->
@@ -223,8 +235,25 @@
     <div class="actions"><button class="ghost" id="back3" data-back="2">Change brain</button><button class="primary" id="next3" disabled>Continue</button></div>
   </section>
 
-  <!-- 4. Phone -->
+  <!-- 4. Bring what your old AI knows (optional): what this Mac has from Hermes and Claude Code, packed by the Mac
+       (allowlist only), then the Importer app's own screen, shown here through /importer/. -->
   <section data-step="4" class="hidden">
+    <h1>Bring what your old AI knows</h1>
+    <p class="lead" id="bringLead">Optional. Used ChatGPT, Claude or another agent? <span class="wname">Your Wizard</span> keeps what it knew as history it can look up. Nothing is saved until you approve it.</p>
+    <div id="bringFound" class="hidden">
+      <p class="stepno">Found on this Mac</p>
+      <div class="choices" id="bringRows"></div>
+      <p class="note" style="margin-top:12px">Only chats, memories and skills come along. Sign-ins, keys and settings stay on your Mac.</p>
+    </div>
+    <p class="wait hidden" id="bringWait"><span class="spinner"></span><span id="bringWaitText"></span></p>
+    <div class="bringframe hidden" id="bringFrame"></div>
+    <div class="err" id="errBring"></div>
+    <div class="actions"><button class="ghost" id="bringSkip">Not now</button><button class="primary" id="bringGo">Bring my AI</button></div>
+    <button class="link hidden" id="bringOther">Used ChatGPT or Claude in the browser?</button>
+  </section>
+
+  <!-- 5. Phone -->
+  <section data-step="5" class="hidden">
     <h1>Use <span class="wname">your Wizard</span> on your phone</h1>
     <p class="lead">Talk to <span class="wname">your Wizard</span> from anywhere. Your phone reaches this Mac privately through Tailscale; nothing is opened to the internet.</p>
     <p class="stepno">1 · Get the app</p>
@@ -235,16 +264,16 @@
     </div>
     <p class="stepno">2 · Connect it</p>
     <div class="phonebox" id="phoneBox"></div>
-    <div class="actions"><button class="ghost" data-back="3">Back</button><button class="ghost" id="nextPhone">Skip for now</button></div>
+    <div class="actions"><button class="ghost" data-back="4">Back</button><button class="ghost" id="nextPhone">Skip for now</button></div>
   </section>
 
-  <!-- 5. First chat -->
-  <section data-step="5" class="hidden">
+  <!-- 6. First chat -->
+  <section data-step="6" class="hidden">
     <h1>Give it its first job</h1>
     <p class="lead"><span class="wname">Your Wizard</span> has a real Linux computer with admin rights. Start by meeting it and seeing which apps and tools it can use.</p>
     <div class="bubble" id="firstTask">I'm new to Wizard. Say hello, show me three things I can try right now, and ask if I'd like a quick tip each day for five days.</div>
     <div class="err" id="err4"></div>
-    <div class="actions"><button class="ghost" data-back="4">Back</button><button class="primary" id="next4">Start chatting</button></div>
+    <div class="actions"><button class="ghost" data-back="5">Back</button><button class="primary" id="next4">Start chatting</button></div>
   </section>
 </main>
 
@@ -274,7 +303,8 @@ function show(step) {
   $$('section').forEach((s) => s.classList.toggle('hidden', s.dataset.step !== String(step)))
   $$('.dot').forEach((d, i) => d.classList.toggle('on', i < step))
   if (step === 3) verify()
-  if (step === 4) phoneEnter(); else phoneLeave()
+  if (step === 4) bringEnter(); else bringLeave()
+  if (step === 5) phoneEnter(); else phoneLeave()
 }
 
 function setName(name) {
@@ -571,7 +601,7 @@ async function verify() {
     $('#next3').onclick = () => verify()
   }
 }
-$('#next3').addEventListener('click', () => { if (!$('#next3').onclick) show(4) })
+$('#next3').addEventListener('click', () => { if (!$('#next3').onclick) show(state.bring ? 5 : 4) })
 
 // "until 3:47 PM" (today) or "until Tue 9 Dec, 3:47 PM", in the Mac's own time; '' when the provider didn't say.
 function untilWords(iso) {
@@ -626,7 +656,116 @@ function brainRefused(message, brain) {
   $('#err2').textContent = message
 }
 
-// 4. Phone: the shared phone-connect component (vendor/phone-connect.js, a copy of wizard-ux web/core/phone-connect.js,
+// 4. Bring what your old AI knows (optional). The Mac says what it has (Hermes, Claude Code); the owner ticks, the Mac
+// packs an allowlisted zip of each into Files › Inbox, and the Importer app's own screen takes over inside this card
+// (served here through /importer/, so it is this page's origin). Not now / Continue go on to the phone.
+const BRING_MARK = { hermes: '/wizard-os-home/brand/apps/hermes.svg', 'claude-code': '/wizard-os-home/brand/apps/claude.svg' }
+let bring = { found: [], ticked: new Set(), phase: 'intro', timer: null, seen: false }
+const fmtN = (n) => Number(n || 0).toLocaleString()
+const plural = (n, one, many) => `${fmtN(n)} ${n === 1 ? one : (many || one + 's')}`
+function bringLine(f) {
+  const parts = []
+  if (f.chats) parts.push(plural(f.chats, 'chat'))
+  if (f.id === 'claude-code' && f.projects) parts.push(plural(f.projects, 'project'))
+  if (f.skills) parts.push(plural(f.skills, 'skill'))
+  if (f.memories) parts.push(f.id === 'claude-code' ? 'its instructions and notes' : 'its memories')
+  return parts.join(' · ')
+}
+function bringPaint() {
+  const p = bring.phase, found = bring.found
+  const card = $('main.card') || document.querySelector('main.card')
+  card.classList.toggle('wide', p === 'importer')
+  $('#bringFound').classList.toggle('hidden', p !== 'intro' || !found.length)
+  $('#bringLead').classList.toggle('hidden', p === 'importer')
+  $('#bringFrame').classList.toggle('hidden', p !== 'importer')
+  $('#bringOther').classList.toggle('hidden', p !== 'intro' || !found.length)
+  $('#bringGo').classList.toggle('hidden', p === 'importer' || p === 'waiting')
+  if (p === 'intro') {
+    $('#bringGo').textContent = found.length ? (bring.ticked.size === 1 ? 'Bring it in' : 'Bring them in') : 'Bring my AI'
+    $('#bringGo').disabled = !!found.length && !bring.ticked.size
+    $('#bringRows').replaceChildren(...found.map((f) => {
+      const b = document.createElement('button'); b.className = 'choice' + (bring.ticked.has(f.id) ? ' sel' : ''); b.type = 'button'
+      b.dataset.found = f.id; b.setAttribute('aria-pressed', String(bring.ticked.has(f.id)))
+      const mark = document.createElement('span'); mark.className = 'mark'; const img = document.createElement('img'); img.src = BRING_MARK[f.id]; img.alt = ''; mark.append(img)
+      const t = document.createElement('div'); const name = document.createElement('b'); name.textContent = f.label; const sub = document.createElement('span'); sub.textContent = bringLine(f); t.append(name, sub)
+      const tick = document.createElement('span'); tick.className = 'tick'; tick.textContent = bring.ticked.has(f.id) ? '✓' : ''
+      b.append(mark, t, tick)
+      b.addEventListener('click', () => { bring.ticked.has(f.id) ? bring.ticked.delete(f.id) : bring.ticked.add(f.id); bringPaint() })
+      return b
+    }))
+  }
+  $('#bringWait').classList.toggle('hidden', p !== 'waiting')
+  const imp = importerView()
+  const busy = imp === 'scanning' || imp === 'importing'
+  $('#bringSkip').textContent = bring.seen && p === 'importer' ? 'Continue' : 'Not now'
+  $('#bringSkip').className = bring.seen && p === 'importer' ? 'primary' : 'ghost'
+  $('#bringSkip').disabled = busy
+}
+// The Importer's own state (same origin): Continue waits while it reads or imports, and turns primary once
+// something came in.
+function importerView() {
+  try { return $('#bringFrame iframe')?.contentWindow?.__importer?.S?.view || '' } catch { return '' }
+}
+async function bringEnter() {
+  $('#errBring').textContent = ''
+  if (bring.phase === 'importer') { bringPaint(); bringWatch(); return }
+  bring.phase = 'intro'; bringPaint()
+  try {
+    const b = await api('/api/bring')
+    bring.found = b.found || []
+    if (!bring.ticked.size) bring.found.forEach((f) => bring.ticked.add(f.id))
+    bringPaint()
+  } catch (err) { /* nothing found: the plain Bring my AI way still works */ }
+}
+function bringLeave() { clearTimeout(bring.timer); document.querySelector('main.card').classList.remove('wide') }
+function bringWait(text) { bring.phase = 'waiting'; $('#bringWaitText').textContent = text; bringPaint() }
+async function bringStart(ids) {
+  $('#errBring').textContent = ''
+  bringWait(ids.length ? `Getting ${ids.map((i) => bring.found.find((f) => f.id === i)?.label || i).join(' and ')} from your Mac…` : 'Getting the Importer ready…')
+  try {
+    let b = await api('/api/bring/start', { method: 'POST', body: JSON.stringify({ ids }) })
+    for (let i = 0; i < 900; i++) {
+      const packing = ids.length && b.pack?.state === 'packing'
+      if (b.pack?.state === 'failed' && ids.length) throw new Error(b.pack.error || 'Copying from your Mac didn\u2019t work. Try again.')
+      if (b.importer?.error) throw new Error(b.importer.error)
+      if (!packing && b.importer?.installed) break
+      $('#bringWaitText').textContent = packing ? $('#bringWaitText').textContent : 'Getting the Importer ready… This takes a minute the first time.'
+      await new Promise((r) => setTimeout(r, 2000))
+      b = await api('/api/bring')
+    }
+    if (!b.importer?.installed) throw new Error('The Importer isn\u2019t ready yet. Try again.')
+    bringOpen()
+  } catch (err) { bring.phase = 'intro'; bringPaint(); $('#errBring').textContent = err.message }
+}
+function bringOpen() {
+  bring.phase = 'importer'
+  const box = $('#bringFrame')
+  if (!box.querySelector('iframe')) {
+    const f = document.createElement('iframe'); f.title = 'Importer'; f.src = '/importer/?embedded=1'
+    // This page is always dark: the Importer follows it, whatever the Mac's appearance.
+    f.addEventListener('load', () => { try { f.contentDocument.documentElement.dataset.colorScheme = 'dark' } catch {} })
+    box.append(f)
+  }
+  bringPaint(); bringWatch()
+}
+function bringWatch() {
+  clearTimeout(bring.timer)
+  if (bring.phase !== 'importer') return
+  if (importerView() === 'done') bring.seen = true
+  bringPaint()
+  bring.timer = setTimeout(bringWatch, 800)
+}
+$('#bringGo').addEventListener('click', () => bringStart(bring.found.length ? [...bring.ticked] : []))
+$('#bringOther').addEventListener('click', () => bringStart([]))
+$('#bringSkip').addEventListener('click', async () => {
+  const skipped = !bring.seen
+  $('#bringSkip').disabled = true
+  try { state = await api('/api/bring/done', { method: 'POST', body: JSON.stringify({ skipped }) }) } catch {}
+  clearTimeout(bring.timer); $('#bringFrame').replaceChildren(); bring.phase = 'intro'
+  show(5)
+})
+
+// 5. Phone: the shared phone-connect component (vendor/phone-connect.js, a copy of wizard-ux web/core/phone-connect.js,
 // the same one Settings › Phones & devices and the Setup app show). The Agent Service's phone setup is relayed by
 // /api/phone*; Tailscale pages open in the Mac's browser through /api/phone/open.
 const phoneApi = async (action) => {
@@ -644,7 +783,7 @@ const phone = WizPhoneConnect.create({
   open: async (url, kind) => {
     try { return !!(await api('/api/phone/open', { method: 'POST', body: JSON.stringify({ kind }) })).opened } catch (err) { return false }
   },
-  active: () => !document.querySelector('section[data-step="4"]').classList.contains('hidden'),
+  active: () => !document.querySelector('section[data-step="5"]').classList.contains('hidden'),
   onChange: (pc) => {
     const done = pc.view?.step === 'phone_seen', next = $('#nextPhone'), apps = pc.raw?.apps || {}
     next.textContent = done ? 'Continue' : 'Skip for now'
@@ -683,9 +822,9 @@ $('#apkCopy').addEventListener('click', async () => {
 function phoneEnter() { phone.attach($('#phoneBox')); phone.refresh() }
 function phoneLeave() { /* the component stops polling once step 4 is hidden */ }
 $('#appIos').addEventListener('click', () => api('/api/phone/open', { method: 'POST', body: JSON.stringify({ kind: 'ios' }) }).catch(() => {}))
-$('#nextPhone').addEventListener('click', () => show(5))
+$('#nextPhone').addEventListener('click', () => show(6))
 
-// 5. First chat
+// 6. First chat
 $('#next4').addEventListener('click', async () => {
   const btn = $('#next4'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>Opening'
   try {
@@ -695,7 +834,7 @@ $('#next4').addEventListener('click', async () => {
 })
 
 // On the phone step, Back first closes the component's "connect another device" flow, like Back in Settings.
-$$('[data-back]').forEach((b) => b.addEventListener('click', () => { if (b.dataset.back === '3' && phone.back?.()) return; stopCodex(); show(Number(b.dataset.back)) }))
+$$('[data-back]').forEach((b) => b.addEventListener('click', () => { if (b.dataset.back === '4' && phone.back?.()) return; stopCodex(); show(Number(b.dataset.back)) }))
 
 ;(async () => {
   try { state = await api('/api/state') } catch {}
@@ -704,7 +843,7 @@ $$('[data-back]').forEach((b) => b.addEventListener('click', () => { if (b.datas
   applyPrivateFirst()
   if (state.name) { $('#name').value = state.name; $('#next1').disabled = false; setName(state.name) }
   if (state.hasPortrait) $('#portrait').innerHTML = '<img src="/api/portrait" alt="">'
-  show(state.brain && state.verified ? 4 : state.brain ? 3 : state.name ? 2 : 1)
+  show(state.brain && state.verified ? (state.bring ? 5 : 4) : state.brain ? 3 : state.name ? 2 : 1)
 })()
 </script>
 </body>
