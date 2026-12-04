@@ -16,10 +16,12 @@
 #   approved       quarantine flags as after Privacy & Security > Open Anyway (user-approved bit 0x40; also
 #                  `spctl --add` where macOS still accepts it), Gatekeeper left as the machine has it
 #   unquarantined  quarantine attribute removed (`xattr -dr com.apple.quarantine`), the usual workaround
-#   dmg            (try-wizard#250) WizardOS double-clicked in the mounted DMG window, as the DMG tells owners: it must
-#                  install itself into ~/Applications and open its window from there. Skipped for a DMG from before
-#                  #250 (it still has the /Applications shortcut), and on a Mac whose ~/Applications already has
-#                  WizardOS unless CI=true.
+#   dmg            (try-wizard#250) what the DMG tells owners to do. A DMG with "Install WizardOS.pkg": the package
+#                  is installed for this user (Apple's `installer`, CurrentUserHomeDirectory, no admin) and must put
+#                  WizardOS into ~/Applications and open it there by itself, with nothing else launching it. An older
+#                  DMG (0.8.36-0.8.39): WizardOS double-clicked in the DMG window must install itself into
+#                  ~/Applications and open from there. Skipped for a DMG from before #250 (it still has the
+#                  /Applications shortcut), and on a Mac whose ~/Applications already has WizardOS unless CI=true.
 # Stuck in dyld (try-wizard#250): a process that is still held before its first instruction DYLD_WAIT seconds after
 # open (default 20; `vmmap` says "launched-suspended", or every main-thread sample is `_dyld_start`) fails at once,
 # named as such: that is macOS refusing to start the app (Gatekeeper), not the app hanging.
@@ -108,7 +110,9 @@ fi
 [[ -f "$DMG" ]] || die "no DMG at $DMG"
 say "DMG $(basename "$DMG") sha256 $(shasum -a 256 "$DMG" | cut -d' ' -f1)"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MNT" "$DMG" > /dev/null || die "couldn't mount the DMG"
+# Since the Install WizardOS package (try-wizard#250) the DMG keeps the app only under the hidden name .WizardOS.app.
 SRC=$(find "$MNT" -maxdepth 1 -name '*.app' -print -quit)
+PKG="$MNT/Install WizardOS.pkg"
 [[ -d "$SRC" ]] || die "no .app in the DMG"
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SRC/Contents/Info.plist")
 BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$SRC/Contents/Info.plist")
@@ -206,14 +210,25 @@ run_pass() { # $1 pass; 0 pass, 1 fail, 3 inconclusive, 4 skipped
       return 4
     fi
     rm -rf "$USER_APP"
-    local rc
-    OPEN_PATH=$SRC watch_launch dmg; rc=$?
+    local rc how
+    if [[ -f "$PKG" ]]; then
+      # The DMG's "Install WizardOS" package (Apple's Installer) installs into ~/Applications and opens the app.
+      how="installed by Install WizardOS.pkg"
+      LAUNCH_PKG=$PKG watch_launch dmg; rc=$?
+    else
+      how="double-clicked in the DMG"
+      OPEN_PATH=$SRC watch_launch dmg; rc=$?
+    fi
     (( rc == 0 )) || return $rc
     if [[ "$RUNNING_PATH" != "$USER_APP" ]]; then
-      collect dmg "opened from the DMG, $APP_LABEL runs from ${RUNNING_PATH:-?}, not $USER_APP (it didn't install itself)"
+      collect dmg "$how, $APP_LABEL runs from ${RUNNING_PATH:-?}, not $USER_APP"
       return 1
     fi
-    say "dmg: installed itself: $USER_APP (quarantine: $(xattr -p com.apple.quarantine "$USER_APP" 2>/dev/null || echo none))"
+    if [[ -e /Applications/WizardOS.app ]]; then
+      collect dmg "$how, but /Applications/WizardOS.app exists too (the install must never put WizardOS there)"
+      return 1
+    fi
+    say "dmg: $how: $APP_LABEL runs from $USER_APP (quarantine: $(xattr -p com.apple.quarantine "$USER_APP" 2>/dev/null || echo none))"
     return 0
   fi
   install_app "$1"
@@ -234,7 +249,13 @@ watch_launch() { # $1 label: open $DEST, watch $BUNDLE_ID; 0 pass, 1 fail, 3 inc
   RUNNING_PATH=""
   t0=$(date +%s)
   # In the background: `open` itself waits while Gatekeeper shows a dialog.
-  ( /usr/bin/open "$target" 2> "$EVIDENCE/$pass-open.log" || say "open returned $?: $(cat "$EVIDENCE/$pass-open.log")" ) &
+  if [[ -n "${LAUNCH_PKG:-}" ]]; then
+    # try-wizard#250: nothing but the package opens the app (its postinstall does, from ~/Applications).
+    ( /usr/sbin/installer -pkg "$LAUNCH_PKG" -target CurrentUserHomeDirectory > "$EVIDENCE/$pass-installer.log" 2>&1 \
+        || say "installer returned $?: $(tail -5 "$EVIDENCE/$pass-installer.log")" ) &
+  else
+    ( /usr/bin/open "$target" 2> "$EVIDENCE/$pass-open.log" || say "open returned $?: $(cat "$EVIDENCE/$pass-open.log")" ) &
+  fi
   while :; do
     now=$(( $(date +%s) - t0 ))
     status=$("$PROBE" status "$BUNDLE_ID")

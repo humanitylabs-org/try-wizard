@@ -114,12 +114,14 @@ touches `mac/appcast.xml` or `index.html`. Until the Sparkle key is in `mac-sign
 which runs on every release, dry run and pull request that builds the app: `next/mac/tools/launch-smoke.sh` installs
 the built DMG the way a person does on a fresh Mac and fails on a hang, so a build that won't open never reaches
 `mac-beta/` and so never reaches the release train. Per pass, from a clean state (no `Wizard MVP` data folder, no app
-preferences): copy `WizardOS.app` from the mounted DMG to `/Applications`, set a browser-style `com.apple.quarantine`,
+preferences): copy `WizardOS.app` (kept in the DMG as the hidden `.WizardOS.app`) from the mounted DMG to `/Applications`, set a browser-style `com.apple.quarantine`,
 open it with `open`, and within 60 s require the process alive, a normal on-screen window and a main thread that
 answers (an Apple event by pid answers within 5 s and the window server does not flag it "not responding"), then hold
 for 20 s. Pass `approved` writes the quarantine flags Open Anyway leaves (user-approved bit) and tries `spctl --add`;
-pass `unquarantined` removes the attribute. Pass `dmg` (try-wizard#250) double-clicks WizardOS in the mounted DMG, as the
-DMG tells owners, and requires it to install itself into `~/Applications` and open from there (skipped for a DMG from
+pass `unquarantined` removes the attribute. Pass `dmg` (try-wizard#250) does what the DMG tells owners: it installs the
+DMG's `Install WizardOS.pkg` for the current user (Apple's `installer`, `-target CurrentUserHomeDirectory`, no admin)
+and requires the package alone to put WizardOS into `~/Applications` and open it from there (never `/Applications`); for
+a 0.8.36-0.8.39 DMG it double-clicks WizardOS in the DMG instead (skipped for a DMG from
 before #250). A process macOS still holds before its first instruction 20 s after `open` (`vmmap` "launched-suspended",
 main thread at `_dyld_start`) fails as "stuck in dyld": that is Gatekeeper or system policy refusing to start the app,
 as on some macOS 26/27 Macs for an ad-hoc app in /Applications; the self-test proves the check on a control app held

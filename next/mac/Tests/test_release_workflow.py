@@ -182,8 +182,13 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("grep -q 'stuck in dyld'", selftest)
         dmg = script[script.index('run_pass() {'):script.index('held_in_dyld() {')]
         self.assertIn('USER_APP="$HOME/Applications/WizardOS.app"', script)
-        self.assertIn('OPEN_PATH=$SRC watch_launch dmg', dmg)
+        self.assertIn('OPEN_PATH=$SRC watch_launch dmg', dmg)   # 0.8.36-0.8.39 DMGs: the app installs itself
         self.assertIn('"$RUNNING_PATH" != "$USER_APP"', dmg)
+        # Since the kick-back (4 Dec): the DMG's Install WizardOS package, and nothing else, opens the app.
+        self.assertIn('PKG="$MNT/Install WizardOS.pkg"', script)
+        self.assertIn('LAUNCH_PKG=$PKG watch_launch dmg', dmg)
+        self.assertIn('/Applications/WizardOS.app exists too', dmg)
+        self.assertIn('/usr/sbin/installer -pkg "$LAUNCH_PKG" -target CurrentUserHomeDirectory', watch)
         self.assertIn('"$MNT/Applications"', dmg)   # a DMG from before #250 is skipped, not failed
         probe = (ROOT / 'next/mac/tools/launch-probe.swift').read_text()
         self.assertIn('CGWindowListCopyWindowInfo', probe)
@@ -779,8 +784,8 @@ class StageRelease(unittest.TestCase):
         self.assertIn('WizardOS 0.8.0', page)
         self.assertIn('build 310', page)
         self.assertIn('ab' * 32, page)
-        # try-wizard#250: the page says how the DMG installs (double-click in its window, ~/Applications).
-        self.assertIn('double-click WizardOS in its window', page)
+        # try-wizard#250: the page says how the DMG installs (Install WizardOS in its window, ~/Applications).
+        self.assertIn('double-click Install WizardOS in its window', page)
         self.assertIn('Applications folder in your home folder', page)
 
 

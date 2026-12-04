@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [xcode-27, macos-15]
+        os: [xcode-27]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     defaults:
@@ -53,7 +53,8 @@ jobs:
           shot 02-pkg-unapproved
           pgrep -fl Installer; pgrep -fl CoreServicesUIAgent
           osascript -e 'tell application "System Events" to get name of every window of every process whose visible is true' 2>&1
-          pkill -x Installer; pkill -f CoreServicesUIAgent; sleep 2
+          osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to click button "Done" of window 1' 2>&1
+          pkill -x Installer; sleep 3; shot 02b-dismissed
           hdiutil detach "$mnt" -force; sleep 2
           # Approved (as after Privacy & Security > Open Anyway): Installer opens.
           xattr -w com.apple.quarantine "00c3;$now;Safari;$(uuidgen)" "$dmg"
