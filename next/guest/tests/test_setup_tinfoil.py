@@ -312,6 +312,109 @@ class TinfoilWithoutPrivateFirstRoute(unittest.TestCase):
                 return await server.wait_private_agent("qa-wizard", limit=0)
         self.assertEqual(asyncio.run(run()), "provider_not_configured")
 
+    def runtime_double(self, answers):
+        """The guest's agent runtime (ops/agent-runtime/agent_runtime.py): POST /agents/<id>/apply with its token."""
+        (self.secrets / "runtime-token").write_text("runtime-token-fixture\n")
+        calls = []
+
+        async def apply(request):
+            calls.append((request.match_info["id"], request.headers.get("Authorization")))
+            status, body = answers.pop(0) if answers else (200, {"ok": True})
+            return web.json_response(body, status=status)
+        app = web.Application()
+        app.router.add_post("/agents/{id}/apply", apply)
+        return app, calls
+
+    def wait_with_runtime(self, service, answers, *, limit, healthy_after=None):
+        """wait_private_agent against the runtime double; with healthy_after=N the agent's Hermes answers once the
+        runtime has been asked N times (the Agent Service then reports it running)."""
+        app, calls = self.runtime_double(answers)
+
+        async def run():
+            health = web.Application()
+
+            async def ok(_request):
+                return web.json_response({"status": "ok"})
+            health.router.add_get("/health", ok)
+            runners = []
+            ports = []
+            for one in (app, health):
+                runner = web.AppRunner(one)
+                await runner.setup()
+                site = web.TCPSite(runner, "127.0.0.1", 0)
+                await site.start()
+                runners.append(runner)
+                ports.append(site._server.sockets[0].getsockname()[1])
+
+            async def shell(method, path, body=None, **kw):
+                if healthy_after is not None and len(calls) >= healthy_after:
+                    service.agents["qa-wizard"]["_status"] = "running"
+                return await service(method, path, body, **kw)
+
+            async def target(_id):
+                return f"http://127.0.0.1:{ports[1]}", "agent-key"
+            try:
+                with patch.object(server, "shell", shell), \
+                        patch.object(server, "private_agent_target", side_effect=target), \
+                        patch.object(server, "AGENT_RUNTIME_URL", f"http://127.0.0.1:{ports[0]}"), \
+                        patch.object(server, "AGENT_RUNTIME_TOKEN_FILE", self.secrets / "runtime-token"), \
+                        patch.object(server, "PRIVATE_AGENT_RETRY_S", 0.2):
+                    return await server.wait_private_agent("qa-wizard", limit=limit)
+            finally:
+                for runner in runners:
+                    await runner.cleanup()
+        return asyncio.run(run()), calls
+
+    def test_a_failed_first_install_is_installed_again_until_it_works(self):
+        # try-wizard#254: the Agent Service installs the agent once, when it is made. Right after boot Runtipi was still
+        # starting (`GET /marketplace/all -> 404`), the runtime said runtime_failed, and nothing ever installed it
+        # again: Try again only waited 10 minutes and Connect's /start can't install. Setup asks the runtime again.
+        service = OldAgentService()
+        service.agents["qa-wizard"] = {"id": "qa-wizard", "privacy": "private", "model": {"provider": "tinfoil"},
+                                       "_status": "error", "_detail": "runtime_failed"}
+        found, calls = self.wait_with_runtime(service, [(502, {"error": "runtime_failed"})], limit=10, healthy_after=2)
+        self.assertEqual(found[1], "agent-key")
+        self.assertEqual(calls, [("qa-wizard", "Bearer runtime-token-fixture")] * 2)
+
+    def test_without_the_runtime_token_it_only_waits(self):
+        service = OldAgentService()
+        service.agents["qa-wizard"] = {"id": "qa-wizard", "privacy": "private", "model": {"provider": "tinfoil"},
+                                       "_status": "error", "_detail": "runtime_failed"}
+
+        async def run():
+            with patch.object(server, "shell", service), \
+                    patch.object(server, "AGENT_RUNTIME_URL", "http://127.0.0.1:9"), \
+                    patch.object(server, "AGENT_RUNTIME_TOKEN_FILE", self.secrets / "absent"):
+                return await server.wait_private_agent("qa-wizard", limit=0.5)
+        self.assertEqual(asyncio.run(run()), "runtime_failed")
+
+    def test_an_install_that_keeps_failing_says_the_runtime_reason(self):
+        service = OldAgentService()
+        service.agents["qa-wizard"] = {"id": "qa-wizard", "privacy": "private", "model": {"provider": "tinfoil"},
+                                       "_status": "error", "_detail": "runtime_failed"}
+        answers = [(409, {"error": "install_missing"})] * 50
+        why, calls = self.wait_with_runtime(service, answers, limit=3)
+        self.assertEqual(why, "install_missing")
+        self.assertGreaterEqual(len(calls), 2)
+
+    def test_after_its_install_worked_setup_waits_for_the_agent_instead_of_reinstalling(self):
+        # The Agent Service keeps its old error until the agent's Hermes answers; reinstalling every 20 s would restart a
+        # Hermes that is still starting.
+        service = OldAgentService()
+        service.agents["qa-wizard"] = {"id": "qa-wizard", "privacy": "private", "model": {"provider": "tinfoil"},
+                                       "_status": "error", "_detail": "runtime_failed"}
+        why, calls = self.wait_with_runtime(service, [], limit=1.5)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(why, "starting")
+
+    def test_an_agent_that_runs_but_does_not_answer_yet_is_not_reinstalled(self):
+        service = OldAgentService()
+        service.agents["qa-wizard"] = {"id": "qa-wizard", "privacy": "private", "model": {"provider": "tinfoil"},
+                                       "_status": "error", "_detail": "not_responding"}
+        why, calls = self.wait_with_runtime(service, [], limit=1)
+        self.assertEqual(calls, [])
+        self.assertEqual(why, "not_responding")
+
     def test_wait_returns_the_agent_hermes_when_it_answers(self):
         agents = self.runtipi / "app-data/wizard-os/agents/qa-wizard"
         agents.mkdir(parents=True)

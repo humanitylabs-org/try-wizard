@@ -445,6 +445,15 @@ TINFOIL_MODEL = "glm-5-3"   # the Agent Service's Tinfoil model; agent-options n
 PRIVATE_AGENT_IDEMPOTENCY = "wizard-setup-private-agent"
 PRIVATE_AGENT_CREATE_S = 1200.0   # creating it pulls Tinfoil's proxy image and installs the agent app
 PRIVATE_AGENT_START_S = 600.0
+# The guest's agent runtime (wizard-agent-runtime.service, ops/agent-runtime/agent_runtime.py) installs and starts the
+# private agent; the Agent Service calls it once when the agent is made. A failed first install (Runtipi still starting
+# right after boot: `GET /marketplace/all -> 404`) is never tried again by the Agent Service, and its start route
+# can't install, so setup asks the runtime again itself, with the token the runtime and the Agent Service share
+# (try-wizard#254).
+AGENT_RUNTIME_URL = os.environ.get("WIZARD_AGENT_RUNTIME_URL", "http://127.0.0.1:7795")
+AGENT_RUNTIME_TOKEN_FILE = Path(os.environ.get("WIZARD_AGENT_RUNTIME_TOKEN_FILE",
+                                               str(RUNTIPI / "app-data/wizard-os/runtime-secrets/runtime-token")))
+PRIVATE_AGENT_RETRY_S = 20.0
 PRIVATE_UNAVAILABLE = "This Wizard can't run a private Tinfoil agent yet. Sign in with ChatGPT or use an API key."
 TINFOIL_KEY_SHAPE = re.compile(r"[\x21-\x7e]{20,512}")
 
@@ -580,9 +589,38 @@ async def private_agent_target(agent_id: str) -> tuple[str, str]:
     return f"http://{ips[0]}:8642", key
 
 
+async def apply_private_agent(session: aiohttp.ClientSession, agent_id: str, limit: float) -> str | None:
+    """Ask the guest's agent runtime to install (or restart) the private agent now; None when it did, else its error
+    code. The runtime answers when the install is done (pulling Tinfoil's proxy image can take minutes)."""
+    try:
+        token = AGENT_RUNTIME_TOKEN_FILE.read_text().strip()
+    except OSError:
+        token = ""
+    if not token:
+        return "runtime_unavailable"
+    try:
+        async with session.post(f"{AGENT_RUNTIME_URL}/agents/{agent_id}/apply", json={},
+                                headers={"Authorization": f"Bearer {token}"},
+                                timeout=aiohttp.ClientTimeout(total=max(limit, 5.0))) as resp:
+            if resp.status < 300:
+                return None
+            try:
+                answer = await resp.json(content_type=None)
+            except ValueError:
+                answer = None
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+        return "runtime_unreachable"
+    code = answer.get("error") if isinstance(answer, dict) else None
+    return str(code)[:80] if isinstance(code, str) and re.fullmatch(r"[a-z0-9_.:-]{1,80}", code, re.I) \
+        else f"runtime_http_{resp.status}"
+
+
 async def wait_private_agent(agent_id: str, limit: float = PRIVATE_AGENT_START_S) -> tuple[str, str] | str:
-    """Wait until the Agent Service says the private agent runs and its Hermes answers; the target, or why not."""
+    """Wait until the Agent Service says the private agent runs and its Hermes answers; the target, or why not.
+    An agent whose install or start failed (status `error`) is installed again every PRIVATE_AGENT_RETRY_S
+    (try-wizard#254); one that runs but doesn't answer yet (`not_responding`) is left to start."""
     end, why = time.monotonic() + limit, "starting"
+    next_apply, applied, failed = time.monotonic(), False, None
     async with aiohttp.ClientSession() as session:
         while True:
             try:
@@ -593,7 +631,11 @@ async def wait_private_agent(agent_id: str, limit: float = PRIVATE_AGENT_START_S
             if status == 404:
                 return "it is gone"
             if isinstance(agent, dict):
-                why = str(agent.get("status_detail") or agent.get("status") or "starting")[:120]
+                # After setup's own install worked, the Agent Service still shows its old error until the agent's
+                # Hermes answers: the agent is starting, not failed.
+                # A failed install of its own says the runtime's reason, not the Agent Service's first one.
+                if agent.get("status") != "error" or not (applied or failed):
+                    why = str(agent.get("status_detail") or agent.get("status") or "starting")[:120]
                 if agent.get("status") == "running":
                     try:
                         origin, key = await private_agent_target(agent_id)
@@ -604,6 +646,17 @@ async def wait_private_agent(agent_id: str, limit: float = PRIVATE_AGENT_START_S
                     except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, OSError,
                             subprocess.SubprocessError):
                         pass
+                elif agent.get("status") == "error" and agent.get("status_detail") != "not_responding" \
+                        and not applied and time.monotonic() < end and time.monotonic() >= next_apply \
+                        and AGENT_RUNTIME_TOKEN_FILE.is_file():   # without it only the Agent Service can start it
+                    failed = await apply_private_agent(session, agent_id, end - time.monotonic())
+                    next_apply = time.monotonic() + PRIVATE_AGENT_RETRY_S
+                    if failed:
+                        why = failed
+                        print(f"setup: installing the private agent {agent_id} again failed: {failed}", flush=True)
+                    else:
+                        applied, why = True, "starting"
+                    continue
             if time.monotonic() >= end:
                 return why
             await asyncio.sleep(2)
