@@ -1,0 +1,84 @@
+name: probe-266 (temporary, removed before merge)
+# Builds this branch's app on a real Mac and checks try-wizard#266: a Mac that was zoomed in once opens a newly
+# installed WizardOS at Actual Size, and a reinstall that keeps the Wizard's disk keeps its zoom.
+on:
+  push:
+    branches: ['builder/266-*']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash --noprofile --norc {0}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the branch app
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/sparkle.tar.xz" https://github.com/sparkle-project/Sparkle/releases/download/2.10.0/Sparkle-2.10.0.tar.xz
+          echo "c2bf58aa8387266ac179357b1415d6f2635f044da8be41042af32425dae6da0c  $RUNNER_TEMP/sparkle.tar.xz" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/sparkle" && tar -xJf "$RUNNER_TEMP/sparkle.tar.xz" -C "$RUNNER_TEMP/sparkle"
+          python3 next/guest/build-code-payload.py --out "$RUNNER_TEMP/guest-update" --source-rev "$GITHUB_SHA"
+          export SPARKLE_DIR="$RUNNER_TEMP/sparkle" GUEST_UPDATE_PAYLOAD="$RUNNER_TEMP/guest-update"
+          export SPARKLE_PUBLIC_KEY=$(tr -d '[:space:]' < next/mac/release/sparkle-public-key.txt)
+          export SPARKLE_FEED="http://127.0.0.1:9/appcast.xml" VER=0.8.41 BUILD=352 SIGN_IDENTITY=-
+          next/mac/build.sh > "$RUNNER_TEMP/build.log" 2>&1 || { tail -60 "$RUNNER_TEMP/build.log"; exit 1; }
+          ls next/mac/dist
+      - name: Zoomed-in Mac installs a new WizardOS, then reinstalls it
+        run: |
+          set +e
+          O="$RUNNER_TEMP/out"; mkdir -p "$O" "$RUNNER_TEMP/data" "$RUNNER_TEMP/page" "$RUNNER_TEMP/os"
+          D=org.humanitylabs.wizard.mvp
+          swiftc -o "$RUNNER_TEMP/qa" next/mac/tools/update-qa-notify.swift
+          qa() { "$RUNNER_TEMP/qa" "$@"; sleep "${WAIT:-3}"; }
+          zoom() { echo "$1: WizardPageZoom=$(defaults read $D WizardPageZoom 2>&1)" | tee -a "$O/zoom.txt"; }
+          # A plain page to look at (the window's page zoom scales it like Wizard UX).
+          cat > "$RUNNER_TEMP/page/index.html" <<'EOF'
+          <!doctype html><meta charset=utf-8><body style="margin:0;background:#120c22;color:#eee;font:16px -apple-system">
+          <div style="padding:16px">try-wizard#266 probe page: 16 px text</div>
+          <div style="width:400px;height:40px;background:#8b5cf6;margin:16px">400 css px wide</div></body>
+          EOF
+          (cd "$RUNNER_TEMP/page" && python3 -m http.server 8766 --bind 127.0.0.1 > "$O/page.log" 2>&1 &)
+          # A tiny but valid WizardOS archive (manifest + disk) for "Choose WizardOS File…".
+          ( cd "$RUNNER_TEMP/os" && mkfile -n 8m rootfs.img \
+            && printf '{"version":"0.4.0","stack":"runtipi","files":{"rootfs.img":"%s"}}' "$(shasum -a 256 rootfs.img | cut -d' ' -f1)" > manifest.json \
+            && tar -cJf ../wizard-os-0.4.0.tar.xz manifest.json rootfs.img )
+          ls -la "$RUNNER_TEMP/wizard-os-0.4.0.tar.xz"
+          defaults write $D QAHooks -bool YES
+          defaults write $D DataHome "$RUNNER_TEMP/data"
+          defaults write $D SUEnableAutomaticChecks -bool NO
+          # This Mac was zoomed in on an earlier Wizard (View > Zoom In, saved by the app).
+          defaults write $D WizardPageZoom -float 1.5
+          zoom "before install (earlier Wizard zoomed in)"
+          open -n next/mac/dist/Wizard.app; sleep 15
+          WAIT=8 qa connect http://127.0.0.1:8766/
+          qa snapshot "$O/1-before-install.png"
+          screencapture -x "$O/1-before-install-screen.png"
+          echo "page zoom JS:" >> "$O/zoom.txt"
+          # New WizardOS: the feed is unreachable (no 1.5 GB download here), then the archive is chosen by hand.
+          WAIT=10 qa choose-this-mac-offline
+          screencapture -x "$O/2-get-wizardos.png"
+          WAIT=30 qa install-file "$RUNNER_TEMP/wizard-os-0.4.0.tar.xz"
+          screencapture -x "$O/3-after-install-screen.png"
+          zoom "after installing a new WizardOS"
+          ls -la "$RUNNER_TEMP/data/Wizard MVP/os" "$RUNNER_TEMP/data/os" 2>&1 | tee -a "$O/zoom.txt"
+          WAIT=8 qa connect http://127.0.0.1:8766/
+          qa snapshot "$O/4-after-install.png"
+          screencapture -x "$O/4-after-install-screen.png"
+          # Zoom in once more (View > Zoom In) and reinstall the same WizardOS: the disk is kept, so is the zoom.
+          osascript -e 'tell application "System Events" to keystroke "=" using command down' 2>&1 | tee -a "$O/zoom.txt"
+          sleep 2; zoom "after Zoom In on the new Wizard"
+          WAIT=10 qa choose-this-mac-offline
+          WAIT=30 qa install-file "$RUNNER_TEMP/wizard-os-0.4.0.tar.xz"
+          zoom "after reinstalling over the same disk"
+          log show --last 10m --predicate 'process == "Wizard"' --style compact 2>/dev/null | grep -E "Wizard:" | tail -80 > "$O/app.log"
+          cat "$O/zoom.txt"
+          pkill -x Wizard; pkill -f "Wizard Host"; exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-266
+          path: ${{ runner.temp }}/out
