@@ -109,6 +109,36 @@ touches `mac/appcast.xml` or `index.html`. Until the Sparkle key is in `mac-sign
 - Step 1 is skipped with a warning when the live build is older than 312 (the first build from this workflow, all with
   the QA control channel) or not older than the candidate (a dry run of a released version); step 2 still runs.
 
+**Launch test** (try-wizard#241, #250). `publish` also waits for a `launch-test` job on macos-15 and on xcode-27 (macOS
+27, the newest image GitHub offers; Apple silicon, no secrets; every leg must pass),
+which runs on every release, dry run and pull request that builds the app: `next/mac/tools/launch-smoke.sh` installs
+the built DMG the way a person does on a fresh Mac and fails on a hang, so a build that won't open never reaches
+`mac-beta/` and so never reaches the release train. Per pass, from a clean state (no `Wizard MVP` data folder, no app
+preferences): copy `WizardOS.app` from the mounted DMG to `/Applications`, set a browser-style `com.apple.quarantine`,
+open it with `open`, and within 60 s require the process alive, a normal on-screen window and a main thread that
+answers (an Apple event by pid answers within 5 s and the window server does not flag it "not responding"), then hold
+for 20 s. Pass `approved` writes the quarantine flags Open Anyway leaves (user-approved bit) and tries `spctl --add`;
+pass `unquarantined` removes the attribute. Pass `dmg` (try-wizard#250) double-clicks WizardOS in the mounted DMG, as the
+DMG tells owners, and requires it to install itself into `~/Applications` and open from there (skipped for a DMG from
+before #250). A process macOS still holds before its first instruction 20 s after `open` (`vmmap` "launched-suspended",
+main thread at `_dyld_start`) fails as "stuck in dyld": that is Gatekeeper or system policy refusing to start the app,
+as on some macOS 26/27 Macs for an ad-hoc app in /Applications; the self-test proves the check on a control app held
+behind Gatekeeper's dialog. The VM doesn't have to boot (no nested virtualisation on GitHub's runners):
+any first-run screen passes while the app stays responsive. On a failure the evidence artifact
+`mac-launch-test-evidence-<os>` holds `sample <pid> 10` of the app (and of Wizard Host), `log show --last 5m` for Wizard
+processes, Gatekeeper's log, a screenshot and the probe timeline; the main thread's stack is in the run summary.
+
+What CI can't reproduce of a person's install: the real Privacy & Security > Open Anyway click, password prompt and the
+"Open" confirmation (syspolicyd records that approval itself; the test writes the quarantine bit it leaves and, where
+macOS accepts it, `spctl --add`; if Gatekeeper still blocks a pass it is reported inconclusive and the other pass must
+pass), a Finder drag (App Translocation rules differ for files moved by Finder), a real user's TCC prompts answered by a
+person, and the VM booting.
+
+Run it yourself on a spare Mac (it replaces `/Applications/WizardOS.app`; with `LAUNCH_SMOKE_MOVE_ASIDE=1` it moves your
+Wizard data and preferences aside and back): `next/mac/tools/launch-smoke.sh <Wizard-x.y.z.dmg or URL> [evidence dir]`.
+To test an already published build in CI: Actions > Mac release > Run workflow, any branch, `dmg_url` =
+`https://downloads.aiwizards.com/mac-beta/<build>/Wizard-<version>.dmg` (no build, nothing signed or published).
+
 The WizardOS image (`os/`) is still published by the operator helper (`aiwizards_downloads_publish.py os <feed dir>
 <version>`), which follows the same order: versioned files first, verified through the public URL, `os/latest.json` last.
 

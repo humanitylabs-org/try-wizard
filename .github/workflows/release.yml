@@ -20,6 +20,14 @@ name: Mac release
 #              candidate updates itself to a test-only copy with the build raised by one (built by build, signed by
 #              sign, never published). Real Sparkle installs over a loopback feed; next/mac/tools/upgrade-test.py.
 #              publish waits for it, so a candidate whose updater is broken never reaches the live feed.
+#  launch-test (try-wizard#241, #250) macos-15 and xcode-27 (macOS 27, the newest image), Apple silicon, no secrets, no
+#              environment. Every run, pull requests included, before publish: the built DMG is installed in /Applications
+#              like a download on a clean Mac (quarantine set, then approved as Open Anyway leaves it; then with
+#              quarantine removed), opened with `open`, and must show a window and keep its main thread answering for
+#              20s; then WizardOS is double-clicked in the DMG and must install itself into ~/Applications and open. A
+#              process macOS still holds at _dyld_start after 20s fails as "stuck in dyld". A hang saves `sample` + `log
+#              show` as mac-launch-test-evidence-<os> and publish never runs. next/mac/tools/launch-smoke.sh. "Run workflow" with dmg_url tests an already
+#              published DMG instead (no build, nothing signed or published; any branch).
 #  4. tag      a real release tags the released commit v<version> and writes a GitHub release with the links.
 #
 # How a release starts: a PR that raises next/mac/release/version.json (version and build; the build must be higher
@@ -44,6 +52,10 @@ on:
         description: 'Dry run: publish to mac-dryrun/ only (untick for a real release)'
         type: boolean
         default: true
+      dmg_url:
+        description: 'Launch test only: a published DMG under https://downloads.aiwizards.com/ (no build, nothing published)'
+        type: string
+        default: ''
   pull_request:
     paths:
       - '.github/workflows/release.yml'
@@ -54,7 +66,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: mac-release-${{ github.event_name == 'pull_request' && github.event.pull_request.number || 'main' }}
+  # A dmg_url launch test gets its own group, so it never waits on or holds up a release on main.
+  group: mac-release-${{ github.event_name == 'pull_request' && github.event.pull_request.number || inputs.dmg_url != '' && format('launch-{0}', github.run_id) || 'main' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -68,6 +81,8 @@ env:
 jobs:
   build:
     name: Build next/mac (macos-15, no secrets)
+    # A dmg_url run tests a published DMG only: no build, so sign, upgrade-test, publish and tag are skipped too.
+    if: inputs.dmg_url == '' || inputs.dmg_url == null
     runs-on: macos-15
     timeout-minutes: 45
     outputs:
@@ -413,14 +428,71 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  launch-test:
+    name: Launch test on ${{ matrix.os }} (fresh Mac, DMG install, 60s)
+    needs: build
+    # Every run that built something, pull requests included, and a dmg_url run (build skipped on purpose).
+    if: >-
+      !cancelled() && (needs.build.result == 'success'
+      || (github.event_name == 'workflow_dispatch' && inputs.dmg_url != '' && needs.build.result == 'skipped'))
+    # try-wizard#250: also on the newest macOS image GitHub offers (xcode-27 runs macOS 27); publish needs every leg.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download staged release
+        if: needs.build.result == 'success'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mac-stage
+          path: ${{ runner.temp }}/stage
+
+      - name: Self-test - the checks must catch a control app that hangs
+        run: next/mac/tools/launch-smoke.sh --self-test "$RUNNER_TEMP/launch-evidence/self-test"
+
+      - name: Install, approve and open like a person would; fail on a hang
+        env:
+          DMG_URL: ${{ inputs.dmg_url }}
+          VER: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${DMG_URL:-}" ]]; then
+            [[ "$DMG_URL" =~ ^https://downloads\.aiwizards\.com/[A-Za-z0-9._/-]+\.dmg$ ]] || {
+              echo "::error::dmg_url must be a .dmg under https://downloads.aiwizards.com/"; exit 1; }
+            dmg=$DMG_URL
+          else
+            dmg="$RUNNER_TEMP/stage/Wizard-$VER.dmg"
+          fi
+          next/mac/tools/launch-smoke.sh "$dmg" "$RUNNER_TEMP/launch-evidence"
+
+      - name: Upload the launch test's sample, logs and screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac-launch-test-evidence-${{ matrix.os }}
+          path: ${{ runner.temp }}/launch-evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
   publish:
     name: Publish to downloads.aiwizards.com (mac-publish)
-    needs: [build, sign, upgrade-test]
+    needs: [build, sign, upgrade-test, launch-test]
     # Publish runs only after upgrade-test passed (try-wizard#129): a candidate whose updater is broken never goes out.
+    # And only after launch-test passed (try-wizard#241): a candidate that hangs or won't open on a fresh Mac never goes
+    # out either, so the release train (promote.yml) never sees it.
     if: >-
       !cancelled() && needs.build.result == 'success' && needs.sign.result == 'success'
       && needs.sign.outputs.signed == 'true'
       && needs.upgrade-test.result == 'success'
+      && needs.launch-test.result == 'success'
     runs-on: ubuntu-latest
     environment: mac-publish
     timeout-minutes: 30
