@@ -1519,8 +1519,57 @@ async def get_agent_import(_: web.Request) -> web.Response:
 # The Agent Service owns phone setup (wizard-agent-service docs/phone-setup.md: /wizard/v1/setup/phone*). The front
 # door only relays it and opens the Tailscale links in the Mac's browser; it never touches Tailscale itself.
 PHONE_STEPS = {"unavailable", "off", "signin", "https", "serving", "phone_seen"}
-# Where to get the phone app. Empty until the apps are published (TestFlight / Play testing links can go here).
+# Where to get the phone app. An env link wins (TestFlight / Play testing links can go here). Without one, Android is
+# the current For everyone WizardOS Android release on GitHub (try-wizard#268): wizard-ux publishes each as
+# `android-v<version>` with a phone.json naming its APK, and releases/latest is the one boxes update phones to.
 PHONE_APPS = {"ios": os.environ.get("WIZARD_IOS_APP_URL", ""), "android": os.environ.get("WIZARD_ANDROID_APP_URL", "")}
+ANDROID_RELEASE_URL = os.environ.get("WIZARD_ANDROID_RELEASE_URL",
+                                     "https://github.com/humanitylabs-org/wizard-ux/releases/latest/download/phone.json")
+ANDROID_APK_PREFIX = "https://github.com/humanitylabs-org/wizard-ux/releases/download/android-v"
+ANDROID_RELEASES_PAGE = "https://github.com/humanitylabs-org/wizard-ux/releases/latest"
+_android_release: dict[str, Any] = {"at": 0.0, "app": None}
+
+
+def _android_from_phone_json(data: Any) -> dict[str, str] | None:
+    """The APK a phone.json names, only a WizardOS app on wizard-ux's own release downloads."""
+    if not isinstance(data, dict) or data.get("app") != "ai.wizards.os":
+        return None
+    url, version = data.get("asset_url"), data.get("versionName")
+    if not (isinstance(url, str) and url.startswith(ANDROID_APK_PREFIX) and url.endswith(".apk")
+            and "?" not in url and "#" not in url and len(url) < 300):
+        return None
+    if not (isinstance(version, str) and re.fullmatch(r"\d+(\.\d+){1,3}", version)):
+        version = ""
+    return {"url": url, "version": version}
+
+
+async def android_app() -> dict[str, str] | None:
+    """The Android download setup offers: env link, else the current release (cached 15 min, retried after 1 min)."""
+    if PHONE_APPS["android"]:
+        return {"url": PHONE_APPS["android"], "version": ""}
+    now = time.monotonic()
+    cached = _android_release["app"]
+    if _android_release["at"] and now - _android_release["at"] < (900 if cached and cached.get("version") else 60):
+        return cached
+    app = None
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+            async with session.get(ANDROID_RELEASE_URL, headers={"Accept": "application/json"}) as resp:
+                if resp.status == 200:
+                    app = _android_from_phone_json(json.loads(await resp.text()))
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, UnicodeDecodeError):
+        app = None
+    if app is None:
+        # GitHub unreachable or an unexpected answer: the release page still lists the APK; keep a good earlier answer.
+        app = cached if cached and cached.get("version") else {"url": ANDROID_RELEASES_PAGE, "version": ""}
+    _android_release.update(at=now, app=app)
+    return app
+
+
+async def phone_apps() -> dict[str, Any]:
+    """What the page shows under Get the app: which cards work, and the Android download (QR + version)."""
+    android = await android_app()
+    return {"apps": {"ios": bool(PHONE_APPS["ios"]), "android": bool(android)}, "android_app": android}
 
 
 def _tailscale_link(url: Any) -> str | None:
@@ -1532,7 +1581,7 @@ def _tailscale_link(url: Any) -> str | None:
 
 def _phone_view(status: int, payload: Any) -> dict[str, Any]:
     if status != 200 or not isinstance(payload, dict) or payload.get("step") not in PHONE_STEPS:
-        return {"step": "unavailable", "apps": {k: bool(v) for k, v in PHONE_APPS.items()}}
+        return {"step": "unavailable"}
     view = {k: payload.get(k) for k in ("step", "device_name", "error")}
     view["signin"] = bool(payload.get("auth_url"))
     view["https"] = bool(payload.get("https_enable_url"))
@@ -1551,7 +1600,6 @@ def _phone_view(status: int, payload: Any) -> dict[str, Any]:
         view["address"] = parts.netloc
         # What the Wizard phone apps (and the iPhone Camera) open: android/CONNECT.md, ios/README.md.
         view["connect_url"] = "wizard://connect?origin=" + quote(origin, safe="")
-    view["apps"] = {k: bool(v) for k, v in PHONE_APPS.items()}
     return view
 
 
@@ -1563,7 +1611,8 @@ async def _phone_status() -> tuple[int, Any]:
 
 
 async def get_phone(_: web.Request) -> web.Response:
-    return web.json_response(_phone_view(*await _phone_status()))
+    (status, payload), apps = await asyncio.gather(_phone_status(), phone_apps())
+    return web.json_response({**_phone_view(status, payload), **apps})
 
 
 async def post_phone_start(_: web.Request) -> web.Response:
@@ -1573,7 +1622,7 @@ async def post_phone_start(_: web.Request) -> web.Response:
                                       headers={"Origin": PUBLIC_UX_ORIGIN})
     except (aiohttp.ClientError, asyncio.TimeoutError):
         status, payload = 503, None
-    return web.json_response(_phone_view(status, payload))
+    return web.json_response({**_phone_view(status, payload), **await phone_apps()})
 
 
 async def post_phone_open(request: web.Request) -> web.Response:
@@ -1582,7 +1631,9 @@ async def post_phone_open(request: web.Request) -> web.Response:
         kind = (await request.json()).get("kind")
     except ValueError:
         return json_error("Invalid request.")
-    if kind in PHONE_APPS:
+    if kind == "android":
+        url = ((await android_app()) or {}).get("url")
+    elif kind in PHONE_APPS:
         url = PHONE_APPS[kind]
     elif kind in ("signin", "https"):
         status, payload = await _phone_status()
