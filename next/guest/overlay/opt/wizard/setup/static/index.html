@@ -78,7 +78,8 @@
   .apps .choice:disabled { cursor: default; opacity: .6; }
   .apps .ico { display: grid; place-items: center; color: var(--text); }
   .apps .choice:disabled:hover { border-color: var(--line); }
-  .apps { align-items: start; }
+  .apps { align-items: start; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @media (max-width: 560px) { .apps { grid-template-columns: minmax(0, 1fr); } }
   .appcard { flex-wrap: wrap; cursor: default; }
   .appcard.off { opacity: .6; }
   .appcard > div:not(.apk) { flex: 1 1 0; min-width: 0; }
