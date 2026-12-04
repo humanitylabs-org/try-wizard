@@ -1,0 +1,63 @@
+#!/bin/bash
+# Fresh-install check of a built WizardOS disk for Mac, the way a new Mac gets it (try-wizard#266). Apple Silicon only.
+#
+#   os-boot-test.sh <wizard-os-<ver>.tar.xz> <work dir>
+#
+#   1. unpack the archive with the app's own tar arguments (OSInstaller.tarArguments: bsdtar -xJSf, zero blocks as holes)
+#   2. check manifest.json like OSInstaller.verifyManifest: version 0.6.0+, the Runtipi stack, every file's SHA-256
+#   3. disk.img grown to 64 GB sparse like OSInstaller.finish, then boot it in a real VM (mac/tools/vmrun) with the
+#      manifest's command line plus the Host's DNS servers, the setup and Wizard ports bridged over vsock like the Host
+#   4. pass when the front door (guest 8930) answers 200 and the Wizard shell port (guest 8923) answers, within
+#      BOOT_WAIT seconds (default 1500); the console log is kept as <work dir>/boot-console.log either way.
+# Host ports: BOOT_SETUP_PORT (48730) and BOOT_UX_PORT (48723), away from a Wizard running on the same Mac.
+set -euo pipefail
+ARCHIVE=${1:?wizard-os tar.xz}; W=${2:?work dir}
+HERE="$(cd "$(dirname "$0")" && pwd)"
+VMRUN=$HERE/../mac/tools/vmrun
+SETUP_PORT=${BOOT_SETUP_PORT:-48730}; UX_PORT=${BOOT_UX_PORT:-48723}; WAIT=${BOOT_WAIT:-1500}
+rm -rf "$W/os"; mkdir -p "$W/os"
+echo "== unpack like the Mac app"
+s=$(date +%s)
+xz -dc "$ARCHIVE" | tar -xSf - -C "$W/os"
+echo "unpacked in $(( $(date +%s) - s ))s; on disk: $(du -sk "$W/os" | cut -f1) KiB"
+python3 - "$W/os" <<'PY'
+import hashlib, json, re, sys
+from pathlib import Path
+d = Path(sys.argv[1]); m = json.loads((d / "manifest.json").read_text())
+v = m.get("version", "")
+assert re.fullmatch(r"\d+\.\d+\.\d+", v) and tuple(map(int, v.split("."))) >= (0, 6, 0), f"version {v!r}: the app accepts 0.6.0+ for new disks"
+assert m.get("stack") == "wizard-os-0.2-runtipi", f"stack {m.get('stack')!r}"
+for rel, want in m["files"].items():
+    assert ".." not in rel
+    h = hashlib.sha256()
+    with open(d / rel, "rb") as f:
+        for b in iter(lambda: f.read(8 << 20), b""): h.update(b)
+    assert h.hexdigest() == want.lower(), f"{rel}: sha256 differs from manifest.json"
+rel = (m.get("provision") or {}).get("wizardos_release")
+assert rel, "provision.json names no WizardOS release: the disk was not installed from a WizardOS release"
+print(f"MANIFEST_OK version {v}, WizardOS release {rel}")
+open(d / "cmdline", "w").write(m["cmdline"])
+PY
+mv "$W/os/rootfs.img" "$W/os/disk.img"
+# OSInstaller.finish: a sparse 64 GB disk; wizard-grow grows the file system into it on first boot.
+truncate -s 64g "$W/os/disk.img"
+[ -x "$VMRUN" ] || bash "$HERE/../mac/tools/build-vmrun.sh"
+CMDLINE="$(cat "$W/os/cmdline") nameserver=1.1.1.1 nameserver=9.9.9.9"
+echo "== boot: $CMDLINE"
+"$VMRUN" --kernel "$W/os/boot/vmlinux" --initrd "$W/os/boot/initrd" --disk "$W/os/disk.img" --cmdline "$CMDLINE" \
+  --cpus 4 --mem "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("memoryMiB",6144))' "$W/os/manifest.json")" \
+  --bridge "$SETUP_PORT:8930" --bridge "$UX_PORT:8923" --console "$W/boot-console.log" --timeout $(( WAIT + 120 )) \
+  > "$W/vmrun.log" 2>&1 &
+VM=$!
+trap 'kill -TERM $VM 2>/dev/null || true; wait $VM 2>/dev/null || true' EXIT
+s=$(date +%s); setup=000; ux=000
+while (( $(date +%s) - s < WAIT )); do
+  kill -0 $VM 2>/dev/null || { echo "the VM stopped early:"; tail -20 "$W/vmrun.log"; tail -40 "$W/boot-console.log"; exit 1; }
+  setup=$(curl -s -o "$W/front-door.html" -w '%{http_code}' --max-time 10 "http://127.0.0.1:$SETUP_PORT/" || true)
+  ux=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:$UX_PORT/" || true)
+  [[ "$setup" == 200 && "$ux" =~ ^[1-4][0-9][0-9]$ ]] && break
+  sleep 10
+done
+echo "front door HTTP $setup, Wizard shell HTTP $ux after $(( $(date +%s) - s ))s"
+[[ "$setup" == 200 && "$ux" =~ ^[1-4][0-9][0-9]$ ]] || { tail -60 "$W/boot-console.log"; echo BOOT_FAIL; exit 1; }
+echo BOOT_OK
