@@ -72,6 +72,12 @@
     .morelabel { margin: 14px 0 8px; }
     .actions { margin-top: 18px; }
   }
+  /* A narrow window: the tag sits on the card's top edge so the brain's name keeps the width. */
+  @media (max-width: 480px) {
+    .card { padding-left: 22px; padding-right: 22px; }
+    .choice { position: relative; }
+    .choice .tag { position: absolute; top: -9px; right: 12px; background: #17142b; }
+  }
   .tag { margin-left: auto; font-size: 11px; color: var(--accent2); border: 1px solid #4a3f99; padding: 3px 8px; border-radius: 20px; white-space: nowrap; }
   .sub { margin-top: 16px; display: none; }
   .sub.show { display: block; }
