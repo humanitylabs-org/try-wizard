@@ -114,7 +114,7 @@ touches `mac/appcast.xml` or `index.html`. Until the Sparkle key is in `mac-sign
 which runs on every release, dry run and pull request that builds the app: `next/mac/tools/launch-smoke.sh` installs
 the built DMG the way a person does on a fresh Mac and fails on a hang, so a build that won't open never reaches
 `mac-beta/` and so never reaches the release train. Per pass, from a clean state (no `Wizard MVP` data folder, no app
-preferences): copy `WizardOS.app` (hidden in Finder in the DMG since try-wizard#250) from the mounted DMG to `/Applications`, set a browser-style `com.apple.quarantine`,
+preferences): copy `WizardOS.app` (in the DMG under the hidden name `.WizardOS.app` since try-wizard#250) from the mounted DMG to `/Applications`, set a browser-style `com.apple.quarantine`,
 open it with `open`, and within 60 s require the process alive, a normal on-screen window and a main thread that
 answers (an Apple event by pid answers within 5 s and the window server does not flag it "not responding"), then hold
 for 20 s. Pass `approved` writes the quarantine flags Open Anyway leaves (user-approved bit) and tries `spctl --add`;
