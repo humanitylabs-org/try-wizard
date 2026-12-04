@@ -58,6 +58,16 @@ class NoSelfHostedRunners(unittest.TestCase):
         self.assertNotIn('github.token', build)
         self.assertIn('persist-credentials: false', build)
 
+    def test_the_disk_build_always_stops_its_colima_vm(self):
+        # build-image.sh starts colima profile wb and never stops it (Archimedes on try-wizard#266).
+        text = yaml_text(WORKFLOWS / DISK)
+        self.assertRegex(text, r'(?m)^  COLIMA_PROFILE: wb$')
+        steps = re.split(r'(?m)^      - name: ', jobs(text)['build'])
+        stop = [s for s in steps if 'colima stop -p "$COLIMA_PROFILE"' in s]
+        self.assertEqual(len(stop), 1, 'one step stops the build VM')
+        self.assertRegex(stop[0], r'(?m)^        if: always\(\)$', 'it runs on failure and cancel too')
+        self.assertIs(steps[-1], stop[0], 'it is the last step')
+
     def test_self_hosted_fallback_is_gone(self):
         self.assertFalse((WORKFLOWS / 'ci-self-hosted.yml').exists())
 

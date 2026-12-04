@@ -49,6 +49,8 @@ env:
   BUCKET: aiwizards-downloads
   # The first Mac app build that accepts a disk above 0.4.0 (WizardOS 0.8.43 for Mac, try-wizard#266).
   MIN_APP_BUILD: '354'
+  # The colima profile build-image.sh starts (its default); the build job stops it on every outcome.
+  COLIMA_PROFILE: wb
 
 jobs:
   build:
@@ -152,6 +154,15 @@ jobs:
       - name: Clean up
         if: always() && env.W != ''
         run: rm -rf "$W"
+
+      # build-image.sh starts colima profile wb and leaves it running; stop it on every outcome (also a failed or
+      # cancelled build) so the Thales runner never keeps a VM up between runs.
+      - name: Stop the build VM (colima wb)
+        if: always()
+        run: |
+          if command -v colima > /dev/null && colima status -p "$COLIMA_PROFILE" > /dev/null 2>&1; then
+            colima stop -p "$COLIMA_PROFILE" || colima stop -f -p "$COLIMA_PROFILE"
+          fi
 
   publish:
     name: Publish to os-beta/ (mac-publish)
