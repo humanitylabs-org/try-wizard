@@ -784,8 +784,8 @@ class StageRelease(unittest.TestCase):
         self.assertIn('WizardOS 0.8.0', page)
         self.assertIn('build 310', page)
         self.assertIn('ab' * 32, page)
-        # try-wizard#250: the page says how the DMG installs (Install WizardOS in its window, ~/Applications).
-        self.assertIn('double-click Install WizardOS in its window', page)
+        # try-wizard#250: the page says how the DMG installs (double-click in its window, ~/Applications).
+        self.assertIn('double-click WizardOS in its window', page)
         self.assertIn('Applications folder in your home folder', page)
 
 
