@@ -124,11 +124,10 @@ class Wiring(unittest.TestCase):
         cls.flow = (MAC / 'Shared/ResetFlow.swift').read_text()
         cls.build = (MAC / 'build.sh').read_text()
 
-    def test_switch_is_off_by_default_and_read_from_the_app_domain(self):
-        self.assertIn('static let key = "ResetAction"', self.flow)
-        self.assertIn('UserDefaults(suiteName: WizardShared.appBundleID)', self.flow)
-        self.assertIn('return defaults?.bool(forKey: key) == true', self.flow)
-        self.assertIn('static func syncMenuItems(_ items: [NSMenuItem]) { for i in items { i.isHidden = !isOn } }', self.flow)
+    def test_switch_is_gone_and_the_item_is_on_for_everyone(self):
+        self.assertNotIn('ResetAction', self.flow)
+        self.assertNotIn('static var isOn', self.flow)
+        self.assertIn('UserDefaults.standard.removeObject(forKey: "ResetAction")', self.app)
 
     def test_menu_item_is_last_below_quit_with_no_shortcut(self):
         self.assertIn('NSMenuItem(title: "Reset \\(WizardOSName.text)…", action: action, keyEquivalent: "")', self.flow)
@@ -141,8 +140,6 @@ class Wiring(unittest.TestCase):
         reset_host = self.host.index('WizardReset.addMenuItem(to: menu')
         self.assertLess(quit_host, reset_host)
         self.assertLess(reset_host, self.host.index('item.menu = menu'))
-        self.assertIn('appMenu.delegate = resetMenu', self.app)
-        self.assertIn('func menuNeedsUpdate(_ menu: NSMenu) { MainActor.assumeIsolated { WizardReset.syncMenuItems(resetItems) } }', self.host)
 
     def test_cancel_is_the_default_in_both_steps_and_erase_is_red(self):
         self.assertEqual(self.flow.count('let cancel = a.addButton(withTitle: "Cancel")\n        cancel.keyEquivalent = "\\r"'), 2)

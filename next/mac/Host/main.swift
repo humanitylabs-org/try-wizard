@@ -655,7 +655,7 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
 
 // MARK: - Menu bar
 
-final class HostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class HostDelegate: NSObject, NSApplicationDelegate {
     let vm = VMController()
     var bridges: [LoopbackBridge] = []
     var item: NSStatusItem!
@@ -664,7 +664,6 @@ final class HostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var preparingUpdate = false
     var guestPatchBusy = false
     var resetting = false
-    var resetItems: [NSMenuItem] = []
     private let diskOwnership = WizardDiskOwnership()
     lazy var osUpdates = OSUpdates(vm: vm)
     /// Any update on this Mac: a Wizard.app update, a guest patch or a WizardOS update (OSUpdates).
@@ -687,7 +686,7 @@ final class HostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = WizardBrand.menuBarImage()
-        let menu = NSMenu(); menu.delegate = self
+        let menu = NSMenu()
         statusLine.isEnabled = false
         menu.addItem(statusLine)
         menu.addItem(.separator())
@@ -700,8 +699,8 @@ final class HostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "Show Logs", action: #selector(showLogs), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Wizard (stops \(WizardOSName.text))", action: #selector(quitAll), keyEquivalent: "q").target = self
-        // try-wizard#249: last, below Quit, no shortcut; hidden unless the ResetAction switch is on.
-        resetItems = WizardReset.addMenuItem(to: menu, target: self, action: #selector(resetWizardOS))
+        // try-wizard#249: last, below Quit, no shortcut. On for everyone (the ResetAction switch is gone).
+        _ = WizardReset.addMenuItem(to: menu, target: self, action: #selector(resetWizardOS))
         item.menu = menu
 
         // One Wizard icon: Wizard.app owns it while it runs; this one only shows when the app isn't running.
@@ -921,8 +920,6 @@ final class HostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Reset WizardOS… (try-wizard#249)
 
-    func menuNeedsUpdate(_ menu: NSMenu) { MainActor.assumeIsolated { WizardReset.syncMenuItems(resetItems) } }
-
     private func answerReset(_ state: String, _ error: String? = nil) {
         var o: [String: Any] = ["state": state, "pid": getpid(), "at": Date().timeIntervalSince1970]
         if let error { o["error"] = error }
@@ -931,7 +928,7 @@ final class HostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The app's Reset WizardOS…: stop WizardOS cleanly and quit, unless a WizardOS update is running.
     private func resetForApp() {
-        guard WizardReset.isOn, !resetting else { return }
+        guard !resetting else { return }
         if let why = WizardResetPlan.refusal(.init(hostUpdate: anyUpdateBusy), name: WizardOSName.text) { answerReset("refused", why); return }
         answerReset("stopping")
         stopForReset { [weak self] trouble in
@@ -958,7 +955,7 @@ final class HostDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The Host's own Reset WizardOS… (its menu shows only while the WizardOS app isn't open, e.g. after the app was
     /// deleted): the same two steps, then this Host erases and quits.
     @MainActor @objc func resetWizardOS() {
-        guard WizardReset.isOn, !resetting, WizardReset.current == nil else { return }
+        guard !resetting, WizardReset.current == nil else { return }
         let appRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.appBundleID).isEmpty
         let refusal = { WizardResetPlan.refusal(.init(hostUpdate: self.anyUpdateBusy, appRunning: appRunning), name: WizardOSName.text) }
         if let why = refusal() { WizardReset.tell("\(WizardOSName.text) can't be reset right now", why, window: nil); return }

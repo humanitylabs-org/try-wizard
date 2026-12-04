@@ -396,7 +396,11 @@ final class OSInstaller: NSObject {
         guard let data = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")),
               let m = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let imageVersion = m["version"] as? String,
-              ["0.3.0", "0.4.0"].contains(imageVersion),
+              // 0.3.0/0.4.0: the October disks. Newer: a standard-install WizardOS disk built by os-image.yml
+              // (try-wizard#266) on the same Runtipi stack; any other stack can't boot this app's guest updates.
+              ["0.3.0", "0.4.0"].contains(imageVersion)
+                || (WizardShared.diskVersion(imageVersion, atLeast: [0, 6, 0])
+                    && m["stack"] as? String == WizardShared.runtipiStack),
               let files = m["files"] as? [String: String], !files.isEmpty else { throw bad }
         for (rel, want) in files {
             guard !rel.contains(".."), FileManager.default.fileExists(atPath: dir.appendingPathComponent(rel).path) else { throw bad }
@@ -2059,7 +2063,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let statusMenu = WizardStatusMenu()
     let statusActions = WizardStatusActions()
     var backup: WizardBackupController?
-    let resetMenu = WizardResetMenuSync()
+    var resetMenuItem: NSMenuItem?
     var bindingsTimer: Timer?
     var quitDeadline: TimeInterval = 0
     var quitTimer: Timer?
@@ -2086,6 +2090,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         UserDefaults.standard.removeObject(forKey: "NowPlaying")   // try-wizard#142: Now Playing is on for everyone; the switch is gone
         UserDefaults.standard.removeObject(forKey: "AppUpdates")   // try-wizard#126: update state for the page is on for everyone; the switch is gone
         UserDefaults.standard.removeObject(forKey: "UpdateDeadlines")   // try-wizard#128: update deadlines are on for everyone; the switch is gone
+        UserDefaults.standard.removeObject(forKey: "ResetAction")   // try-wizard#249: Reset WizardOS… is on for everyone; the switch is gone
         WizardHangRecorder.step("launch: menus")
         buildMenus()
         installQAHooks()
@@ -2190,7 +2195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @MainActor @objc func resetWizardOS(_ sender: Any?) {
-        guard WizardReset.isOn, !WizardReset.active, WizardReset.current == nil else { return }
+        guard !WizardReset.active, WizardReset.current == nil else { return }
         showMainWindow()
         if let why = resetRefusal() { WizardReset.tell("\(WizardOSName.text) can't be reset right now", why, window: controller.window); return }
         let local = WizardShared.osInstalled
@@ -2496,9 +2501,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appMenu.addItem(withTitle: "Hide Wizard", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Wizard", action: #selector(requestGuardedQuit(_:)), keyEquivalent: "q").target = self
-        // try-wizard#249: last, below Quit's group, no shortcut; hidden unless the ResetAction switch is on.
-        resetMenu.items = WizardReset.addMenuItem(to: appMenu, target: self, action: #selector(resetWizardOS(_:)))
-        appMenu.delegate = resetMenu
+        // try-wizard#249: last, below Quit's group, no shortcut. On for everyone (the ResetAction switch is gone).
+        resetMenuItem = WizardReset.addMenuItem(to: appMenu, target: self, action: #selector(resetWizardOS(_:)))
         appItem.submenu = appMenu
 
         let fileItem = NSMenuItem(); main.addItem(fileItem)
@@ -2644,12 +2648,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "reset-click":
             WizardReset.current?.buttons.first(where: { $0.title == arg })?.performClick(nil)
         case "reset-state":
-            resetMenu.menuNeedsUpdate(NSMenu())   // what a person sees when they open the menu now
             let a = WizardReset.current
             let s: [String: Any] = ["open": a != nil, "title": a?.messageText ?? "", "text": a?.informativeText ?? "",
                                     "buttons": a?.buttons.map { ["title": $0.title, "enabled": $0.isEnabled, "destructive": $0.hasDestructiveAction, "key": $0.keyEquivalent] } ?? [],
-                                    "menuItem": resetMenu.items.last.map { ["title": $0.title, "hidden": $0.isHidden, "key": $0.keyEquivalent] } ?? [:],
-                                    "active": WizardReset.active, "switchOn": WizardReset.isOn]
+                                    "menuItem": resetMenuItem.map { ["title": $0.title, "hidden": $0.isHidden, "key": $0.keyEquivalent] } ?? [:],
+                                    "active": WizardReset.active]
             if let d = try? JSONSerialization.data(withJSONObject: s, options: [.prettyPrinted, .sortedKeys]) { try? d.write(to: URL(fileURLWithPath: "/tmp/wizard-mvp-qa-reset.json")) }
         case "update-quit": NSApp.terminate(nil)
         case "stall":
