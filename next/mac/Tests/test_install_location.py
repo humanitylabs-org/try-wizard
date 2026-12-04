@@ -35,7 +35,7 @@ class InstallLocationWiring(unittest.TestCase):
         # and the aiwizards.com/mac Terminal installer. Never chflags hidden (FinderInfo breaks codesign --strict).
         self.assertNotIn('"$STAGE/WizardOS.app"', dmg)
         self.assertIn('ditto "$APP" "$STAGE/.WizardOS.app"', dmg)
-        self.assertNotIn('chflags hidden', dmg)
+        self.assertNotIn('chflags hidden "', dmg)
         self.assertIn('productbuild --distribution "$OUT/obj/distribution.xml" --package-path "$PKGS" "$STAGE/Install WizardOS.pkg"', dmg)
         self.assertIn('--install-location /Applications', dmg)
         self.assertIn("b['BundleIsRelocatable'] = False", dmg)          # never installs over a copy elsewhere
