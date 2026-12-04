@@ -69,8 +69,9 @@ jobs:
           qa snapshot "$O/4-after-install.png"
           screencapture -x "$O/4-after-install-screen.png"
           # Zoom in once more (View > Zoom In) and reinstall the same WizardOS: the disk is kept, so is the zoom.
-          osascript -e 'tell application "System Events" to keystroke "=" using command down' 2>&1 | tee -a "$O/zoom.txt"
-          sleep 2; zoom "after Zoom In on the new Wizard"
+          # (the saved value View > Zoom In writes; a runner's System Events can't send ⌘= to the app)
+          defaults write $D WizardPageZoom -float 1.25
+          sleep 2; zoom "owner zooms the new Wizard to 1.25"
           WAIT=10 qa choose-this-mac-offline
           WAIT=12 qa files-folder
           screencapture -x "$O/5-reinstall-get-wizardos.png"
