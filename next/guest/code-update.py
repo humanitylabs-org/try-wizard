@@ -30,6 +30,11 @@ NET_MSS = 'etc/systemd/system/wizard-net-mss.service'
 LOCAL_ROUTES_PATH = 'etc/systemd/system/wizard-local-routes.path'
 WINDOW_DOOR = ('opt/wizard/local-proxy.conf', 'opt/wizard/local-proxy-owner.inc', 'opt/wizard/bin/wizard-local-routes')
 HERMES_DATA = 'home/wizard/runtipi/app-data/wizardapps/hermes-agent/data'
+# The agent runtime (User=wizard) writes each new agent's app into the store folder, which is root's on every Mac disk
+# (try-wizard#254). The drop-in opens it to the wizard group whenever the runtime starts; the update opens it now too,
+# without restarting the runtime (it holds this update's maintenance lease).
+STORE_ACCESS = 'etc/systemd/system/wizard-agent-runtime.service.d/50-wizard-store-access.conf'
+STORE_APPS = 'home/wizard/runtipi/repos/wizardapps/apps'
 
 
 def _sha(path):
@@ -165,6 +170,9 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
     if NET_MSS in targets:
         # Before anything else goes out: Start free right after this update needs it, not only the next boot.
         run(['systemctl', 'restart', 'wizard-net-mss.service'], check=True)
+    if STORE_ACCESS in targets and (root / STORE_APPS).is_dir() and not (root / STORE_APPS).is_symlink():
+        run(['chgrp', 'wizard', str(root / STORE_APPS)], check=True)
+        run(['chmod', 'g+w', str(root / STORE_APPS)], check=True)
     if DNS in targets:
         # The guest's resolver reads the drop-in only when it starts (try-wizard#155).
         run(['systemctl', 'restart', 'systemd-resolved'], check=True)

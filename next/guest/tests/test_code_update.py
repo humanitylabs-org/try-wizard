@@ -80,6 +80,7 @@ class CodeOnlyPayload(unittest.TestCase):
                      'overlay/etc/systemd/system/wizard-local-routes.timer',
                      'overlay/etc/systemd/system/wizard-local-routes.path',
                      'overlay/etc/systemd/resolved.conf.d/50-wizard-dns.conf',
+                     'overlay/etc/systemd/system/wizard-agent-runtime.service.d/50-wizard-store-access.conf',
                      'overlay/opt/wizard/host-capabilities.json'):
             self.assertIn(need, files)
         for path in files:
@@ -219,7 +220,7 @@ class CodeOnlyInstall(unittest.TestCase):
             want = 0o644 if p.name == 'wizard-env' else 0o755
             self.assertEqual(stat.S_IMODE(installed.stat().st_mode), want, p.name)
         # Every program a shipped unit starts is one the update installs executable, or one the image already has.
-        for unit in (self.root / 'etc/systemd/system').glob('wizard-*'):
+        for unit in (u for u in (self.root / 'etc/systemd/system').glob('wizard-*') if u.is_file()):
             for path in re.findall(r'/opt/wizard/bin/[\w.-]+', unit.read_text()):
                 installed = self.root / path.lstrip('/')
                 if installed.exists():
@@ -304,6 +305,48 @@ class CodeOnlyInstall(unittest.TestCase):
             installer.apply(self.payload, cold_bootstrap=True, root=self.root, run=stub.run, check_output=stub.check_output)
         self.assertEqual(stub.calls, [])
         self.assertFalse((self.root / 'var/lib/wizard').exists())
+
+    def test_opens_the_store_to_the_agent_runtime_now_and_on_every_start(self):
+        # try-wizard#254: the agent runtime runs as `wizard` and installs a new agent by writing its app into
+        # repos/wizardapps/apps, which is root's 755 on every Mac disk: "Permission denied ... agent-qa-wizard.tmp-2709",
+        # so the private Tinfoil agent setup makes never started.
+        apps = self.root / installer.STORE_APPS
+        apps.mkdir(parents=True)
+        stub = Stub()
+        installer.apply(self.payload, root=self.root, run=stub.run, check_output=stub.check_output)
+        self.assertIn(['chgrp', 'wizard', str(apps)], stub.calls)
+        self.assertIn(['chmod', 'g+w', str(apps)], stub.calls)
+        # Not the runtime itself: it holds this update's maintenance lease.
+        self.assertFalse(any('wizard-agent-runtime' in ' '.join(c) for c in stub.calls if c[0] == 'systemctl'))
+        dropin = self.root / installer.STORE_ACCESS
+        self.assertEqual(stat.S_IMODE(dropin.stat().st_mode), 0o644)
+        text = dropin.read_text()
+        self.assertIn('[Service]', text)
+        # `+` runs it as root although the unit is User=wizard; `-` keeps a missing folder from stopping the runtime.
+        line = next(l for l in text.splitlines() if l.startswith('ExecStartPre='))
+        self.assertTrue(line.startswith('ExecStartPre=-+/bin/sh -c '), line)
+        self.assertIn('/home/wizard/runtipi/' + installer.STORE_APPS.split('runtipi/', 1)[1], line)
+        self.assertIn('chgrp wizard', line)
+        self.assertIn('chmod g+w', line)
+        self.assertNotIn('chown', line)
+
+    def test_store_access_script_runs_as_written(self):
+        # The drop-in's shell line, run against a temp store folder (and a missing one) with this box's sh.
+        line = (GUEST / 'overlay' / installer.STORE_ACCESS).read_text()
+        script = re.search(r"/bin/sh -c '(.+)'$", line, re.M).group(1)
+        apps = Path(self.tmp.name) / 'repos/wizardapps/apps'
+        apps.mkdir(parents=True)
+        apps.chmod(0o755)
+        group = subprocess.check_output(['id', '-gn'], text=True).strip()
+        local = script.replace('/home/wizard/runtipi/repos/wizardapps/apps', str(apps)).replace('chgrp wizard', 'chgrp ' + group)
+        subprocess.run(['/bin/sh', '-c', local], check=True)
+        self.assertEqual(stat.S_IMODE(apps.stat().st_mode), 0o775)
+        subprocess.run(['/bin/sh', '-c', local.replace(str(apps), str(apps) + '-missing')], check=True)
+
+    def test_no_store_folder_no_permission_change(self):
+        stub = Stub()
+        installer.apply(self.payload, root=self.root, run=stub.run, check_output=stub.check_output)
+        self.assertFalse(any(c[0] in ('chgrp', 'chmod') for c in stub.calls))
 
 
 class FixedEntryPoint(unittest.TestCase):

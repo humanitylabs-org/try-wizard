@@ -445,6 +445,15 @@ TINFOIL_MODEL = "glm-5-3"   # the Agent Service's Tinfoil model; agent-options n
 PRIVATE_AGENT_IDEMPOTENCY = "wizard-setup-private-agent"
 PRIVATE_AGENT_CREATE_S = 1200.0   # creating it pulls Tinfoil's proxy image and installs the agent app
 PRIVATE_AGENT_START_S = 600.0
+# The guest's agent runtime (wizard-agent-runtime.service, ops/agent-runtime/agent_runtime.py) installs and starts the
+# private agent; the Agent Service calls it once when the agent is made. A failed first install (Runtipi still starting
+# right after boot: `GET /marketplace/all -> 404`) is never tried again by the Agent Service, and its start route
+# can't install, so setup asks the runtime again itself, with the token the runtime and the Agent Service share
+# (try-wizard#254).
+AGENT_RUNTIME_URL = os.environ.get("WIZARD_AGENT_RUNTIME_URL", "http://127.0.0.1:7795")
+AGENT_RUNTIME_TOKEN_FILE = Path(os.environ.get("WIZARD_AGENT_RUNTIME_TOKEN_FILE",
+                                               str(RUNTIPI / "app-data/wizard-os/runtime-secrets/runtime-token")))
+PRIVATE_AGENT_RETRY_S = 20.0
 PRIVATE_UNAVAILABLE = "This Wizard can't run a private Tinfoil agent yet. Sign in with ChatGPT or use an API key."
 TINFOIL_KEY_SHAPE = re.compile(r"[\x21-\x7e]{20,512}")
 
@@ -560,15 +569,30 @@ async def connect_private_agent(body: Any) -> web.Response:
     return web.json_response({**public_state(), "privateFirst": await private_first()})
 
 
-async def private_agent_target(agent_id: str) -> tuple[str, str]:
-    """(origin, key) of the private agent's own Hermes API: its container on the runtime network, and the API key
-    the Agent Service wrote for it (agents/<id>/runtime.key, also its home/.env API_SERVER_KEY)."""
+async def private_agent_containers(agent_id: str) -> list[str]:
+    """The private agent's running Hermes container(s), by compose service, else by name."""
     r = await asyncio.to_thread(docker, "ps", "--filter", f"label=com.docker.compose.service=agent-{agent_id}",
                                 "--format", "{{.Names}}")
     names = r.stdout.split()
     if not names:   # an app runner that renames services: the agent's container is still named after its app id
         r = await asyncio.to_thread(docker, "ps", "--filter", f"name=agent-{agent_id}", "--format", "{{.Names}}")
         names = [n for n in r.stdout.split() if "tinfoil" not in n]
+    return names
+
+
+async def needs_install(agent_id: str) -> bool:
+    """True when no container of the agent runs, so nothing is starting that an install would restart (the Agent
+    Service keeps its old error until the agent's Hermes answers, e.g. on a second Try again)."""
+    try:
+        return not await private_agent_containers(agent_id)
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        return False
+
+
+async def private_agent_target(agent_id: str) -> tuple[str, str]:
+    """(origin, key) of the private agent's own Hermes API: its container on the runtime network, and the API key
+    the Agent Service wrote for it (agents/<id>/runtime.key, also its home/.env API_SERVER_KEY)."""
+    names = await private_agent_containers(agent_id)
     if not names:
         raise RuntimeError("not running")
     r = await asyncio.to_thread(docker, "inspect", names[0], "--format",
@@ -580,9 +604,38 @@ async def private_agent_target(agent_id: str) -> tuple[str, str]:
     return f"http://{ips[0]}:8642", key
 
 
+async def apply_private_agent(session: aiohttp.ClientSession, agent_id: str, limit: float) -> str | None:
+    """Ask the guest's agent runtime to install (or restart) the private agent now; None when it did, else its error
+    code. The runtime answers when the install is done (pulling Tinfoil's proxy image can take minutes)."""
+    try:
+        token = AGENT_RUNTIME_TOKEN_FILE.read_text().strip()
+    except OSError:
+        token = ""
+    if not token:
+        return "runtime_unavailable"
+    try:
+        async with session.post(f"{AGENT_RUNTIME_URL}/agents/{agent_id}/apply", json={},
+                                headers={"Authorization": f"Bearer {token}"},
+                                timeout=aiohttp.ClientTimeout(total=max(limit, 5.0))) as resp:
+            if resp.status < 300:
+                return None
+            try:
+                answer = await resp.json(content_type=None)
+            except ValueError:
+                answer = None
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+        return "runtime_unreachable"
+    code = answer.get("error") if isinstance(answer, dict) else None
+    return str(code)[:80] if isinstance(code, str) and re.fullmatch(r"[a-z0-9_.:-]{1,80}", code, re.I) \
+        else f"runtime_http_{resp.status}"
+
+
 async def wait_private_agent(agent_id: str, limit: float = PRIVATE_AGENT_START_S) -> tuple[str, str] | str:
-    """Wait until the Agent Service says the private agent runs and its Hermes answers; the target, or why not."""
+    """Wait until the Agent Service says the private agent runs and its Hermes answers; the target, or why not.
+    An agent whose install or start failed (status `error`, and no container of it runs) is installed again every
+    PRIVATE_AGENT_RETRY_S (try-wizard#254); one whose container runs but doesn't answer yet is left to start."""
     end, why = time.monotonic() + limit, "starting"
+    next_apply, applied, failed = time.monotonic(), False, None
     async with aiohttp.ClientSession() as session:
         while True:
             try:
@@ -593,7 +646,11 @@ async def wait_private_agent(agent_id: str, limit: float = PRIVATE_AGENT_START_S
             if status == 404:
                 return "it is gone"
             if isinstance(agent, dict):
-                why = str(agent.get("status_detail") or agent.get("status") or "starting")[:120]
+                # After setup's own install worked, the Agent Service still shows its old error until the agent's
+                # Hermes answers: the agent is starting, not failed.
+                # A failed install of its own says the runtime's reason, not the Agent Service's first one.
+                if agent.get("status") != "error" or not (applied or failed):
+                    why = str(agent.get("status_detail") or agent.get("status") or "starting")[:120]
                 if agent.get("status") == "running":
                     try:
                         origin, key = await private_agent_target(agent_id)
@@ -604,6 +661,21 @@ async def wait_private_agent(agent_id: str, limit: float = PRIVATE_AGENT_START_S
                     except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, OSError,
                             subprocess.SubprocessError):
                         pass
+                elif agent.get("status") == "error" and agent.get("status_detail") != "not_responding" \
+                        and not applied and time.monotonic() < end and time.monotonic() >= next_apply \
+                        and AGENT_RUNTIME_TOKEN_FILE.is_file():   # without it only the Agent Service starts agents
+                    if not await needs_install(agent_id):
+                        # Its container runs (an earlier install worked): it is starting, not failed.
+                        applied, why = True, "starting"
+                        continue
+                    failed = await apply_private_agent(session, agent_id, end - time.monotonic())
+                    next_apply = time.monotonic() + PRIVATE_AGENT_RETRY_S
+                    if failed:
+                        why = failed
+                        print(f"setup: installing the private agent {agent_id} again failed: {failed}", flush=True)
+                    else:
+                        applied, why = True, "starting"
+                    continue
             if time.monotonic() >= end:
                 return why
             await asyncio.sleep(2)
@@ -1268,6 +1340,9 @@ async def wake_up_once(name: str, target: tuple[str, str] | None = None) -> tupl
     try:
         status, reply = await hermes("POST", f"/api/sessions/{session_id}/chat", {"message": prompt}, timeout=180,
                                      target=target)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as error:
+        # A first turn that takes too long (or a dropped connection) is "didn't answer", not a disk error (#254).
+        status, reply = 504, {"error": "no reply in time" if isinstance(error, asyncio.TimeoutError) else "no reply"}
     finally:
         try:
             await hermes("DELETE", f"/api/sessions/{session_id}", timeout=15, target=target)
