@@ -11,13 +11,16 @@
     --accent: #8b6dff; --accent2: #b9a6ff; --ok: #5fd39a; --err: #ff7a8a;
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  html, body { margin: 0; background: var(--bg); color: var(--text);
     font-family: -apple-system, "Inter", "Noto Sans", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
-  body { display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  html { height: 100%; }
+  /* A step taller than the window scrolls (try-wizard#273: the brain step's Connect button was cut off with no way
+     to reach it); the card stays centred when it fits. */
+  body { display: flex; min-height: 100%; padding: 12px; overflow-x: hidden; overflow-y: auto; }
   body::before { content: ""; position: fixed; inset: -20%; pointer-events: none;
     background: radial-gradient(40% 35% at 70% 20%, #3a2a8a33, transparent 70%),
                 radial-gradient(35% 30% at 20% 85%, #1f5a8a22, transparent 70%); }
-  .card { position: relative; width: min(560px, 92vw); padding: 44px 44px 36px; border-radius: 22px;
+  .card { position: relative; width: min(560px, 92vw); margin: auto; padding: 44px 44px 36px; border-radius: 22px;
     background: linear-gradient(180deg, #17162499, #11101a99); border: 1px solid var(--line);
     box-shadow: 0 30px 80px #0008; backdrop-filter: blur(12px); }
   .dots { display: flex; gap: 8px; margin-bottom: 28px; }
@@ -49,6 +52,32 @@
   .choice .ico { font-size: 22px; width: 30px; text-align: center; }
   .choice b { display: block; font-size: 15px; margin-bottom: 3px; }
   .choice span { color: var(--dim); font-size: 13px; font-weight: 400; }
+  /* The other brains sit below the recommended one, smaller and quieter (try-wizard#273). */
+  .morelabel { margin: 18px 0 8px; }
+  .choices.more { gap: 8px; }
+  .more .choice { padding: 8px 14px; gap: 12px; background: transparent; border-color: #1f1d30; }
+  .more .choice .ico { font-size: 16px; width: 22px; opacity: .75; }
+  .more .choice b { font-size: 14px; font-weight: 550; margin-bottom: 1px; color: #cfcbe6; }
+  .more .choice span { font-size: 12px; }
+  .more .choice.sel { border-color: var(--accent); background: #17142b; }
+  .more .choice.sel b { color: var(--text); }
+  .logo { display: block; object-fit: contain; margin: 0 0 20px; }
+  /* A short window (a 13-inch MacBook Air at default size) puts the mark and the step dots on one row. */
+  @media (max-height: 860px) {
+    .card { padding: 24px 40px 22px; }
+    .top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+    .top .logo { width: 30px; height: 36px; margin: 0; }
+    .top .dots { margin: 0; }
+    p.lead { margin-bottom: 18px; }
+    .morelabel { margin: 14px 0 8px; }
+    .actions { margin-top: 18px; }
+  }
+  /* A narrow window: the tag sits on the card's top edge so the brain's name keeps the width. */
+  @media (max-width: 480px) {
+    .card { padding-left: 22px; padding-right: 22px; }
+    .choice { position: relative; }
+    .choice .tag { position: absolute; top: -9px; right: 12px; background: #17142b; }
+  }
   .tag { margin-left: auto; font-size: 11px; color: var(--accent2); border: 1px solid #4a3f99; padding: 3px 8px; border-radius: 20px; white-space: nowrap; }
   .sub { margin-top: 16px; display: none; }
   .sub.show { display: block; }
@@ -56,6 +85,7 @@
     padding: 16px; border-radius: 12px; background: #0e0d16; border: 1px solid var(--line); margin: 10px 0 12px; user-select: all; }
   .note { color: var(--dim); font-size: 13px; line-height: 1.5; }
   .err { color: var(--err); font-size: 14px; margin-top: 14px; min-height: 1em; }
+  .err:empty { margin-top: 0; min-height: 0; }
   .actions .primary { margin-left: auto; }
   .why { color: var(--dim); font-size: 13px; margin-top: 10px; text-align: center; }
   .why summary { cursor: pointer; display: inline; }
@@ -92,8 +122,10 @@
 </head>
 <body>
 <main class="card">
-  <img src="/static/wizard-mark-white.png" alt="Wizard" width="40" height="48" style="display:block;object-fit:contain;margin:0 0 20px">
-  <div class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i></div>
+  <div class="top">
+    <img class="logo" src="/static/wizard-mark-white.png" alt="Wizard" width="40" height="48">
+    <div class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i></div>
+  </div>
 
   <!-- 1. Name -->
   <section data-step="1">
@@ -119,13 +151,20 @@
          (try-wizard#134) it leads alone and its sign-in is the wizard-tinfoil app's own, in the Welcome that follows;
          without it (every Mac disk so far) the owner pastes a Tinfoil API key here and setup makes the private agent. -->
     <div class="choices hidden" id="pfChoices">
-      <button class="choice" data-kind="private"><span class="ico">🔒</span><div><b>Tinfoil</b><span id="pfSub">Private AI. You sign in to Tinfoil in the next step.</span></div><span class="tag">Recommended</span></button>
+      <button class="choice" data-kind="private"><span class="ico">🔒</span><div><b>Tinfoil</b><span id="pfSub">Private AI. You sign in to Tinfoil in the next step.</span></div><span class="tag" id="pfTag">Recommended</span></button>
     </div>
     <p class="note hidden" id="pfNote" style="margin-top:14px">Want Claude or ChatGPT too? Add one later as a second agent. Your private agent and its apps stay private.</p>
+    <!-- Claude leads and is recommended (try-wizard#273, Miguel 4 Dec: for now; Tinfoil becomes recommended later).
+         The other brains follow, smaller; without private first on, Tinfoil moves to the top of that list. -->
     <div class="choices" id="stdChoices">
-      <button class="choice" data-kind="claude"><span class="ico">✳</span><div><b>Sign in with Claude</b><span>Use your Claude plan. Sign-in opens in your Mac browser.</span></div></button>
-      <button class="choice" data-kind="chatgpt"><span class="ico">✦</span><div><b>Sign in with ChatGPT</b><span>Use your ChatGPT plan. Sign-in opens in your Mac browser.</span></div><span class="tag" id="chatgptTag">Recommended</span></button>
-      <button class="choice" data-kind="apikey"><span class="ico">🔑</span><div><b>Use an API key</b><span>Anthropic or OpenRouter.</span></div></button>
+      <button class="choice" data-kind="claude"><span class="ico">✳</span><div><b>Sign in with Claude</b><span>Use your Claude plan.</span></div><span class="tag">Recommended</span></button>
+    </div>
+    <div id="moreBlock">
+      <p class="note morelabel">Or connect another way</p>
+      <div class="choices more" id="moreChoices">
+        <button class="choice" data-kind="chatgpt"><span class="ico">✦</span><div><b>Sign in with ChatGPT</b><span>Use your ChatGPT plan. Sign-in opens in your Mac browser.</span></div></button>
+        <button class="choice" data-kind="apikey"><span class="ico">🔑</span><div><b>Use an API key</b><span>Anthropic or OpenRouter.</span></div></button>
+      </div>
     </div>
 
     <div class="sub" id="sub-private">
@@ -139,8 +178,8 @@
     <div class="sub" id="sub-claude">
       <p class="note" id="claudeHelp">Opening Claude's sign-in page…</p>
       <label for="claudeCode">Code from Claude</label>
-      <input id="claudeCode" type="text" placeholder="Paste the code Claude shows you" autocomplete="off" spellcheck="false">
-      <button class="ghost hidden" id="claudeReopen" style="margin-top:10px">Open the sign-in page again</button>
+      <input id="claudeCode" type="password" placeholder="Paste the code Claude shows you" autocomplete="off" spellcheck="false">
+      <button class="ghost hidden" id="claudeReopen" style="margin-top:6px;padding-top:6px;padding-bottom:6px">Open the sign-in page again</button>
     </div>
 
     <div class="sub" id="sub-chatgpt">
@@ -257,9 +296,13 @@ function applyPrivateFirst() {
   // Tinfoil is offered on every box (try-wizard#227); private first on = it is the only choice (try-wizard#134).
   const offered = on || pf.offered === true
   const direct = offered && !on && pf.supported !== true
-  $('#pfChoices').classList.toggle('hidden', !offered); $('#pfNote').classList.toggle('hidden', !on)
-  $('#stdChoices').classList.toggle('hidden', on)
-  $('#chatgptTag').classList.toggle('hidden', offered)
+  // Private first on: Tinfoil leads alone, recommended. Otherwise Claude leads (try-wizard#273) and Tinfoil heads the
+  // smaller list of other brains, without the tag.
+  const tinfoil = $('.choice[data-kind="private"]')
+  ;(on ? $('#pfChoices') : $('#moreChoices')).prepend(tinfoil)
+  tinfoil.classList.toggle('hidden', !offered); $('#pfTag').classList.toggle('hidden', !on)
+  $('#pfChoices').classList.toggle('hidden', !on); $('#pfNote').classList.toggle('hidden', !on)
+  $('#stdChoices').classList.toggle('hidden', on); $('#moreBlock').classList.toggle('hidden', on)
   $('#pfSub').textContent = direct ? 'Private AI. Paste your Tinfoil API key.' : 'Private AI. You sign in to Tinfoil in the next step.'
   $('#lead2').textContent = on
     ? 'Your Wizard thinks privately with Tinfoil, so your chats and apps stay private.'
@@ -281,6 +324,8 @@ $$('.choice').forEach((btn) => btn.addEventListener('click', () => {
   if (brainKind === 'chatgpt') startCodex()
   else stopCodex()
   if (brainKind === 'claude') queueCodex(startClaude, codexGeneration)
+  // Keep what comes next (the code field, the key field, Connect) in view on a short window (try-wizard#273).
+  requestAnimationFrame(() => $('section[data-step="2"] .actions').scrollIntoView({ block: 'nearest' }))
 }))
 
 // Claude (try-wizard#251): the sign-in page opens in the Mac browser; Claude then shows a code to paste back here.
@@ -304,6 +349,7 @@ async function startClaude() {
   }
   $('#claudeReopen').classList.remove('hidden')
   $('#claudeCode').focus()
+  $('section[data-step="2"] .actions').scrollIntoView({ block: 'nearest' })
 }
 $('#claudeCode').addEventListener('input', (e) => { if (brainKind === 'claude') $('#next2').disabled = !e.target.value.trim() || !claudeAttempt })
 $('#claudeCode').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !$('#next2').disabled) $('#next2').click() })
