@@ -396,7 +396,11 @@ final class OSInstaller: NSObject {
         guard let data = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")),
               let m = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let imageVersion = m["version"] as? String,
-              ["0.3.0", "0.4.0"].contains(imageVersion),
+              // 0.3.0/0.4.0: the October disks. Newer: a standard-install WizardOS disk built by os-image.yml
+              // (try-wizard#266) on the same Runtipi stack; any other stack can't boot this app's guest updates.
+              ["0.3.0", "0.4.0"].contains(imageVersion)
+                || (WizardShared.diskVersion(imageVersion, atLeast: [0, 6, 0])
+                    && m["stack"] as? String == WizardShared.runtipiStack),
               let files = m["files"] as? [String: String], !files.isEmpty else { throw bad }
         for (rel, want) in files {
             guard !rel.contains(".."), FileManager.default.fileExists(atPath: dir.appendingPathComponent(rel).path) else { throw bad }
