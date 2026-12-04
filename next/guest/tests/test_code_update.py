@@ -273,6 +273,15 @@ class CodeOnlyInstall(unittest.TestCase):
         self.assertNotIn('systemctl restart wizard-zram.service', calls)
         self.assertIn('wizard-zram', self.receipt()['restarted'])
 
+    def test_a_guest_that_cannot_start_zram_still_gets_the_update(self):
+        # Swap is extra room, never a reason to roll the whole update back (a kernel without a zram device).
+        stub = Stub(fail='start wizard-zram.service')
+        self.assertEqual(installer.apply(self.payload, root=self.root, run=stub.run, check_output=stub.check_output), 0)
+        receipt = self.receipt()
+        self.assertNotIn('wizard-zram', receipt['restarted'])
+        self.assertIn('wizard-setup', receipt['restarted'])
+        self.assertIn('systemctl enable wizard-zram.service', [' '.join(c) for c in stub.calls])
+
     def test_zram_is_in_ram_only_sized_to_the_vm_and_enabled_in_the_image(self):
         text = (GUEST / 'overlay/opt/wizard/bin/wizard-zram').read_text()
         subprocess.run(['sh', '-n', str(GUEST / 'overlay/opt/wizard/bin/wizard-zram')], check=True)

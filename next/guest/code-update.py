@@ -175,9 +175,15 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
     if NET_MSS in targets:
         # Before anything else goes out: Start free right after this update needs it, not only the next boot.
         run(['systemctl', 'restart', 'wizard-net-mss.service'], check=True)
+    zram_started = False
     if ZRAM in targets:
-        # Room for the agent right away, not only after the next boot.
-        run(['systemctl', 'start', 'wizard-zram.service'], check=True)
+        # Room for the agent right away, not only after the next boot. Swap is extra room, never a reason to roll the
+        # whole update back: a guest whose kernel can't make a zram device keeps running as before, without it.
+        try:
+            run(['systemctl', 'start', 'wizard-zram.service'], check=True)
+            zram_started = True
+        except (subprocess.CalledProcessError, OSError) as exc:
+            print('Compressed swap (wizard-zram) did not start; the update goes on without it: %s' % exc)
     if STORE_ACCESS in targets and (root / STORE_APPS).is_dir() and not (root / STORE_APPS).is_symlink():
         run(['chgrp', 'wizard', str(root / STORE_APPS)], check=True)
         run(['chmod', 'g+w', str(root / STORE_APPS)], check=True)
@@ -210,7 +216,7 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
     env_report = guard.compare_env(before_env, env_path.read_bytes() if env_path.is_file() else b'')
     report = {'patch': PATCH, 'kind': 'code-only', 'at': int(time.time()), 'source_pins': bom.get('sources', {}),
               'runtime_bom_sha256': _sha(payload / 'runtime-bom.json'), 'installed': targets,
-              'restarted': (['wizard-net-mss'] if NET_MSS in targets else []) + (['wizard-zram'] if ZRAM in targets else []) + (['systemd-resolved'] if DNS in targets else [])
+              'restarted': (['wizard-net-mss'] if NET_MSS in targets else []) + (['wizard-zram'] if zram_started else []) + (['systemd-resolved'] if DNS in targets else [])
               + ['wizard-local-proxy', 'wizard-setup'], 'service_image': service_image,
               'protected_files_byte_unchanged': before == after, 'protected_before_sha256': before,
               'protected_after_sha256': after, 'env': env_report, 'auth': auth_report,
