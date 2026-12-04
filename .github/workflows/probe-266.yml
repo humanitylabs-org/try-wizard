@@ -57,9 +57,9 @@ jobs:
           WAIT=8 qa connect http://127.0.0.1:8766/
           qa snapshot "$O/1-before-install.png"
           screencapture -x "$O/1-before-install-screen.png"
-          echo "page zoom JS:" >> "$O/zoom.txt"
           # New WizardOS: the feed is unreachable (no 1.5 GB download here), then the archive is chosen by hand.
           WAIT=10 qa choose-this-mac-offline
+          WAIT=12 qa files-folder
           screencapture -x "$O/2-get-wizardos.png"
           WAIT=30 qa install-file "$RUNNER_TEMP/wizard-os-0.4.0.tar.xz"
           screencapture -x "$O/3-after-install-screen.png"
@@ -72,6 +72,8 @@ jobs:
           osascript -e 'tell application "System Events" to keystroke "=" using command down' 2>&1 | tee -a "$O/zoom.txt"
           sleep 2; zoom "after Zoom In on the new Wizard"
           WAIT=10 qa choose-this-mac-offline
+          WAIT=12 qa files-folder
+          screencapture -x "$O/5-reinstall-get-wizardos.png"
           WAIT=30 qa install-file "$RUNNER_TEMP/wizard-os-0.4.0.tar.xz"
           zoom "after reinstalling over the same disk"
           log show --last 10m --predicate 'process == "Wizard"' --style compact 2>/dev/null | grep -E "Wizard:" | tail -80 > "$O/app.log"
