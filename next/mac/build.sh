@@ -139,9 +139,11 @@ if [[ "${DMG:-1}" == 1 ]]; then
   # yet notarized app at _dyld_start in /Applications and when it is opened from the DMG, before any of our code
   # runs; the same bytes start from ~/Applications when something else put them there without quarantine. So the DMG
   # offers "Install WizardOS": a package Apple's Installer runs (for this user only, no admin password) that writes
-  # WizardOS.app into ~/Applications and opens it (install/postinstall). The app bundle stays in the DMG under a
-  # hidden name only for the release checks (codesign of the DMG's app, the launch test's /Applications passes).
-  ditto "$APP" "$STAGE/.WizardOS.app"
+  # WizardOS.app into ~/Applications and opens it (install/postinstall). The app bundle stays in the DMG as
+  # WizardOS.app, hidden in Finder, for what reads it there: the release checks (codesign of the DMG's app, the launch
+  # test's /Applications passes) and the aiwizards.com/mac Terminal installer (copies $MNT/WizardOS.app).
+  ditto "$APP" "$STAGE/WizardOS.app"
+  chflags hidden "$STAGE/WizardOS.app"
   PKGROOT=$OUT/obj/pkgroot; PKGSCRIPTS=$OUT/obj/pkgscripts; PKGS=$OUT/obj/pkgs
   rm -rf "$PKGROOT" "$PKGSCRIPTS" "$PKGS"; mkdir -p "$PKGROOT" "$PKGSCRIPTS" "$PKGS"
   ditto "$APP" "$PKGROOT/WizardOS.app"

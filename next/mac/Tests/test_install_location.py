@@ -31,8 +31,9 @@ class InstallLocationWiring(unittest.TestCase):
         self-install can run. The DMG's only visible thing to open is a package Apple's Installer runs, for this user
         only (~/Applications, no admin), that installs WizardOS without quarantine and opens it from there."""
         dmg = self.build[self.build.index('if [[ "${DMG:-1}" == 1 ]]'):]
-        self.assertNotIn('"$STAGE/WizardOS.app"', dmg)                 # nothing visible to double-click but the package
-        self.assertIn('ditto "$APP" "$STAGE/.WizardOS.app"', dmg)     # hidden copy for the release checks
+        # Nothing visible to double-click but the package; the app stays under its own name (hidden in Finder) for the
+        # release checks and the aiwizards.com/mac Terminal installer, which copy $MNT/WizardOS.app.
+        self.assertIn('ditto "$APP" "$STAGE/WizardOS.app"\n  chflags hidden "$STAGE/WizardOS.app"', dmg)
         self.assertIn('productbuild --distribution "$OUT/obj/distribution.xml" --package-path "$PKGS" "$STAGE/Install WizardOS.pkg"', dmg)
         self.assertIn('--install-location /Applications', dmg)
         self.assertIn("b['BundleIsRelocatable'] = False", dmg)          # never installs over a copy elsewhere

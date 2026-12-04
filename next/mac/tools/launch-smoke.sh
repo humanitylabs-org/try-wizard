@@ -110,7 +110,7 @@ fi
 [[ -f "$DMG" ]] || die "no DMG at $DMG"
 say "DMG $(basename "$DMG") sha256 $(shasum -a 256 "$DMG" | cut -d' ' -f1)"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MNT" "$DMG" > /dev/null || die "couldn't mount the DMG"
-# Since the Install WizardOS package (try-wizard#250) the DMG keeps the app only under the hidden name .WizardOS.app.
+# Since the Install WizardOS package (try-wizard#250) the DMG's WizardOS.app is hidden in Finder (still there).
 SRC=$(find "$MNT" -maxdepth 1 -name '*.app' -print -quit)
 PKG="$MNT/Install WizardOS.pkg"
 [[ -d "$SRC" ]] || die "no .app in the DMG"
