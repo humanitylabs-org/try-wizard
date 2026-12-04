@@ -145,9 +145,11 @@ try:
     snapshot('ready-no-footer')
     for phase in ['preparing','error','retrying']:
         status.update(state=phase,stage='QA '+phase)
-        wait(lambda:state()['localVoice']['visible'] and phase in state()['localVoice']['summary'].lower())
+        failed=phase!='preparing'
+        wait(lambda:state()['localVoice']['visible'] and state()['localVoice']['retryVisible']==failed)
         s=state()['localVoice']
-        ok(s['height']==64 and s['retryEnabled'],phase+' preserves visible recovery')
+        # try-wizard#267: a slim strip; Retry only after an actual failure.
+        ok(s['height']==(28 if failed else 22) and s['retryEnabled']==failed,phase+(' offers Retry' if failed else ' stays quiet, no Retry'))
         if phase=='error':
             snapshot('error-recovery')
             qa('voice-footer-snapshot '+str(OUT/'error-recovery-footer.png'))
@@ -161,8 +163,8 @@ try:
     ok(state()['localVoice']['summary']=='','recovery collapses footer again without reload')
     ok(state()['localVoice']['connectionGeneration']==connection_generation,'hiding ready footer does not invalidate backend wake/connection session')
     http_status=503
-    wait(lambda:'unavailable' in state()['localVoice']['summary'])
-    ok(state()['localVoice']['visible'] and state()['localVoice']['retryEnabled'],'unavailable status re-exposes readable recovery after ready')
+    time.sleep(7)
+    ok(not state()['localVoice']['visible'],'an unreadable status shows no failure strip (try-wizard#267)')
     http_status=200
     wait(lambda:not state()['localVoice']['visible'])
     qa('connect '+URL);wait(lambda:not state()['localVoice']['polling'])

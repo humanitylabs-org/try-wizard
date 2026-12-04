@@ -609,36 +609,9 @@ final class NativeBridge: NSObject, WKScriptMessageHandler {
     }
 }
 
-// MARK: - Local voice presentation (Foundation-only; tested separately)
+// MARK: - Local voice presentation
 
-struct LocalVoiceStatus: Decodable {
-    let state: String
-    let stage: String
-    let downloaded: Int64
-    let total: Int64
-
-    var isReady: Bool { state == "ready" }
-    var canRetry: Bool { ["preparing", "retrying", "error"].contains(state) }
-    var summary: String {
-        let heading: String
-        switch state {
-        case "ready": heading = "Local voice ready"
-        case "preparing": heading = "Preparing local voice"
-        case "retrying": heading = "Local voice retrying"
-        default: heading = "Local voice needs attention"
-        }
-        var parts = [heading]
-        if !stage.isEmpty && stage != heading { parts.append(stage) }
-        if total > 0 && downloaded >= 0 {
-            // Model download is not total preparation: even 100% is not ready
-            // until the producer confirms engine/model health.
-            let bytes = ByteCountFormatter.string(fromByteCount: downloaded, countStyle: .file)
-            let size = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
-            parts.append("Model: \(bytes) / \(size)")
-        }
-        return parts.joined(separator: " · ")
-    }
-}
+// Presentation: Shared/LocalVoiceBar.swift (LocalVoiceStatus, WizardLocalVoiceBar; try-wizard#267).
 
 // MARK: - Native title-bar dragging
 
@@ -972,7 +945,8 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     var loadedAt: Date?
     let installer = OSInstaller()
     private let voiceBar = NSView()
-    private let voiceLabel = NSTextField(wrappingLabelWithString: "")
+    private let voiceLabel = NSTextField(labelWithString: "")
+    private let voiceProgress = NSProgressIndicator()
     private let voiceRetry = NSButton(title: "Retry", target: nil, action: nil)
     private var voiceHeight: NSLayoutConstraint!
     private var voiceTimer: Timer?
@@ -982,9 +956,15 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     private var voiceConnectionGeneration = UUID()
     private var voiceRetryPending = false
     private var qaVoiceOrigin: URL?
+    private var voiceProgressQA: Any {
+        if voiceProgress.isHidden { return NSNull() }
+        return voiceProgress.isIndeterminate ? "indeterminate" : voiceProgress.doubleValue
+    }
     var localVoiceQAState: [String: Any] {
         ["visible": !voiceBar.isHidden, "summary": voiceLabel.stringValue,
-         "retryEnabled": voiceRetry.isEnabled, "retryPending": voiceRetryPending,
+         "retryEnabled": voiceRetry.isEnabled && !voiceRetry.isHidden, "retryVisible": !voiceRetry.isHidden,
+         "progress": voiceProgressQA,
+         "retryPending": voiceRetryPending,
          "polling": voiceTimer != nil, "height": voiceHeight?.constant ?? 0,
          "connectionGeneration": voiceConnectionGeneration.uuidString,
          "webHeight": web.bounds.height, "contentHeight": window?.contentView?.bounds.height ?? 0]
@@ -1065,16 +1045,29 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                                      voiceBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
                                      voiceBar.bottomAnchor.constraint(equalTo: root.bottomAnchor), voiceHeight])
         voiceBar.isHidden = true
-        voiceLabel.font = .systemFont(ofSize: 12)
-        voiceLabel.maximumNumberOfLines = 3
+        // A slim strip (try-wizard#267): one short line, a small real progress bar, Retry only after a failure.
+        voiceLabel.font = .systemFont(ofSize: 11)
+        voiceLabel.textColor = .secondaryLabelColor
+        voiceLabel.lineBreakMode = .byTruncatingTail
+        voiceLabel.maximumNumberOfLines = 1
         voiceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        voiceProgress.style = .bar
+        voiceProgress.controlSize = .small
+        voiceProgress.minValue = 0; voiceProgress.maxValue = 1
+        voiceProgress.isDisplayedWhenStopped = true
         voiceRetry.target = self; voiceRetry.action = #selector(retryLocalVoice)
         voiceRetry.bezelStyle = .rounded
-        for v in [voiceLabel, voiceRetry] { v.translatesAutoresizingMaskIntoConstraints = false; voiceBar.addSubview(v) }
-        NSLayoutConstraint.activate([voiceLabel.leadingAnchor.constraint(equalTo: voiceBar.leadingAnchor, constant: 14),
+        voiceRetry.controlSize = .small
+        voiceRetry.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        voiceRetry.isHidden = true
+        for v in [voiceLabel, voiceProgress, voiceRetry] { v.translatesAutoresizingMaskIntoConstraints = false; voiceBar.addSubview(v) }
+        NSLayoutConstraint.activate([voiceLabel.leadingAnchor.constraint(equalTo: voiceBar.leadingAnchor, constant: 12),
                                      voiceLabel.centerYAnchor.constraint(equalTo: voiceBar.centerYAnchor),
-                                     voiceLabel.trailingAnchor.constraint(equalTo: voiceRetry.leadingAnchor, constant: -10),
-                                     voiceRetry.trailingAnchor.constraint(equalTo: voiceBar.trailingAnchor, constant: -14),
+                                     voiceProgress.leadingAnchor.constraint(equalTo: voiceLabel.trailingAnchor, constant: 10),
+                                     voiceProgress.centerYAnchor.constraint(equalTo: voiceBar.centerYAnchor),
+                                     voiceProgress.widthAnchor.constraint(equalToConstant: 120),
+                                     voiceProgress.trailingAnchor.constraint(lessThanOrEqualTo: voiceRetry.leadingAnchor, constant: -10),
+                                     voiceRetry.trailingAnchor.constraint(equalTo: voiceBar.trailingAnchor, constant: -10),
                                      voiceRetry.centerYAnchor.constraint(equalTo: voiceBar.centerYAnchor)])
         for v in [web, overlay] {
             v.translatesAutoresizingMaskIntoConstraints = false
@@ -1195,16 +1188,27 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         voiceTimer?.invalidate(); voiceTimer = nil
         voiceTask?.cancel(); voiceTask = nil
         voiceRetryPending = false
-        voiceBar.isHidden = true; voiceHeight.constant = 0
-        voiceLabel.stringValue = ""; voiceLabel.toolTip = nil
-        voiceRetry.isEnabled = false
+        showLocalVoice(.hidden)
+    }
+
+    /// The one place the strip changes; what it shows is WizardLocalVoiceBar's rule.
+    private func showLocalVoice(_ view: WizardLocalVoiceBar.View) {
+        voiceBar.isHidden = !view.visible; voiceHeight.constant = CGFloat(view.height)
+        voiceLabel.stringValue = view.text; voiceLabel.toolTip = view.text.isEmpty ? nil : view.text
+        voiceRetry.isHidden = !view.showsRetry; voiceRetry.isEnabled = view.showsRetry
+        voiceProgress.isHidden = !view.visible || view.showsRetry
+        if let progress = view.progress {
+            voiceProgress.stopAnimation(nil); voiceProgress.isIndeterminate = false; voiceProgress.doubleValue = progress
+        } else {
+            voiceProgress.isIndeterminate = true
+            if view.visible && !view.showsRetry { voiceProgress.startAnimation(nil) } else { voiceProgress.stopAnimation(nil) }
+        }
     }
 
     private func startLocalVoice() {
         clearLocalVoice()
         guard Store.active?.kind == .thisMac else { return }
-        voiceBar.isHidden = false; voiceHeight.constant = 64
-        voiceLabel.stringValue = "Checking local voice preparation…"
+        // Nothing shows until the guest says voice isn't ready yet: no placeholder row while it boots.
         pollLocalVoice()
         voiceTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.pollLocalVoice() }
     }
@@ -1245,11 +1249,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                 guard let self, self.voiceGeneration == generation, Store.active?.kind == .thisMac else { return }
                 self.voiceTask = nil
                 // While WizardOS updates, local voice is down on purpose: no error bar for that.
-                let ready = status?.isReady == true || WizardUpdater.osUpdating
-                self.voiceBar.isHidden = ready; self.voiceHeight.constant = ready ? 0 : 64
-                self.voiceLabel.stringValue = ready ? "" : status?.summary ?? "Local voice status unavailable — Retry to request preparation."
-                self.voiceLabel.toolTip = self.voiceLabel.stringValue
-                self.voiceRetry.isEnabled = status?.canRetry ?? true
+                self.showLocalVoice(WizardLocalVoiceBar.view(status, osUpdating: WizardUpdater.osUpdating))
             }
         }
         voiceTask?.resume()
@@ -1270,10 +1270,11 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             DispatchQueue.main.async {
                 guard let self, self.voiceGeneration == generation, Store.active?.kind == .thisMac else { return }
                 self.voiceTask = nil; self.voiceRetryPending = false
-                self.voiceLabel.stringValue = accepted ? "Preparation requested — waiting for local voice status."
-                    : "Could not request local voice preparation. Try again."
-                self.voiceLabel.toolTip = self.voiceLabel.stringValue
-                self.voiceRetry.isEnabled = true
+                if accepted {
+                    self.showLocalVoice(.init(visible: true, text: "Trying local voice again…"))
+                } else {
+                    self.showLocalVoice(.init(visible: true, text: "Could not ask local voice to try again", showsRetry: true))
+                }
                 // A queued systemd start is never labelled ready. Poll the sole
                 // producer again on the timer, without manufacturing progress.
             }
