@@ -61,8 +61,8 @@ final class BringFromMacTests: XCTestCase {
     func testClaudeCodeTakesOnlyTheAllowlist() {
         XCTAssertEqual(rels("claude-code"), ["CLAUDE.md", "rules/style.md", "projects/-Users-ana-rota/a1.jsonl",
                                              "projects/-Users-ana-rota/a2.jsonl", "projects/-Users-ana-rota/memory/rota.md",
-                                             "projects/-Users-ana-garden/b1.jsonl", "commands/rota.md", "agents/reviewer.md",
-                                             "skills/pdf/SKILL.md"])
+                                             "projects/-Users-ana-garden/b1.jsonl"])
+        // Skills, slash commands and sub-agents stay on the Mac: a Claude Code import would make them active skills.
     }
 
     func testNoSignInKeyOrSettingEverComes() {
@@ -76,7 +76,7 @@ final class BringFromMacTests: XCTestCase {
         let found = WizardBringFromMac.scan(home: home, chatCount: { _ in 12 })
         XCTAssertEqual(found.map { $0.id }, ["hermes", "claude-code"])
         XCTAssertEqual(found[0].chats, 12); XCTAssertEqual(found[0].skills, 1); XCTAssertEqual(found[0].memories, 2)
-        XCTAssertEqual(found[1].chats, 3); XCTAssertEqual(found[1].projects, 2); XCTAssertEqual(found[1].skills, 3)
+        XCTAssertEqual(found[1].chats, 3); XCTAssertEqual(found[1].projects, 2); XCTAssertEqual(found[1].skills, 0)
         XCTAssertEqual(found[1].memories, 3)
     }
 

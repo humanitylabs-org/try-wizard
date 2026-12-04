@@ -119,13 +119,10 @@ enum WizardBringFromMac {
                     out.append(Entry(rel: rel, source: url, sqlite: false, size: size))
                 }
             }
-            for dir in ["commands", "agents"] {
-                for (rel, url, size) in files(under: root.appendingPathComponent(dir, isDirectory: true), root: root)
-                where url.pathExtension.lowercased() == "md" && size <= maxSkillFile {
-                    out.append(Entry(rel: rel, source: url, sqlite: false, size: size))
-                }
-            }
-            out += skillFiles(root.appendingPathComponent("skills", isDirectory: true), root: root)
+            // Not Claude Code's skills, slash commands or sub-agents: the engine still installs those from a Claude Code
+            // source as active skills (only a Hermes import keeps old skills as documents), and skills written for
+            // another harness must never become active by themselves. They come along once Claude Code imports as
+            // History too.
         }
         return out
     }
@@ -148,8 +145,6 @@ enum WizardBringFromMac {
                 let sessions = entries.filter { $0.rel.hasPrefix("projects/") && $0.rel.hasSuffix(".jsonl") }
                 f.chats = sessions.count
                 f.projects = Set(sessions.map { $0.rel.split(separator: "/")[1] }).count
-                f.skills = entries.filter { ($0.rel.hasPrefix("skills/") && $0.source.lastPathComponent == "SKILL.md")
-                    || $0.rel.hasPrefix("commands/") || $0.rel.hasPrefix("agents/") }.count
                 f.memories = entries.filter { $0.rel == "CLAUDE.md" || $0.rel.hasPrefix("rules/") || $0.rel.contains("/memory/") }.count
                 guard f.chats > 0 || f.skills > 0 || f.memories > 0 else { continue }
             }
