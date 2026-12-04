@@ -254,7 +254,34 @@ class CodeOnlyInstall(unittest.TestCase):
         # Reloading replaces the table instead of adding a second copy of each rule.
         self.assertIn('delete table inet wizard_mss', text)
         image = (GUEST / 'build-image.sh').read_text()
-        self.assertRegex(image, r'wizard-voice wizard-net-mss; do')
+        self.assertRegex(image, r'wizard-voice wizard-net-mss[ a-z-]*; do')
+
+    def test_installs_enables_and_starts_zram_without_restarting_it(self):
+        # A 4 GiB Mac guest with its usual apps idles at ~300 MB free, below the Agent Service's 512 MB floor for
+        # starting a chat turn: chats sat queued with no reply. zram swap gives the room right after this update.
+        stub = Stub()
+        installer.apply(self.payload, root=self.root, run=stub.run, check_output=stub.check_output)
+        unit = self.root / installer.ZRAM
+        self.assertEqual(stat.S_IMODE(unit.stat().st_mode), 0o644)
+        self.assertIn('ExecStart=/opt/wizard/bin/wizard-zram start', unit.read_text())
+        script = self.root / 'opt/wizard/bin/wizard-zram'
+        self.assertTrue(script.stat().st_mode & 0o111)
+        calls = [' '.join(c) for c in stub.calls]
+        self.assertLess(calls.index('systemctl daemon-reload'), calls.index('systemctl enable wizard-zram.service'))
+        self.assertLess(calls.index('systemctl enable wizard-zram.service'), calls.index('systemctl start wizard-zram.service'))
+        # Never restarted: that would first swap everything already compressed back into a VM short of memory.
+        self.assertNotIn('systemctl restart wizard-zram.service', calls)
+        self.assertIn('wizard-zram', self.receipt()['restarted'])
+
+    def test_zram_is_in_ram_only_sized_to_the_vm_and_enabled_in_the_image(self):
+        text = (GUEST / 'overlay/opt/wizard/bin/wizard-zram').read_text()
+        subprocess.run(['sh', '-n', str(GUEST / 'overlay/opt/wizard/bin/wizard-zram')], check=True)
+        self.assertIn('swapon -p 100 "$DEV"', text)
+        self.assertIn("/^MemTotal:/", text)       # sized to this VM's RAM, not a fixed number
+        self.assertNotIn('swapfile', text.lower().replace('no disk swap', ''))
+        self.assertIn('if grep -q "^$DEV " /proc/swaps; then exit 0; fi', text)  # starting twice is a no-op
+        self.assertIn('wizard-zram start', (GUEST / 'overlay/etc/systemd/system/wizard-zram.service').read_text())
+        self.assertRegex((GUEST / 'build-image.sh').read_text(), r'wizard-net-mss wizard-zram; do')
 
     def test_overlay_programs_are_executable_in_git(self):
         # The full image build sets these itself (build-image.sh); keep the sources the same so nothing depends on it.
