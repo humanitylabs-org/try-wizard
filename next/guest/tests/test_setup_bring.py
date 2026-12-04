@@ -71,6 +71,7 @@ class BringStep(unittest.TestCase):
             patch.object(server, "mac_bridge", self.mac),
             patch.object(server, "importer_origin", lambda: self.origin),
             patch.object(server, "start_importer_install", lambda: self.installs.append(1)),
+            patch.object(server, "RUNTIPI", base / "runtipi"),
         ]
         for p in self.patches:
             p.start()
@@ -99,6 +100,23 @@ class BringStep(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([f["id"] for f in body["found"]], ["hermes", "claude-code"])
         self.assertEqual(body["importer"], {"installed": False, "installing": False})
+
+    def test_packed_zips_are_ready_only_once_wizard_sees_them_in_files(self):
+        self.mac.packing = ["hermes"]
+        inbox = server.RUNTIPI / "media/Inbox"
+        orig = self.mac.__call__
+
+        def status(command, timeout=8):
+            if command == "bring-status":
+                return {"state": "done", "ids": ["hermes"], "done": ["Hermes on this Mac.zip", "../escape.zip"]}
+            return orig(command, timeout)
+        with patch.object(server, "mac_bridge", status):
+            async def scenario(c):
+                return (await (await c.get("/api/bring")).json())["pack"]["ready"]
+            self.assertEqual(self.run_client(scenario), [])   # the Mac folder isn't visible in the VM yet
+            inbox.mkdir(parents=True)
+            (inbox / "Hermes on this Mac.zip").write_bytes(b"PK")
+            self.assertEqual(self.run_client(scenario), ["Inbox/Hermes on this Mac.zip"])
 
     def test_older_mac_app_offers_nothing_from_the_mac(self):
         self.mac.available = False
@@ -195,6 +213,11 @@ class BringPage(unittest.TestCase):
 
     def test_importer_is_shown_from_this_origin(self):
         self.assertIn("f.src = '/importer/?embedded=1'", self.html)
+
+    def test_what_was_ticked_opens_straight_in_the_importer(self):
+        # Jan, 4 Dec: after "Bring them in" the Importer must not ask again which source: it opens at the preview.
+        self.assertIn("bring.queue = (b.pack?.ready || [])", self.html)
+        self.assertIn("imp.startScan({ path: f.path }, f.kind)", self.html)
 
 
 if __name__ == "__main__":

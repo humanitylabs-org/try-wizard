@@ -660,7 +660,7 @@ function brainRefused(message, brain) {
 // packs an allowlisted zip of each into Files › Inbox, and the Importer app's own screen takes over inside this card
 // (served here through /importer/, so it is this page's origin). Not now / Continue go on to the phone.
 const BRING_MARK = { hermes: '/wizard-os-home/brand/apps/hermes.svg', 'claude-code': '/wizard-os-home/brand/apps/claude.svg' }
-let bring = { found: [], ticked: new Set(), phase: 'intro', timer: null, seen: false }
+let bring = { found: [], ticked: new Set(), phase: 'intro', timer: null, seen: false, queue: [], started: new Set() }
 const fmtN = (n) => Number(n || 0).toLocaleString()
 const plural = (n, one, many) => `${fmtN(n)} ${n === 1 ? one : (many || one + 's')}`
 function bringLine(f) {
@@ -724,11 +724,16 @@ async function bringStart(ids) {
   bringWait(ids.length ? `Getting ${ids.map((i) => bring.found.find((f) => f.id === i)?.label || i).join(' and ')} from your Mac…` : 'Getting the Importer ready…')
   try {
     let b = await api('/api/bring/start', { method: 'POST', body: JSON.stringify({ ids }) })
+    let packedAt = 0
     for (let i = 0; i < 900; i++) {
       const packing = ids.length && b.pack?.state === 'packing'
       if (b.pack?.state === 'failed' && ids.length) throw new Error(b.pack.error || 'Copying from your Mac didn\u2019t work. Try again.')
       if (b.importer?.error) throw new Error(b.importer.error)
-      if (!packing && b.importer?.installed) break
+      // The Mac wrote the zips into its files folder: wait until Wizard sees them in Files › Inbox too.
+      const waitingForFiles = ids.length && !packing && (b.pack?.ready || []).length < (b.pack?.done || []).length
+      if (waitingForFiles && !packedAt) packedAt = Date.now()
+      if (waitingForFiles && Date.now() - packedAt > 30000) throw new Error('Wizard can\u2019t see your Mac\u2019s Wizard folder right now, so it can\u2019t read what was copied. Quit WizardOS and open it again, then try again.')
+      if (!packing && !waitingForFiles && b.importer?.installed) { bring.queue = (b.pack?.ready || []).filter((p) => !bring.started.has(p)); break }
       $('#bringWaitText').textContent = packing ? $('#bringWaitText').textContent : 'Getting the Importer ready… This takes a minute the first time.'
       await new Promise((r) => setTimeout(r, 2000))
       b = await api('/api/bring')
@@ -748,10 +753,21 @@ function bringOpen() {
   }
   bringPaint(); bringWatch()
 }
+// What the owner ticked here opens straight in the Importer (its preview, "Here's what we found"), one after the
+// other: never its list again. A zip it can't read yet is left on that list.
+function bringNext() {
+  let imp
+  try { imp = $('#bringFrame iframe')?.contentWindow?.__importer } catch { return }
+  if (!imp?.S?.sources || imp.S.view !== 'home' || !bring.queue.length) return
+  const path = bring.queue.shift(); bring.started.add(path)
+  const f = (imp.S.sources.files || []).find((x) => x.path === path || String(x.path).endsWith('/' + path))
+  if (f && f.kind) { imp.S.selfPath = null; imp.S.dest = ''; imp.startScan({ path: f.path }, f.kind) }
+}
 function bringWatch() {
   clearTimeout(bring.timer)
   if (bring.phase !== 'importer') return
   if (importerView() === 'done') bring.seen = true
+  bringNext()
   bringPaint()
   bring.timer = setTimeout(bringWatch, 400)
 }

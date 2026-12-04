@@ -2288,11 +2288,27 @@ def setup_open() -> bool:
     return not load_state().get("done")
 
 
+def files_inbox() -> Path:
+    """Files › Inbox as the Importer's engine sees it (the owner's Mac files folder, mounted at runtipi/media)."""
+    return RUNTIPI / "media" / "Inbox"
+
+
+def ready_zips(pack: dict[str, Any]) -> list[str]:
+    """The zips the Mac packed that the VM can already see in Files › Inbox ("Inbox/<name>"), in packing order."""
+    out = []
+    for name in pack.get("done") or []:
+        if isinstance(name, str) and "/" not in name and (files_inbox() / name).is_file():
+            out.append(f"Inbox/{name}")
+    return out
+
+
 async def get_bring(_: web.Request) -> web.Response:
     if not setup_open():
         return json_error("Setup is finished.", 409)
     found = await asyncio.to_thread(_found_view)
     pack = await asyncio.to_thread(mac_bridge, "bring-status") or {"state": "idle"}
+    # The page opens the Importer straight at these, one after the other: the owner already chose them here.
+    pack["ready"] = await asyncio.to_thread(ready_zips, pack)
     return web.json_response({**found, "pack": pack, "importer": await asyncio.to_thread(importer_state),
                               "step": load_state().get("bring")})
 
