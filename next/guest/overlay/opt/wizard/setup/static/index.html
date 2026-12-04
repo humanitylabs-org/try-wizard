@@ -753,7 +753,7 @@ function bringWatch() {
   if (bring.phase !== 'importer') return
   if (importerView() === 'done') bring.seen = true
   bringPaint()
-  bring.timer = setTimeout(bringWatch, 800)
+  bring.timer = setTimeout(bringWatch, 400)
 }
 $('#bringGo').addEventListener('click', () => bringStart(bring.found.length ? [...bring.ticked] : []))
 $('#bringOther').addEventListener('click', () => bringStart([]))
