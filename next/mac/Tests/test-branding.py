@@ -69,7 +69,7 @@ class BrandTests(unittest.TestCase):
         self.assertEqual(info['CFBundleName'], 'WizardOS')
         self.assertEqual(call.group(2), 'org.humanitylabs.wizard.mvp')
         self.assertIn('plist "$HOST/Contents/Info.plist" "Wizard Host" org.humanitylabs.wizard.mvp.host', build)
-        self.assertIn('"$STAGE/WizardOS.app"', build)
+        self.assertIn('ditto "$APP" "$PKGROOT/WizardOS.app"', build)   # installs as ~/Applications/WizardOS.app (#250)
         self.assertNotIn('"Wizard MVP"', build)
         self.assertIn("SPARKLE_FEED=${SPARKLE_FEED:-https://downloads.aiwizards.com/mac/appcast.xml}", build)
         self.assertIn('return base.appendingPathComponent("Wizard MVP", isDirectory: true)', (MAC/'Shared/Shared.swift').read_text())
