@@ -49,6 +49,16 @@ final class OSInstaller: NSObject {
     /// The version the feed offers, once it has been read (the Get WizardOS screen names that file).
     private(set) var feedVersion: String?
     private var tar: Process?
+    /// The Wizard disk in place when this install began (nil: none), so the window can tell a brand-new Wizard
+    /// from a reinstall that kept the existing disk (try-wizard#266).
+    private var diskBefore: String?
+    static var diskURL: URL { WizardShared.osDir.appendingPathComponent("disk.img") }
+    /// After a successful install: true when a new disk is in place (a first install, or a different stack that set
+    /// the old disk aside), false when the existing Wizard's disk was kept.
+    var installedNewDisk: Bool {
+        guard let now = WizardDiskIdentity.read(Self.diskURL) else { return false }
+        return now != diskBefore
+    }
     private var tarIn: FileHandle?
     private var tarErr: Pipe?
     /// The finished download (try-wizard#177): removed once WizardOS is in place, kept for Try Again otherwise.
@@ -125,6 +135,7 @@ final class OSInstaller: NSObject {
         let files = files.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         guard let first = files.first else { return }
         if let problem = Self.partsProblem(files) { onDone?(Self.error(problem)); return }
+        diskBefore = WizardDiskIdentity.read(Self.diskURL)
         onProgress?("Setting up \(WizardOSName.text) from \(files.count == 1 ? first.lastPathComponent : "\(files.count) files")…", nil)
         do {
             // Reject insufficient capacity before creating staging or touching the current OS.
@@ -240,6 +251,7 @@ final class OSInstaller: NSObject {
     func install() {
         guard !busy else { onProgress?("\(WizardOSName.text) is already being set up…", nil); return }
         busy = true   // held from here: the feed request can take seconds and must not race a file install
+        diskBefore = WizardDiskIdentity.read(Self.diskURL)
         onProgress?("Finding the latest \(WizardOSName.text)…", nil)
         var req = URLRequest(url: Store.osFeedURL); req.timeoutInterval = 8
         req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -930,6 +942,13 @@ enum WizardZoom {
         }
         set { UserDefaults.standard.set(Double(newValue), forKey: key) }
     }
+    /// A new WizardOS disk starts at Actual Size (try-wizard#266). The saved zoom lives in the app's settings, which
+    /// outlive deleting the app and its WizardOS folder, so without this a Mac zoomed in once opened every new Wizard
+    /// zoomed in. Zooming again afterwards is kept as before.
+    @MainActor static func resetForFreshInstall(_ web: WKWebView) {
+        UserDefaults.standard.removeObject(forKey: key)
+        web.pageZoom = 1
+    }
     /// The next step above (by > 0) or below (by < 0) the current zoom, clamped to the ends.
     static func step(from current: CGFloat, by: Int) -> CGFloat {
         if by > 0 { return steps.first { $0 > current + 0.001 } ?? steps.last! }
@@ -1524,6 +1543,10 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             } else {
                 // A fresh disk may predate this app's guest code: apply the bundled update before its first boot (try-wizard#137).
                 WizardUpdater.markFreshInstall()
+                if self.installer.installedNewDisk {
+                    WizardZoom.resetForFreshInstall(self.web)
+                    self.publishTitleBarInset()
+                }
                 if WizardUpdater.shared.admitFreshGuestUpdate() { return }
                 HostControl.send("start")
                 self.connectLocal()
