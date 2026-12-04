@@ -1,0 +1,49 @@
+name: probe-267
+# Temporary probe for try-wizard#267 (removed before the PR): the real Mac app, main vs this branch, showing the
+# local voice strip for the states the guest's voice installer writes. Screenshots are the artifact.
+on:
+  push:
+    branches: ['builder/267-*']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash --noprofile --norc {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Fetch Sparkle (checksum-pinned)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/sparkle.tar.xz" https://github.com/sparkle-project/Sparkle/releases/download/2.10.0/Sparkle-2.10.0.tar.xz
+          echo "c2bf58aa8387266ac179357b1415d6f2635f044da8be41042af32425dae6da0c  $RUNNER_TEMP/sparkle.tar.xz" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/sparkle" && tar -xJf "$RUNNER_TEMP/sparkle.tar.xz" -C "$RUNNER_TEMP/sparkle"
+      - name: Build main and branch apps
+        run: |
+          set -euo pipefail
+          export SPARKLE_DIR="$RUNNER_TEMP/sparkle" DMG=0 BUILD=999 VER=0.0.267 SIGN_IDENTITY=-
+          export SPARKLE_PUBLIC_KEY=$(tr -d '[:space:]' < next/mac/release/sparkle-public-key.txt)
+          export SPARKLE_FEED=http://127.0.0.1:9/appcast.xml
+          git worktree add "$RUNNER_TEMP/main" origin/main
+          (cd "$RUNNER_TEMP/main" && next/mac/build.sh > "$RUNNER_TEMP/build-main.log" 2>&1) || { tail -40 "$RUNNER_TEMP/build-main.log"; exit 1; }
+          next/mac/build.sh > "$RUNNER_TEMP/build-branch.log" 2>&1 || { tail -40 "$RUNNER_TEMP/build-branch.log"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/apps/before" "$RUNNER_TEMP/apps/after"
+          ditto "$RUNNER_TEMP/main/next/mac/dist/Wizard.app" "$RUNNER_TEMP/apps/before/WizardOS.app"
+          ditto next/mac/dist/Wizard.app "$RUNNER_TEMP/apps/after/WizardOS.app"
+          xcrun swiftc -O next/mac/tools/update-qa-notify.swift -o "$RUNNER_TEMP/qa-notify"
+      - name: Drive both apps
+        run: |
+          set +e
+          python3 .github/workflows/probe-267.py "$RUNNER_TEMP" "$RUNNER_TEMP/out"
+          echo exit=$?
+          ls -la "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-267
+          path: ${{ runner.temp }}/out
