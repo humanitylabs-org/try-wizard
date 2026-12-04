@@ -57,7 +57,9 @@ final class LaunchSafetyTests: XCTestCase {
     func testHangWatchQuietWhileTheQueueAnswers() {
         let queue = DispatchQueue(label: "answering")
         let reports = Reports()
-        let watch = WizardHangWatch(threshold: 0.5, interval: 0.1, ping: { queue.async(execute: $0) },
+        // 5 x 0.05 s of work answers well inside 1 s; 0.5 s left too little room for a loaded CI runner
+        // (main CI failed twice at 0.52 s and 0.57 s with the watch still on "starting").
+        let watch = WizardHangWatch(threshold: 1.0, interval: 0.1, ping: { queue.async(execute: $0) },
                                     onHang: { seconds, step in reports.add(seconds, step) })
         watch.start()
         for _ in 0..<5 { queue.async { Thread.sleep(forTimeInterval: 0.05) } }   // busy, but answering within the limit
