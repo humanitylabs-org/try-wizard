@@ -58,7 +58,7 @@ CODE = (
     # TCP packets small enough for every path through the Mac's NAT, so TLS to Nous works (try-wizard#208).
     'opt/wizard/net',
     'etc/systemd/system/wizard-net-mss.service',
-    # Compressed swap in RAM, so a 4 GiB Wizard with its usual apps has room to start chat turns (try-wizard zram).
+    # Compressed swap in RAM, so a 4 GiB Wizard with its usual apps has room to start chat turns (try-wizard#265).
     'opt/wizard/bin/wizard-zram',
     'etc/systemd/system/wizard-zram.service',
     # The agent runtime may write new agents (the private Tinfoil agent setup makes) into the store (try-wizard#254).
