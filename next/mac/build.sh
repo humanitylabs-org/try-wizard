@@ -135,17 +135,47 @@ du -sh "$APP"
 
 if [[ "${DMG:-1}" == 1 ]]; then
   STAGE=$OUT/obj/dmg; rm -rf "$STAGE"; mkdir -p "$STAGE"
-  # try-wizard#250: no /Applications shortcut. Some Macs (macOS 26/27) hold an ad-hoc app in /Applications before it
-  # starts; opened from here, WizardOS installs itself into ~/Applications (Shared/InstallLocation.swift).
-  ditto "$APP" "$STAGE/WizardOS.app"
+  # try-wizard#250: no /Applications shortcut and no app to double-click. Some Macs (macOS 26/27) hold an ad-hoc, not
+  # yet notarized app at _dyld_start in /Applications and when it is opened from the DMG, before any of our code
+  # runs; the same bytes start from ~/Applications when something else put them there without quarantine. So the DMG
+  # offers "Install WizardOS": a package Apple's Installer runs (for this user only, no admin password) that writes
+  # WizardOS.app into ~/Applications and opens it (install/postinstall). The app bundle stays in the DMG under the
+  # hidden name .WizardOS.app for what reads it there: the release checks (codesign of the DMG's app, the launch
+  # test's /Applications passes) and the aiwizards.com/mac Terminal installer. Not `chflags hidden`: on HFS+ that is
+  # a com.apple.FinderInfo xattr, which `codesign --verify --strict` rejects and every copy would carry.
+  ditto "$APP" "$STAGE/.WizardOS.app"
+  PKGROOT=$OUT/obj/pkgroot; PKGSCRIPTS=$OUT/obj/pkgscripts; PKGS=$OUT/obj/pkgs
+  rm -rf "$PKGROOT" "$PKGSCRIPTS" "$PKGS"; mkdir -p "$PKGROOT" "$PKGSCRIPTS" "$PKGS"
+  ditto "$APP" "$PKGROOT/WizardOS.app"
+  install -m 755 "$SRC/install/postinstall" "$PKGSCRIPTS/postinstall"
+  # Installer must write ~/Applications/WizardOS.app, never "relocate" onto another copy with the same bundle id
+  # (one in /Applications, or the DMG itself): every bundle in the package is marked not relocatable.
+  pkgbuild --analyze --root "$PKGROOT" "$OUT/obj/component.plist"
+  python3 - "$OUT/obj/component.plist" <<'PY'
+import plistlib, sys
+p = sys.argv[1]
+with open(p, 'rb') as f:
+    bundles = plistlib.load(f)
+assert bundles and any(b.get('RootRelativeBundlePath') == 'WizardOS.app' for b in bundles), bundles
+for b in bundles:
+    b['BundleIsRelocatable'] = False
+with open(p, 'wb') as f:
+    plistlib.dump(bundles, f)
+PY
+  pkgbuild --root "$PKGROOT" --component-plist "$OUT/obj/component.plist" --scripts "$PKGSCRIPTS" \
+    --identifier org.humanitylabs.wizard.mvp.install --version "$VER" --install-location /Applications \
+    "$PKGS/WizardOS-app.pkg"
+  sed "s/@VERSION@/$VER/g" "$SRC/install/distribution.xml" > "$OUT/obj/distribution.xml"
+  productbuild --distribution "$OUT/obj/distribution.xml" --package-path "$PKGS" "$STAGE/Install WizardOS.pkg"
   cat > "$STAGE/How to install WizardOS.txt" <<'TXT'
-To install WizardOS, double-click WizardOS in this window.
+To install WizardOS, double-click Install WizardOS in this window, then Continue and Install.
 
-The first time, macOS may say it can't check the app: open System Settings > Privacy & Security, choose Open Anyway,
-then double-click WizardOS here again.
+The first time, macOS may say it can't check "Install WizardOS": open System Settings > Privacy & Security, choose
+Open Anyway, then confirm. No admin password is needed.
 
-WizardOS then installs itself into the Applications folder in your home folder (~/Applications) and opens from there.
-Please don't drag it into the main Applications folder: on some Macs (macOS 26 and 27) an app that is not yet
+It installs WizardOS for you only, into the Applications folder in your home folder (~/Applications), and opens it.
+Next time, open WizardOS from there (or from the Dock).
+Please don't copy WizardOS into the main Applications folder: on some Macs (macOS 26 and 27) an app that is not yet
 notarized by Apple never opens from there.
 TXT
   rm -f "$OUT/Wizard-$VER.dmg"

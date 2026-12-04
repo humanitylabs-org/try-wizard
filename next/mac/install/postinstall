@@ -1,0 +1,24 @@
+#!/bin/sh
+# try-wizard#250: runs when "Install WizardOS" (the package in the DMG) has put WizardOS.app into ~/Applications.
+# Opens it from there, so the owner's next step is WizardOS's own window. Apple's Installer writes the app without
+# the download quarantine; the xattr below only makes sure. Never fails the install: the app is in place either way.
+#
+# Installer passes: $1 package path, $2 install location (~/Applications for this package), $3 target volume.
+app="${2:-}/WizardOS.app"
+[ -d "$app" ] || app="$HOME/Applications/WizardOS.app"
+log() { /usr/bin/logger -t "WizardOS install" "$*"; echo "WizardOS install: $*"; }
+[ -d "$app" ] || { log "no WizardOS.app at $app; not opening it"; exit 0; }
+/usr/bin/xattr -dr com.apple.quarantine "$app" 2>/dev/null
+if [ "$(/usr/bin/id -u)" = 0 ]; then
+  # Installed by root (older Installer): open it as the person at the screen, never as root.
+  user=$(/usr/bin/stat -f %Su /dev/console)
+  uid=$(/usr/bin/id -u "$user" 2>/dev/null)
+  [ -n "$uid" ] && [ "$uid" != 0 ] || { log "no console user; not opening $app"; exit 0; }
+  /bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" /usr/bin/open "$app" &
+else
+  /usr/bin/open "$app" &
+fi
+# `open` hands the launch to LaunchServices; give it a moment, but never hold the Installer window.
+sleep 2
+log "installed $app and opened it"
+exit 0

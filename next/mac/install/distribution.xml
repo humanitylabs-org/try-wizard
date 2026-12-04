@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- try-wizard#250: "Install WizardOS" in the DMG. Installs WizardOS.app for this user only, into ~/Applications, with
+     no admin password; Apple's Installer runs it, so nothing waits on our not-yet-notarized app to start first.
+     build.sh fills in @VERSION@. -->
+<installer-gui-script minSpecVersion="2">
+    <title>WizardOS</title>
+    <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="14.0"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="org.humanitylabs.wizard.mvp.install"/>
+    </choices-outline>
+    <choice id="org.humanitylabs.wizard.mvp.install" title="WizardOS" visible="false">
+        <pkg-ref id="org.humanitylabs.wizard.mvp.install"/>
+    </choice>
+    <pkg-ref id="org.humanitylabs.wizard.mvp.install" version="@VERSION@" auth="none">WizardOS-app.pkg</pkg-ref>
+</installer-gui-script>
