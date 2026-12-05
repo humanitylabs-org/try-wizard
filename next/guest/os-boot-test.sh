@@ -9,18 +9,39 @@
 #      manifest's command line plus the Host's DNS servers, the setup and Wizard ports bridged over vsock like the Host
 #   4. pass when the front door (guest 8930) answers 200 and the Wizard shell port (guest 8923) answers, within
 #      BOOT_WAIT seconds (default 1500); the console log is kept as <work dir>/boot-console.log either way.
+#   5. on a fail it keeps watching up to BOOT_WAIT_MAX seconds (default 3600) to measure when the doors do open, and
+#      prints what the boot spent its time on: the test boots with journald forwarded to the console (timestamps for
+#      every unit), and names the file system the disk file sits on (a sparse 64 GB file behaves differently on APFS
+#      and on an external exFAT drive).
+# Where the disk is installed (try-wizard#266): a Mac keeps its WizardOS disk in Application Support on its internal
+# APFS disk, where the 64 GB disk file is sparse. The build runner's work folder sits on an external drive that keeps
+# no holes (the first 0.6.0 test unpacked 12.1 of 12.3 GB as real blocks), so the first boot's file system grow
+# had to write out the whole file and the front door took 1502 s. So the disk goes into BOOT_DISK_DIR (default: a
+# fresh folder in the boot volume's /private/var/tmp, removed afterwards), and only the logs stay in <work dir>.
 # Host ports: BOOT_SETUP_PORT (48730) and BOOT_UX_PORT (48723), away from a Wizard running on the same Mac.
 set -euo pipefail
 ARCHIVE=${1:?wizard-os tar.xz}; W=${2:?work dir}
 HERE="$(cd "$(dirname "$0")" && pwd)"
 VMRUN=$HERE/../mac/tools/vmrun
 SETUP_PORT=${BOOT_SETUP_PORT:-48730}; UX_PORT=${BOOT_UX_PORT:-48723}; WAIT=${BOOT_WAIT:-1500}
-rm -rf "$W/os"; mkdir -p "$W/os"
+WAIT_MAX=${BOOT_WAIT_MAX:-3600}; (( WAIT_MAX >= WAIT )) || WAIT_MAX=$WAIT
+mkdir -p "$W"
+D=${BOOT_DISK_DIR:-}
+if [[ -z "$D" ]]; then
+  base=/private/var/tmp; [[ -d "$base" ]] || base=${TMPDIR:-/tmp}
+  free_k=$(df -k "$base" | awk 'NR==2{print $4}')
+  # The unpacked disk plus what the first boot writes, with room to spare.
+  if (( free_k > 40 * 1024 * 1024 )); then D=$(mktemp -d "$base/wizard-os-boot-test.XXXXXX")
+  else echo "::warning::only $(( free_k / 1024 / 1024 )) GB free on $base: the disk stays in $W (may not keep holes)"; D=$W/os; fi
+fi
+rm -rf "$D" "$W/os"; mkdir -p "$D"
+trap '[[ "$D" == "$W/os" ]] || rm -rf "$D"' EXIT
+[[ "$D" == "$W/os" ]] || ln -s "$D" "$W/os"
 echo "== unpack like the Mac app"
 s=$(date +%s)
-xz -dc "$ARCHIVE" | tar -xSf - -C "$W/os"
-echo "unpacked in $(( $(date +%s) - s ))s; on disk: $(du -sk "$W/os" | cut -f1) KiB"
-python3 - "$W/os" <<'PY'
+xz -dc "$ARCHIVE" | tar -xSf - -C "$D"
+echo "unpacked in $(( $(date +%s) - s ))s; on disk: $(du -sk "$D" | cut -f1) KiB"
+python3 - "$D" <<'PY'
 import hashlib, json, re, sys
 from pathlib import Path
 d = Path(sys.argv[1]); m = json.loads((d / "manifest.json").read_text())
@@ -38,26 +59,41 @@ assert rel, "provision.json names no WizardOS release: the disk was not installe
 print(f"MANIFEST_OK version {v}, WizardOS release {rel}")
 open(d / "cmdline", "w").write(m["cmdline"])
 PY
-mv "$W/os/rootfs.img" "$W/os/disk.img"
+mv "$D/rootfs.img" "$D/disk.img"
 # OSInstaller.finish: a sparse 64 GB disk; wizard-grow grows the file system into it on first boot.
-truncate -s 64g "$W/os/disk.img"
+truncate -s 64g "$D/disk.img"
+# Where the disk file lives: a new Mac keeps it on its internal APFS disk.
+dev=$(df "$D" | awk 'NR==2{print $1}')
+echo "disk file in $D on $dev: $( (diskutil info "$dev" 2>/dev/null || true) | grep -E '^ *(File System Personality|Protocol|Solid State|Device Location):' | awk -F': *' '{print $2}' | paste -sd, - )"
+python3 -c 'import os,sys;st=os.stat(sys.argv[1]);print(f"disk file: {st.st_blocks*512>>20} MiB in use of {st.st_size>>20} MiB")' "$D/disk.img"
 [ -x "$VMRUN" ] || bash "$HERE/../mac/tools/build-vmrun.sh"
-CMDLINE="$(cat "$W/os/cmdline") nameserver=1.1.1.1 nameserver=9.9.9.9"
+CMDLINE="$(cat "$D/cmdline") nameserver=1.1.1.1 nameserver=9.9.9.9"
+# Test only (the app boots without it): every journal line on the console with its boot time, so a slow boot shows
+# which unit it waited on.
+CMDLINE="$CMDLINE systemd.journald.forward_to_console=1 systemd.journald.max_level_console=info"
 echo "== boot: $CMDLINE"
-"$VMRUN" --kernel "$W/os/boot/vmlinux" --initrd "$W/os/boot/initrd" --disk "$W/os/disk.img" --cmdline "$CMDLINE" \
-  --cpus 4 --mem "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("memoryMiB",6144))' "$W/os/manifest.json")" \
-  --bridge "$SETUP_PORT:8930" --bridge "$UX_PORT:8923" --console "$W/boot-console.log" --timeout $(( WAIT + 120 )) \
+"$VMRUN" --kernel "$D/boot/vmlinux" --initrd "$D/boot/initrd" --disk "$D/disk.img" --cmdline "$CMDLINE" \
+  --cpus 4 --mem "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("memoryMiB",6144))' "$D/manifest.json")" \
+  --bridge "$SETUP_PORT:8930" --bridge "$UX_PORT:8923" --console "$W/boot-console.log" --timeout $(( WAIT_MAX + 120 )) \
   > "$W/vmrun.log" 2>&1 &
 VM=$!
-trap 'kill -TERM $VM 2>/dev/null || true; wait $VM 2>/dev/null || true' EXIT
-s=$(date +%s); setup=000; ux=000
-while (( $(date +%s) - s < WAIT )); do
+trap 'kill -TERM $VM 2>/dev/null || true; wait $VM 2>/dev/null || true; [[ "$D" == "$W/os" ]] || rm -rf "$D"' EXIT
+s=$(date +%s); setup=000; ux=000; up=""; first_setup=""
+while (( $(date +%s) - s < WAIT_MAX )); do
   kill -0 $VM 2>/dev/null || { echo "the VM stopped early:"; tail -20 "$W/vmrun.log"; tail -40 "$W/boot-console.log"; exit 1; }
   setup=$(curl -s -o "$W/front-door.html" -w '%{http_code}' --max-time 10 "http://127.0.0.1:$SETUP_PORT/" || true)
   ux=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:$UX_PORT/" || true)
-  [[ "$setup" == 200 && "$ux" =~ ^[1-4][0-9][0-9]$ ]] && break
+  [[ -z "$first_setup" && "$setup" == 200 ]] && first_setup=$(( $(date +%s) - s ))
+  [[ "$setup" == 200 && "$ux" =~ ^[1-4][0-9][0-9]$ ]] && { up=$(( $(date +%s) - s )); break; }
   sleep 10
 done
-echo "front door HTTP $setup, Wizard shell HTTP $ux after $(( $(date +%s) - s ))s"
-[[ "$setup" == 200 && "$ux" =~ ^[1-4][0-9][0-9]$ ]] || { tail -60 "$W/boot-console.log"; echo BOOT_FAIL; exit 1; }
-echo BOOT_OK
+echo "front door HTTP $setup (first 200 after ${first_setup:-never}s), Wizard shell HTTP $ux after $(( $(date +%s) - s ))s"
+if [[ -n "$up" ]] && (( up <= WAIT )); then echo BOOT_OK; exit 0; fi
+# What the boot waited on: every unit start/finish with its boot time (journald on the console, see CMDLINE).
+echo "== units by boot time (seconds):"
+perl -pe 's/\r//g; s/\e\][^\a]*\a//g; s/\e\[[0-9;?]*[A-Za-z]//g' "$W/boot-console.log" \
+  | grep -oE '\[ *[0-9]+\.[0-9]+\] systemd\[1\]: (Start|Finish|Reached target|Failed|.*Job .* timed out|.*failed).*' | tail -120 || true
+echo "== last console lines:"
+tail -60 "$W/boot-console.log"
+[[ -n "$up" ]] && echo "BOOT_FAIL: the doors opened only after ${up}s (limit ${WAIT}s)" || echo "BOOT_FAIL: the doors were not open after ${WAIT_MAX}s"
+exit 1

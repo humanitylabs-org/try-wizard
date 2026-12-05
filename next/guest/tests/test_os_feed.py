@@ -219,5 +219,26 @@ class Workflow(unittest.TestCase):
         self.assertIn('os-feed.py promote --public-build', text)
 
 
+class BootTest(unittest.TestCase):
+    def test_a_slow_boot_says_what_it_waited_on(self):
+        # try-wizard#266: the first 0.6.0 boot opened its front door only after 1502 s and the console said why not.
+        text = (GUEST / 'os-boot-test.sh').read_text()
+        self.assertIn('systemd.journald.forward_to_console=1', text)
+        self.assertIn('BOOT_WAIT_MAX', text)
+        self.assertIn('if [[ -n "$up" ]] && (( up <= WAIT )); then echo BOOT_OK; exit 0; fi', text)
+        self.assertIn('diskutil info', text)
+
+    def test_the_disk_is_installed_where_a_mac_keeps_it(self):
+        # try-wizard#266: the runner's work folder is on an external drive without holes; a Mac's is internal APFS.
+        text = (GUEST / 'os-boot-test.sh').read_text()
+        self.assertIn('/private/var/tmp', text)
+        self.assertIn('tar -xSf - -C "$D"', text)
+        self.assertIn('--disk "$D/disk.img"', text)
+        self.assertIn('rm -rf "$D"\' EXIT', text)
+        # Only the test boots with the console journal: the disk's own command line (what the app boots) stays quiet.
+        build = (GUEST / 'build-image.sh').read_text()
+        self.assertNotIn('forward_to_console', build)
+
+
 if __name__ == '__main__':
     unittest.main()
