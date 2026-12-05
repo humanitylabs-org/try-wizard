@@ -13,6 +13,11 @@
 #      prints what the boot spent its time on: the test boots with journald forwarded to the console (timestamps for
 #      every unit), and names the file system the disk file sits on (a sparse 64 GB file behaves differently on APFS
 #      and on an external exFAT drive).
+# Where the disk is installed (try-wizard#266): a Mac keeps its WizardOS disk in Application Support on its internal
+# APFS disk, where the 64 GB disk file is sparse. The build runner's work folder sits on an external drive that keeps
+# no holes (the first 0.6.0 test unpacked 12.1 of 12.3 GB as real blocks), so the first boot's file system grow
+# had to write out the whole file and the front door took 1502 s. So the disk goes into BOOT_DISK_DIR (default: a
+# fresh folder in the boot volume's /private/var/tmp, removed afterwards), and only the logs stay in <work dir>.
 # Host ports: BOOT_SETUP_PORT (48730) and BOOT_UX_PORT (48723), away from a Wizard running on the same Mac.
 set -euo pipefail
 ARCHIVE=${1:?wizard-os tar.xz}; W=${2:?work dir}
@@ -20,12 +25,23 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 VMRUN=$HERE/../mac/tools/vmrun
 SETUP_PORT=${BOOT_SETUP_PORT:-48730}; UX_PORT=${BOOT_UX_PORT:-48723}; WAIT=${BOOT_WAIT:-1500}
 WAIT_MAX=${BOOT_WAIT_MAX:-3600}; (( WAIT_MAX >= WAIT )) || WAIT_MAX=$WAIT
-rm -rf "$W/os"; mkdir -p "$W/os"
+mkdir -p "$W"
+D=${BOOT_DISK_DIR:-}
+if [[ -z "$D" ]]; then
+  base=/private/var/tmp; [[ -d "$base" ]] || base=${TMPDIR:-/tmp}
+  free_k=$(df -k "$base" | awk 'NR==2{print $4}')
+  # The unpacked disk plus what the first boot writes, with room to spare.
+  if (( free_k > 40 * 1024 * 1024 )); then D=$(mktemp -d "$base/wizard-os-boot-test.XXXXXX")
+  else echo "::warning::only $(( free_k / 1024 / 1024 )) GB free on $base: the disk stays in $W (may not keep holes)"; D=$W/os; fi
+fi
+rm -rf "$D" "$W/os"; mkdir -p "$D"
+trap '[[ "$D" == "$W/os" ]] || rm -rf "$D"' EXIT
+[[ "$D" == "$W/os" ]] || ln -s "$D" "$W/os"
 echo "== unpack like the Mac app"
 s=$(date +%s)
-xz -dc "$ARCHIVE" | tar -xSf - -C "$W/os"
-echo "unpacked in $(( $(date +%s) - s ))s; on disk: $(du -sk "$W/os" | cut -f1) KiB"
-python3 - "$W/os" <<'PY'
+xz -dc "$ARCHIVE" | tar -xSf - -C "$D"
+echo "unpacked in $(( $(date +%s) - s ))s; on disk: $(du -sk "$D" | cut -f1) KiB"
+python3 - "$D" <<'PY'
 import hashlib, json, re, sys
 from pathlib import Path
 d = Path(sys.argv[1]); m = json.loads((d / "manifest.json").read_text())
@@ -43,25 +59,25 @@ assert rel, "provision.json names no WizardOS release: the disk was not installe
 print(f"MANIFEST_OK version {v}, WizardOS release {rel}")
 open(d / "cmdline", "w").write(m["cmdline"])
 PY
-mv "$W/os/rootfs.img" "$W/os/disk.img"
+mv "$D/rootfs.img" "$D/disk.img"
 # OSInstaller.finish: a sparse 64 GB disk; wizard-grow grows the file system into it on first boot.
-truncate -s 64g "$W/os/disk.img"
+truncate -s 64g "$D/disk.img"
 # Where the disk file lives: a new Mac keeps it on its internal APFS disk.
-dev=$(df "$W/os" | awk 'NR==2{print $1}')
-echo "disk file on $dev: $( (diskutil info "$dev" 2>/dev/null || true) | grep -E '^ *(File System Personality|Protocol|Solid State|Device Location):' | awk -F': *' '{print $2}' | paste -sd, - )"
-echo "disk file blocks: $(du -k "$W/os/disk.img" | cut -f1) KiB of $(( $(stat -f %z "$W/os/disk.img" 2>/dev/null || stat -c %s "$W/os/disk.img") / 1024 )) KiB"
+dev=$(df "$D" | awk 'NR==2{print $1}')
+echo "disk file in $D on $dev: $( (diskutil info "$dev" 2>/dev/null || true) | grep -E '^ *(File System Personality|Protocol|Solid State|Device Location):' | awk -F': *' '{print $2}' | paste -sd, - )"
+python3 -c 'import os,sys;st=os.stat(sys.argv[1]);print(f"disk file: {st.st_blocks*512>>20} MiB in use of {st.st_size>>20} MiB")' "$D/disk.img"
 [ -x "$VMRUN" ] || bash "$HERE/../mac/tools/build-vmrun.sh"
-CMDLINE="$(cat "$W/os/cmdline") nameserver=1.1.1.1 nameserver=9.9.9.9"
+CMDLINE="$(cat "$D/cmdline") nameserver=1.1.1.1 nameserver=9.9.9.9"
 # Test only (the app boots without it): every journal line on the console with its boot time, so a slow boot shows
 # which unit it waited on.
 CMDLINE="$CMDLINE systemd.journald.forward_to_console=1 systemd.journald.max_level_console=info"
 echo "== boot: $CMDLINE"
-"$VMRUN" --kernel "$W/os/boot/vmlinux" --initrd "$W/os/boot/initrd" --disk "$W/os/disk.img" --cmdline "$CMDLINE" \
-  --cpus 4 --mem "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("memoryMiB",6144))' "$W/os/manifest.json")" \
+"$VMRUN" --kernel "$D/boot/vmlinux" --initrd "$D/boot/initrd" --disk "$D/disk.img" --cmdline "$CMDLINE" \
+  --cpus 4 --mem "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("memoryMiB",6144))' "$D/manifest.json")" \
   --bridge "$SETUP_PORT:8930" --bridge "$UX_PORT:8923" --console "$W/boot-console.log" --timeout $(( WAIT_MAX + 120 )) \
   > "$W/vmrun.log" 2>&1 &
 VM=$!
-trap 'kill -TERM $VM 2>/dev/null || true; wait $VM 2>/dev/null || true' EXIT
+trap 'kill -TERM $VM 2>/dev/null || true; wait $VM 2>/dev/null || true; [[ "$D" == "$W/os" ]] || rm -rf "$D"' EXIT
 s=$(date +%s); setup=000; ux=000; up=""; first_setup=""
 while (( $(date +%s) - s < WAIT_MAX )); do
   kill -0 $VM 2>/dev/null || { echo "the VM stopped early:"; tail -20 "$W/vmrun.log"; tail -40 "$W/boot-console.log"; exit 1; }

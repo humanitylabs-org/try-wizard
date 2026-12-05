@@ -227,6 +227,14 @@ class BootTest(unittest.TestCase):
         self.assertIn('BOOT_WAIT_MAX', text)
         self.assertIn('if [[ -n "$up" ]] && (( up <= WAIT )); then echo BOOT_OK; exit 0; fi', text)
         self.assertIn('diskutil info', text)
+
+    def test_the_disk_is_installed_where_a_mac_keeps_it(self):
+        # try-wizard#266: the runner's work folder is on an external drive without holes; a Mac's is internal APFS.
+        text = (GUEST / 'os-boot-test.sh').read_text()
+        self.assertIn('/private/var/tmp', text)
+        self.assertIn('tar -xSf - -C "$D"', text)
+        self.assertIn('--disk "$D/disk.img"', text)
+        self.assertIn('rm -rf "$D"\' EXIT', text)
         # Only the test boots with the console journal: the disk's own command line (what the app boots) stays quiet.
         build = (GUEST / 'build-image.sh').read_text()
         self.assertNotIn('forward_to_console', build)
