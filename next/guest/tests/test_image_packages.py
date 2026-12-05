@@ -14,7 +14,7 @@ UNITS = GUEST / "overlay/etc/systemd/system"
 # Binaries the overlay's units run that a Debian package (not the overlay itself) provides.
 PACKAGE_OF = {"/usr/sbin/nft": "nftables", "/usr/sbin/iptables": "iptables", "/usr/bin/socat": "socat",
               "/usr/bin/bindfs": "bindfs", "/usr/bin/python3": "python3", "/usr/sbin/ip": "iproute2",
-              "/sbin/ip": "iproute2"}
+              "/sbin/ip": "iproute2", "/usr/sbin/nginx": "nginx"}
 
 
 def dockerfile_packages():
@@ -41,6 +41,20 @@ class ImagePackages(unittest.TestCase):
         src = (GUEST / "overlay/opt/wizard/bin/wizard-provision").read_text()
         check = src.index("systemctl is-active -q wizard-net-mss.service || fail")
         self.assertLess(check, src.index('curl -fsSL "$OS_SH_URL"'))
+
+
+    def test_the_mac_window_door_is_installed_and_on(self):
+        # The 0.6.0 disk booted with its front door up but nothing behind vsock 8923: no nginx, and
+        # wizard-local-proxy (window.sock) was never enabled; the October disks got both from their Mac stack.
+        self.assertIn("nginx", dockerfile_packages())
+        build = (GUEST / "build-image.sh").read_text()
+        enabled = build[build.index("for u in systemd-networkd"):build.index("systemctl enable $u")]
+        for unit in ("wizard-ux-bridge", "wizard-local-proxy", "wizard-local-routes.path", "wizard-local-routes.timer"):
+            self.assertIn(unit, enabled.replace(";", " ").split())
+        masked = build[build.index("for u in apt-daily.timer"):build.index("systemctl mask $u")]
+        self.assertIn("nginx.service", masked.replace(";", " ").split(), "Debian's own nginx site would take port 80 from Runtipi")
+        for unit in ("wizard-local-proxy.service", "wizard-local-routes.service"):
+            self.assertIn("ConditionKernelCommandLine=!wizard.provision=1", (UNITS / unit).read_text())
 
 
 if __name__ == "__main__":
