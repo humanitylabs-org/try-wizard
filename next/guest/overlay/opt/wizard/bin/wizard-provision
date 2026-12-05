@@ -37,6 +37,10 @@ if ! getent hosts github.com >/dev/null; then
   systemctl restart systemd-resolved
 fi
 for _ in $(seq 1 60); do curl -fsS -o /dev/null --max-time 5 https://github.com && break; sleep 2; done
+# try-wizard#266: without the MSS clamp (try-wizard#208) big TLS packets vanish behind the Mac's NAT and os.sh hangs
+# for minutes on raw.githubusercontent.com before it fails. Say so at once instead; a disk without it is broken too.
+systemctl is-active -q wizard-net-mss.service || systemctl restart wizard-net-mss.service || true
+systemctl is-active -q wizard-net-mss.service || fail "wizard-net-mss (the MSS clamp) is not running: $(systemctl status wizard-net-mss.service 2>&1 | tail -3 | tr '\n' ' ')"
 stamp network
 # The real one-liner. Root mode installs Docker, creates/uses the `wizard` user (uid 1000, made by the image),
 # then runs get.sh as that user: clone wizard-app-manager main, install.sh (Runtipi box-only, wam, defaults).
