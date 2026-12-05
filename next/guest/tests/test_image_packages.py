@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""try-wizard#266: the Mac disk built from today's WizardOS failed in its build VM.
+
+wizard-net-mss.service (try-wizard#208) runs /usr/sbin/nft, but the image's Dockerfile never installed nftables, so
+the MSS clamp never loaded. Behind the Mac's NAT the build VM's TLS to raw.githubusercontent.com then hung (curl
+exit 35, five tries over six minutes) and os.sh failed. A shipped disk would have had the same black hole.
+"""
+import re
+import unittest
+from pathlib import Path
+
+GUEST = Path(__file__).resolve().parents[1]
+UNITS = GUEST / "overlay/etc/systemd/system"
+# Binaries the overlay's units run that a Debian package (not the overlay itself) provides.
+PACKAGE_OF = {"/usr/sbin/nft": "nftables", "/usr/sbin/iptables": "iptables", "/usr/bin/socat": "socat",
+              "/usr/bin/bindfs": "bindfs", "/usr/bin/python3": "python3", "/usr/sbin/ip": "iproute2",
+              "/sbin/ip": "iproute2"}
+
+
+def dockerfile_packages():
+    text = (GUEST / "Dockerfile").read_text()
+    m = re.search(r"apt-get install -y --no-install-recommends(.*?)&&", text, re.S)
+    assert m, "Dockerfile apt-get install line"
+    return set(m.group(1).replace("\\", " ").split())
+
+
+class ImagePackages(unittest.TestCase):
+    def test_dockerfile_installs_nftables_for_the_mss_clamp(self):
+        self.assertIn("ExecStart=/usr/sbin/nft", (UNITS / "wizard-net-mss.service").read_text())
+        self.assertIn("nftables", dockerfile_packages())
+
+    def test_every_packaged_binary_a_unit_runs_is_installed(self):
+        packages = dockerfile_packages()
+        for unit in sorted(UNITS.glob("*.service")):
+            for line in unit.read_text().splitlines():
+                m = re.match(r"Exec(?:Start|StartPre|StartPost|Stop|Reload)=[-@+!:]*(\S+)", line)
+                if m and m.group(1) in PACKAGE_OF:
+                    self.assertIn(PACKAGE_OF[m.group(1)], packages, "%s runs %s" % (unit.name, m.group(1)))
+
+    def test_provision_stops_at_once_when_the_clamp_is_not_running(self):
+        src = (GUEST / "overlay/opt/wizard/bin/wizard-provision").read_text()
+        check = src.index("systemctl is-active -q wizard-net-mss.service || fail")
+        self.assertLess(check, src.index('curl -fsSL "$OS_SH_URL"'))
+
+
+if __name__ == "__main__":
+    unittest.main()
