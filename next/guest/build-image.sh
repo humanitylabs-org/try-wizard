@@ -75,7 +75,7 @@ for u in systemd-networkd systemd-resolved systemd-timesyncd serial-getty@hvc0 w
          wizard-setup wizard-vsock@8930 wizard-ux-bridge wizard-ctl wizard-dev wizard-provision wizard-voice wizard-net-mss wizard-zram; do
   chroot $R /usr/bin/systemctl enable $u >/dev/null 2>&1 || { echo "enable failed: $u"; exit 1; }
 done
-# nginx.service: Debian's own site would take port 80 from Runtipi; only wizard-local-proxy runs nginx (try-wizard#266).
+# nginx.service: the Debian default site would take port 80 from Runtipi; only wizard-local-proxy runs nginx (try-wizard#266).
 for u in apt-daily.timer apt-daily-upgrade.timer e2scrub_all.timer e2scrub_reap.service fstrim.timer getty@tty1.service nginx.service; do
   chroot $R /usr/bin/systemctl mask $u >/dev/null 2>&1 || true
 done

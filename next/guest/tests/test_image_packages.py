@@ -6,6 +6,7 @@ the MSS clamp never loaded. Behind the Mac's NAT the build VM's TLS to raw.githu
 exit 35, five tries over six minutes) and os.sh failed. A shipped disk would have had the same black hole.
 """
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -55,6 +56,13 @@ class ImagePackages(unittest.TestCase):
         self.assertIn("nginx.service", masked.replace(";", " ").split(), "Debian's own nginx site would take port 80 from Runtipi")
         for unit in ("wizard-local-proxy.service", "wizard-local-routes.service"):
             self.assertIn("ConditionKernelCommandLine=!wizard.provision=1", (UNITS / unit).read_text())
+
+
+    def test_build_image_parses(self):
+        # A quote in a comment inside build-image.sh's single-quoted chroot script ended the script early: the 0.6.0
+        # build stopped at once with "syntax error near unexpected token" (try-wizard#266).
+        r = subprocess.run(["bash", "-n", str(GUEST / "build-image.sh")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == "__main__":
