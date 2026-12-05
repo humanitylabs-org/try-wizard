@@ -13,6 +13,8 @@ class Upstream(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
   if self.path.endswith('/redirect'):   # an app's redirect built from the Host it was given
    self.send_response(302);self.send_header('Location',f"https://{self.headers['Host']}/files/x");self.end_headers();return
+  if self.path.endswith('/own-redirect'):   # an app on its own loopback address redirects to that address
+   self.send_response(302);self.send_header('Location',f"http://{self.headers['Host']}/signed-in");self.end_headers();return
   self.send_response(200);self.end_headers()
   self.wfile.write(json.dumps({'port':self.server.server_port,'path':self.path,'login':self.headers.get('Tailscale-User-Login',''),'fwd':self.headers.get('X-Forwarded-For',''),'origin':self.headers.get('Origin',''),'host':self.headers.get_all('Host',[])}).encode())
  def log_message(self,*args):pass
@@ -284,4 +286,70 @@ class Ingress(unittest.TestCase):
    finally:
     process.terminate();process.communicate(timeout=5)
     for s in (shell,store):s.shutdown();s.server_close()
+class AppPages(unittest.TestCase):
+ APPS={'apps':[{'id':'wizard-tinfoil','view':{'url':'http://127.0.0.1:18804/'}},
+  {'id':'files','view':{'url':'http://127.0.0.1:8794/files/'}},
+  {'id':'wizard-ux','provides':['shell'],'view':{'url':'http://127.0.0.1:8796/wizard-os-home/'}},
+  {'id':'agent-x','type':'agent','view':{'url':'http://127.0.0.1:9001/'}},
+  {'id':'proofed','owner_proof':{'x':1},'view':{'url':'http://127.0.0.1:9002/'}},
+  {'id':'far','view':{'url':'http://203.0.113.9:80/'}},
+  {'id':'shadow','view':{'url':'http://127.0.0.1:9003/wizard-os-home/'}},
+  {'id':'browser','view':None},'junk']}
+ def test_app_pages_follow_the_app_managers_list(self):
+  # try-wizard#300: apps.json pages the Agent Service would route on loopback (same rule), never the shell, an agent,
+  # an owner-proof app, a far address or a path the shell answers; a row Serve already has stays Serve's.
+  m=load_routes()
+  self.assertEqual(m.app_routes(self.APPS),[('/wizard-tinfoil/','127.0.0.1:18804',18804,True),('/files/','127.0.0.1:8794',8794,False)])
+  self.assertEqual(m.app_routes(self.APPS,['/files/','/wizard-os-home/store-install']),[('/wizard-tinfoil/','127.0.0.1:18804',18804,True)])
+  self.assertEqual(m.app_routes({}),[]);self.assertEqual(m.app_routes(None),[])
+ @unittest.skipUnless(pathlib.Path(NGINX).exists(),'nginx not installed')
+ def test_window_opens_an_app_as_its_own_loopback_address(self):
+  # try-wizard#300: a fresh Mac (no Tailscale sign-in, Serve empty) sent /wizard-tinfoil/ through the shell, the
+  # app got the window's Host 127.0.0.1:48023 and answered 403 Untrusted host to the page and to Connect. The door now
+  # asks the app on its own loopback address: that Host, a same-origin write's Origin, no identity or forwarding.
+  m=load_routes()
+  with tempfile.TemporaryDirectory() as td:
+   root=pathlib.Path(td);run=root/'run'
+   shell,store,app,files=serve(),serve(),serve(),serve()
+   with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+   apps=root/'apps.json';apps.write_text(json.dumps({'apps':[{'id':'wizard-tinfoil','view':{'url':f'http://127.0.0.1:{app.server_port}/'}},
+    {'id':'files','view':{'url':f'http://127.0.0.1:{files.server_port}/files/'}}]}))
+   m.OUT=run;m.SHELL_COMPOSE=[];m.shell_port=lambda:shell.server_port;m.tailscale_json=lambda *a:{};m.APPS_JSON=apps
+   m.main()
+   for name in ('routes.conf','owner.conf','shell-owner.conf','shell.conf'):
+    p=run/name;p.write_text(p.read_text().replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
+     .replace('/run/wizard-local-proxy/',f'{run}/').replace('http://127.0.0.1:7791',f'http://127.0.0.1:{store.server_port}'))
+   (root/'owner.inc').write_text(OWNER_INC.read_text().replace('/run/wizard-local-proxy/',f'{run}/'))
+   (root/'nginx.conf').write_text(CONFIG.read_text().replace('/run/wizard-local-proxy.pid',str(root/'nginx.pid')).replace('user root root;','')
+    .replace('/run/wizard-local-proxy/',f'{run}/').replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
+    .replace('127.0.0.1:8924',f'127.0.0.1:{port}').replace('127.0.0.1:8798',f'127.0.0.1:{shell.server_port}'))
+   process=subprocess.Popen([NGINX,'-p',td,'-c',str(root/'nginx.conf'),'-g','daemon off;'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+   try:
+    for _ in range(80):
+     try:
+      with socket.create_connection(('127.0.0.1',port),timeout=.1):break
+     except OSError:time.sleep(.05)
+    class UnixHTTP(http.client.HTTPConnection):
+     def connect(self):
+      self.sock=socket.socket(socket.AF_UNIX);self.sock.connect(str(run/'window.sock'))
+    def window(path,headers=None,method='GET'):
+     c=UnixHTTP('localhost',timeout=2);c.request(method,path,headers={'Host':'127.0.0.1:48023',**(headers or {})});r=c.getresponse();b=r.read();c.close()
+     return r,(json.loads(b) if r.status==200 else None)
+    own=f'127.0.0.1:{app.server_port}'
+    r,body=window('/wizard-tinfoil/?connect=1',{'Tailscale-User-Login':'attacker@example.com','X-Forwarded-For':'203.0.113.9'})
+    self.assertEqual((body['port'],body['path'],body['host'],body['login'],body['fwd'],body['origin']),(app.server_port,'/?connect=1',[own],'','',''))
+    r,body=window('/wizard-tinfoil/api/status',{'Origin':'http://127.0.0.1:48023'})
+    self.assertEqual((body['port'],body['path'],body['host'],body['origin']),(app.server_port,'/api/status',[own],f'http://{own}'))
+    self.assertEqual(window('/wizard-tinfoil/x',{'Origin':'https://attacker.test'})[1]['origin'],'https://attacker.test')   # cross-site stays cross-site
+    r,body=window('/files/a/b.txt')
+    self.assertEqual((body['port'],body['path'],body['host']),(files.server_port,'/files/a/b.txt',[f'127.0.0.1:{files.server_port}']))
+    r,_=window('/wizard-tinfoil/own-redirect')   # the app's redirect built from its own Host comes back to the window's path
+    self.assertEqual((r.status,r.getheader('Location')),(302,'http://127.0.0.1:48023/wizard-tinfoil/signed-in'))
+    self.assertEqual(window('/wizard-os-home/store-install/_updates')[1]['port'],store.server_port)
+    self.assertEqual(window('/wizard/v1/agents')[1]['port'],shell.server_port)
+    c=http.client.HTTPConnection('127.0.0.1',port,timeout=2);c.request('GET','/wizard-tinfoil/',headers={'Host':'127.0.0.1:48023'})
+    self.assertEqual(json.loads(c.getresponse().read())['port'],shell.server_port);c.close()   # guest loopback: shell only
+   finally:
+    process.terminate();process.communicate(timeout=5)
+    for s in (shell,store,app,files):s.shutdown();s.server_close()
 if __name__=='__main__':unittest.main()
