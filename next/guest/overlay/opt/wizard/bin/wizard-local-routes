@@ -24,6 +24,13 @@ Tailscale login yet, owner.conf names the Mac's local owner (owner@wizard.local,
 Mac window's door until then) and that route keeps the window's own Origin and Host; every other Serve path waits for
 Serve.
 
+Installed app pages (apps.json `view`, the rows Serve gets once the App Manager publishes them: `/<app id>/`, or the
+app's own path such as `/files/`) are routed the same way while Serve has no row for them (try-wizard#300). The app
+is asked as if the window had opened its own loopback address, the only address a box without Serve trusts: Host
+`127.0.0.1:<app port>`, a same-origin write's Origin `http://127.0.0.1:<app port>`, and no identity or forwarding
+headers. Before, these paths went through the shell, whose Agent Service passed the window's Host on, and every app
+with a host allow-list answered `403 Untrusted host` (Tinfoil's sign-in at Mac setup).
+
 Writes /run/wizard-local-proxy/routes.conf, owner.conf, shell-owner.conf and shell.conf; prints "changed" when any
 changed (the caller reloads nginx).
 
@@ -65,6 +72,14 @@ SHELL_COMPOSE = [Path(p) for p in os.environ.get("WIZARD_SHELL_COMPOSE", "").spl
 STORE_MOUNT = "/wizard-os-home/store-install"
 STORE_TARGET = "http://127.0.0.1:7791"
 LOCAL_OWNER = "owner@wizard.local"
+# The App Manager's list of installed apps (wam apps.json), and the rules the Agent Service's local app routes use for
+# it (wizard-agent-service server/local-app-routes.mjs routeOf): top-level paths the shell answers itself are never an app's.
+APPS_JSON = Path(os.environ.get("WIZARD_APPS_JSON", "/home/wizard/.wizard-os/apps.json"))
+APP_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+APP_VIEW = re.compile(r"^http://(127\.0\.0\.1|localhost):(\d{1,5})(/[^\s?#]*)?$", re.I)
+APP_PATH = re.compile(r"^/[a-z0-9][a-z0-9/-]*/$")
+RESERVED = {"wizard-os-home", "wizard-ux", "wizard", "api", "mcp", "v1", "troubleshoot", "login", "logout", "assets",
+            "static", "fonts", "health", "healthz", "shell-health", "pages", "hermes", "favicon.ico", "apps"}
 OWNER_LOGINS = re.compile(r"""^\s*-?\s*["']?WIZARD_APP_OWNER_LOGINS["']?\s*[:=]\s*["']?([^"'#\n]*)""", re.M)
 
 
@@ -136,6 +151,69 @@ def handlers(serve: dict, port: int) -> list[tuple[str, str]]:
     # Equal-length mounts in a fixed order too: a set's order differs per process, so the same Serve table rewrote
     # routes.conf and reloaded nginx on most runs.
     return sorted(set(rows), key=lambda r: (-len(r[0]), r))
+
+
+def app_routes(doc, taken=()) -> list[tuple[str, str, int, bool]]:
+    """(path, view host, port, strip) for each installed app page in apps.json that Serve has no row for.
+
+    Same rule as the Agent Service's local app routes and the App Manager's gateway (wam/links.py): a page served at /
+    gets /<app id>/ with the prefix stripped; a page with its own path (Files at /files/) keeps that path. Never the
+    shell, an agent or an app with an owner proof (those need the owner edge), never a path the shell answers."""
+    rows, seen = [], {m.rstrip("/") for m in taken}
+    for app in (doc.get("apps") if isinstance(doc, dict) else None) or []:
+        if not isinstance(app, dict) or not APP_ID.match(str(app.get("id") or "")):
+            continue
+        if "shell" in (app.get("provides") or []) or app.get("type") == "agent" or app.get("category") == "agent" \
+                or app.get("owner_proof"):
+            continue
+        view = app.get("view") if isinstance(app.get("view"), dict) else {}
+        url = next((u for u in (view.get("local"), view.get("url")) if isinstance(u, str) and APP_VIEW.match(u)), "")
+        if not url:
+            continue
+        host, port, own = APP_VIEW.match(url).groups()
+        port = int(port)
+        if not 1 <= port <= 65535:
+            continue
+        own = own if (own or "/").endswith("/") else f"{own}/"
+        strip = (own or "/") == "/"
+        path = f"/{app['id']}/" if strip else own
+        if not APP_PATH.match(path) or "//" in path or path.split("/")[1] in RESERVED or path.rstrip("/") in seen:
+            continue
+        seen.add(path.rstrip("/"))
+        rows.append((path, f"{host.lower()}:{port}", port, strip))
+    return sorted(rows, key=lambda r: (-len(r[0]), r))
+
+
+def read_apps() -> dict:
+    try:
+        return json.loads(APPS_JSON.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def app_location(path: str, view_host: str, port: int, strip: bool) -> str:
+    """An app's page for the window as if the window had opened the app's own loopback address (try-wizard#300).
+
+    Without Serve, the only Host and Origin a builder-made or AI connection app trusts are its own loopback address
+    (127.0.0.1:<port>); the window's 127.0.0.1:48023 got `403 Untrusted host`. No owner or forwarding headers either:
+    the app sees exactly what a request to its own port brings, as with the Agent Service's local app routes."""
+    head = "/" if strip else path
+    own = f"http://{view_host}"
+    return (f"location ~ ^{re.escape(path)}(.*)$ {{\n"
+            f"  set $wz_rest $1;\n"
+            f"  set $wz_app_origin $http_origin;\n"
+            f"  if ($http_origin = \"http://127.0.0.1:48023\") {{ set $wz_app_origin \"{own}\"; }}\n"
+            f"  proxy_pass http://127.0.0.1:{port}{head}$wz_rest$is_args$args;\n"
+            f"  proxy_redirect {own}/ {'$scheme://$http_host' + path if strip else '$scheme://$http_host/'};\n"
+            f"  proxy_set_header Host \"{view_host}\";\n"
+            f"  proxy_set_header Origin $wz_app_origin;\n"
+            + "".join(f"  proxy_set_header {h} \"\";\n" for h in (
+                "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP",
+                "CF-Access-Jwt-Assertion", "CF-Connecting-IP", "Tailscale-User-Login", "Tailscale-User-Name",
+                "Tailscale-User-Profile-Pic", "X-Wizard-Shell-Token", "X-Wizard-Owner-Proof", "Authorization"))
+            + f"  proxy_set_header Upgrade $http_upgrade;\n"
+            f"  proxy_set_header Connection $connection_upgrade;\n"
+            f"}}\n")
 
 
 def store_location() -> str:
@@ -213,7 +291,8 @@ def copy_once() -> bool:
     origin = served_origin(serve, port)
     routes = "# generated by wizard-local-routes from Tailscale Serve; do not edit\n" + \
         "".join(location(m, t) for m, t in rows) + \
-        ("" if any(m == STORE_MOUNT for m, _ in rows) else store_location())
+        ("" if any(m == STORE_MOUNT for m, _ in rows) else store_location()) + \
+        "".join(app_location(*r) for r in app_routes(read_apps(), [m for m, _ in rows]))
     owner = owner_conf(login or LOCAL_OWNER)
     shell_owner = owner_conf(shell_login(login, service_owners()))
     shell = shell_conf(port, origin)
