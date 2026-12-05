@@ -56,8 +56,39 @@ class Routes(unittest.TestCase):
    compose=pathlib.Path(td)/'c.yml';compose.write_text('      WIZARD_APP_OWNER_LOGINS: owner@wizard.local\n')
    m=self.m;m.OUT=pathlib.Path(td)/'run';m.SHELL_COMPOSE=[compose];m.tailscale_json=lambda *a:{};m.shell_port=lambda:8796
    m.main()
-   self.assertIn('Tailscale-User-Login "";',(m.OUT/'owner.conf').read_text())
+   # try-wizard#296: before a Tailscale sign-in the window names the Mac's local owner, the one the App Manager's
+   # Store listener takes from this door until then (wam store_install.MAC_WINDOW_OWNER).
+   self.assertIn('Tailscale-User-Login "owner@wizard.local";',(m.OUT/'owner.conf').read_text())
    self.assertIn('Tailscale-User-Login "owner@wizard.local";',(m.OUT/'shell-owner.conf').read_text())
+ def test_store_and_updates_are_routed_before_a_tailscale_sign_in(self):
+  # try-wizard#296: a fresh Mac's Serve is empty until the owner signs in to Tailscale, so the window answered 404 for
+  # every Store and Updates path (Settings Store, Updates, disk status, feature switches). The App Manager's own mount
+  # is routed anyway, with the window's own Origin and Host; once Serve has the row, Serve's row is the only one.
+  with tempfile.TemporaryDirectory() as td:
+   m=self.m;m.OUT=pathlib.Path(td)/'run';m.SHELL_COMPOSE=[];m.shell_port=lambda:8796
+   m.tailscale_json=lambda *a:{}
+   m.main()
+   routes=(m.OUT/'routes.conf').read_text()
+   self.assertEqual(routes.count('location '),1)
+   self.assertIn('location ~ ^/wizard\\-os\\-home/store\\-install(/.*)?$ {',routes)
+   self.assertIn('proxy_pass http://127.0.0.1:7791$wz_rest$is_args$args;',routes)
+   self.assertIn('include /run/wizard-local-proxy/owner.conf;',routes)
+   self.assertIn('proxy_set_header Origin $http_origin;',routes)
+   self.assertIn('proxy_set_header Host $http_host;',routes)
+   self.assertNotIn('$wz_serve_origin',routes)
+   # Signed in, Serve's own row (Serve's origin and Host) and nothing else.
+   serve={'Web':{'box.example-tailnet.ts.net:8796':{'Handlers':{'/':{'Proxy':'http://127.0.0.1:8796'},
+    '/wizard-os-home/store-install':{'Proxy':'http://127.0.0.1:7791'}}}}}
+   m.tailscale_json=lambda *a:(serve if a==('serve','status') else {'Self':{'UserID':1},'User':{'1':{'LoginName':'me@example.com'}}})
+   m.main()
+   routes=(m.OUT/'routes.conf').read_text()
+   self.assertEqual(routes.count('location '),1)
+   self.assertIn('proxy_set_header Origin $wz_serve_origin;',routes)
+   self.assertIn('Tailscale-User-Login "me@example.com";',(m.OUT/'owner.conf').read_text())
+   # Signed in but Serve not published yet (the App Manager publishes a moment later): the Store still answers.
+   m.tailscale_json=lambda *a:({} if a==('serve','status') else {'Self':{'UserID':1},'User':{'1':{'LoginName':'me@example.com'}}})
+   m.main()
+   self.assertIn('127.0.0.1:7791',(m.OUT/'routes.conf').read_text())
  def test_same_serve_table_writes_the_same_routes_in_every_process(self):
   # A set's order differs per process (PYTHONHASHSEED): equal-length mounts came out shuffled, so the 30 s timer
   # rewrote routes.conf and reloaded nginx on most runs (269 reloads in 3 h on a Mac).
@@ -211,4 +242,46 @@ class Ingress(unittest.TestCase):
    finally:
     process.terminate();process.communicate(timeout=5)
     for s in (shell,store,files):s.shutdown();s.server_close()
+ @unittest.skipUnless(pathlib.Path(NGINX).exists(),'nginx not installed')
+ def test_window_reaches_the_store_before_a_tailscale_sign_in(self):
+  # try-wizard#296: no Tailscale login, Serve empty. The real door (local-proxy.conf + what wizard-local-routes writes)
+  # sends the window's Store and Updates paths to the App Manager's listener as the Mac's local owner, with the
+  # window's own Origin and Host and the window hop; guest loopback still gets only the shell.
+  m=load_routes()
+  with tempfile.TemporaryDirectory() as td:
+   root=pathlib.Path(td);run=root/'run'
+   shell,store=serve(),serve()
+   with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+   m.OUT=run;m.SHELL_COMPOSE=[];m.shell_port=lambda:shell.server_port;m.tailscale_json=lambda *a:{}
+   m.main()
+   for name in ('routes.conf','owner.conf','shell-owner.conf','shell.conf'):
+    p=run/name;p.write_text(p.read_text().replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
+     .replace('/run/wizard-local-proxy/',f'{run}/').replace('http://127.0.0.1:7791',f'http://127.0.0.1:{store.server_port}'))
+   (root/'owner.inc').write_text(OWNER_INC.read_text().replace('/run/wizard-local-proxy/',f'{run}/'))
+   (root/'nginx.conf').write_text(CONFIG.read_text().replace('/run/wizard-local-proxy.pid',str(root/'nginx.pid')).replace('user root root;','')
+    .replace('/run/wizard-local-proxy/',f'{run}/').replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
+    .replace('127.0.0.1:8924',f'127.0.0.1:{port}').replace('127.0.0.1:8798',f'127.0.0.1:{shell.server_port}'))
+   process=subprocess.Popen([NGINX,'-p',td,'-c',str(root/'nginx.conf'),'-g','daemon off;'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+   try:
+    for _ in range(80):
+     try:
+      with socket.create_connection(('127.0.0.1',port),timeout=.1):break
+     except OSError:time.sleep(.05)
+    class UnixHTTP(http.client.HTTPConnection):
+     def connect(self):
+      self.sock=socket.socket(socket.AF_UNIX);self.sock.connect(str(run/'window.sock'))
+    def window(path,headers):
+     c=UnixHTTP('localhost',timeout=2);c.request('GET',path,headers={'Host':'127.0.0.1:48023',**headers});r=c.getresponse();out=json.loads(r.read());c.close();return out
+    for path,want in (('/wizard-os-home/store-install/_updates','/_updates'),('/wizard-os-home/store-install/_feature-switches?x=1','/_feature-switches?x=1'),
+                      ('/wizard-os-home/store-install/_disk','/_disk'),('/wizard-os-home/store-install','/')):
+     body=window(path,{'Origin':'http://127.0.0.1:48023','Tailscale-User-Login':'attacker@example.com','X-Forwarded-For':'203.0.113.9'})
+     self.assertEqual((body['port'],body['path'],body['login'],body['fwd'],body['origin'],body['host']),
+      (store.server_port,want,'owner@wizard.local','wizard-mac-window','http://127.0.0.1:48023',['127.0.0.1:48023']),path)
+    self.assertEqual(window('/wizard-os-home/store-install/_updates',{'Origin':'https://attacker.test'})['origin'],'https://attacker.test')
+    self.assertEqual(window('/files/a',{})['port'],shell.server_port)   # other Serve paths wait for Serve
+    c=http.client.HTTPConnection('127.0.0.1',port,timeout=2);c.request('GET','/wizard-os-home/store-install/_updates',headers={'Host':'127.0.0.1:48023'})
+    self.assertEqual(json.loads(c.getresponse().read())['port'],shell.server_port);c.close()   # guest loopback: shell only
+   finally:
+    process.terminate();process.communicate(timeout=5)
+    for s in (shell,store):s.shutdown();s.server_close()
 if __name__=='__main__':unittest.main()
