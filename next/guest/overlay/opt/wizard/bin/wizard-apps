@@ -24,7 +24,11 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / "wizard-app-manager"))
-from wam import cli, fresh_agent  # noqa: E402
+from wam import cli  # noqa: E402
+try:   # the October Mac App Manager; today's App Manager links the agent in its own installer (relink_fresh_agent)
+    from wam import fresh_agent  # noqa: E402
+except ImportError:
+    fresh_agent = None
 
 LATER = ["transcriber", "browser", "wizard-ai-accounts"]   # installed after first launch / on first use
 VOICE = "transcriber"
@@ -74,11 +78,17 @@ def installed(c) -> set[str]:
     return set(cli.installed_ids(c.runtipi()))
 
 
+def stock_stack() -> bool:
+    """A disk from today's WizardOS (try-wizard#266): os.sh installed the release exactly as on a Linux Wizard, with
+    no Mac Hermes image. Its default apps (voice included) stay as the release installed them."""
+    return fresh_agent is None
+
+
 def factory(hermes_image: str | None) -> None:
     c = cli.Config()
     rt = c.runtipi()
     have = installed(c)
-    for app in LATER:
+    for app in ([] if stock_stack() else LATER):
         if app in have:
             say("uninstall", app, json.dumps(cli.uninstall(c, app, force=True)))
     if hermes_image:
@@ -113,14 +123,17 @@ def factory(hermes_image: str | None) -> None:
     from wam import builder_bundle
     if builder_bundle.main(["fresh", "--restart"]) != 0:
         raise SystemExit("stock builder provisioning failed; factory is incomplete")
-    for app in LATER:   # app data left behind by the uninstall (the Whisper model lives here)
+    for app in ([] if stock_stack() else LATER):   # app data left behind by the uninstall (the Whisper model lives here)
         p = c.runtipi_root / "app-data" / cli.STORE / app
         if p.exists():
             subprocess.run(["sudo", "rm", "-rf", str(p)], check=True)
     subprocess.run(['sudo', '/opt/wizard/bin/wizard-product-configure'], check=True)
-    product = fresh_agent.main(c, 'connect')
-    if not product.get('ok'):
-        raise RuntimeError('Wizard product runtime connection failed')
+    if fresh_agent is not None:
+        product = fresh_agent.main(c, 'connect')
+        if not product.get('ok'):
+            raise RuntimeError('Wizard product runtime connection failed')
+    else:   # today's App Manager: the same link its installer makes on every fresh box
+        say("agent link", json.dumps(cli.relink_fresh_agent(c, rt))[:300])
     cli.write_registry(c, rt)
     say("prune", docker("image", "prune", "-af").stdout.strip().splitlines()[-1:])
     docker("builder", "prune", "-af")
@@ -180,6 +193,37 @@ def voice_health(data: Path) -> dict:
             return {"stage": f"starting engine ({type(e).__name__})"}
 
 
+def stock_voice_health() -> dict:
+    """Today's WizardOS voice: the release's own Transcriber app answers /health (no Mac model override)."""
+    try:
+        cid = engine_container(VOICE)
+        ip = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", cid).stdout.split()[0]
+        with urllib.request.urlopen(f"http://{ip}:8000/health", timeout=10) as r:
+            return {"status": "ok"} if r.status == 200 else {"stage": f"starting engine (HTTP {r.status})"}
+    except Exception as e:  # noqa: BLE001
+        return {"stage": f"starting engine ({type(e).__name__})"}
+
+
+def fetch_stock_voice(c) -> None:
+    urn = f"{VOICE}:{cli.STORE}"
+    if VOICE not in installed(c):
+        say("installing", VOICE)
+        write_status(state="preparing", detail="installing voice runtime")
+        cli.install(c, VOICE)
+    elif not docker("ps", "-q", "--filter", "label=com.docker.compose.service=transcriber-engine").stdout.strip():
+        c.runtipi().req("POST", f"/app-lifecycle/{urn}/start", {}, timeout=300)
+    t0 = time.time()
+    while time.time() - t0 < 3600:
+        h = stock_voice_health()
+        if h.get("status") == "ok":
+            write_status(state="ready")
+            say("voice ready")
+            return
+        write_status(state="preparing", detail=h.get("stage"))
+        time.sleep(5)
+    raise SystemExit("voice engine did not become ready")
+
+
 def fetch_voice() -> None:
     delay = 15
     while True:
@@ -187,6 +231,9 @@ def fetch_voice() -> None:
             c = cli.Config()
             write_status(state="preparing", detail="checking local voice")
             image = HERMES_IMAGE_FILE.read_text().strip() if HERMES_IMAGE_FILE.exists() else ""
+            if not image and stock_stack():
+                fetch_stock_voice(c)
+                return
             if not image:
                 raise SystemExit("no Hermes image recorded (/var/lib/wizard/hermes-image)")
             d = c.runtipi_root / "user-config" / cli.STORE / VOICE
