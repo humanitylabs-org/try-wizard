@@ -34,6 +34,10 @@ BUCKET = os.environ.get("BUCKET", "aiwizards-downloads")
 IMMUTABLE = "public, max-age=2592000, immutable"
 CHANNELS = ("os-beta", "os-dryrun")
 SUMMARY = os.environ.get("GITHUB_STEP_SUMMARY")
+# The first Mac app whose bundled guest update installs on a 0.6.0+ disk (try-wizard#295). Mac app 354 accepts the
+# disk, but its guest update rolls back there and setup never finishes, so os/ waits for this build to be public
+# even when a feed names an older minAppBuild (0.6.0 was published with 354).
+SETUP_APP_BUILD = 355
 
 
 class Refused(Exception):
@@ -216,8 +220,9 @@ def promote(public_build: int, tmp: Path) -> bool:
     if version_tuple(version) <= version_tuple(live_version):
         say(f"os/latest.json already serves {live_version} (tester disk {version}): nothing to promote.")
         return False
-    if beta["minAppBuild"] > public_build:
-        say(f"HELD: tester disk {version} needs Mac app build {beta['minAppBuild']}+, the public app is build "
+    needs = max(beta["minAppBuild"], SETUP_APP_BUILD)
+    if needs > public_build:
+        say(f"HELD: tester disk {version} needs Mac app build {needs}+, the public app is build "
             f"{public_build}. It is promoted on the first run after that build is public.")
         return False
     rows = parts_of(beta, version)

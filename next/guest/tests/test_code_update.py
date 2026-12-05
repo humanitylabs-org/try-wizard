@@ -207,6 +207,37 @@ class CodeOnlyInstall(unittest.TestCase):
         self.assertNotIn('managed_runtime_image', receipt)
         exec(host_check(), {'d': receipt})
 
+    def test_installs_on_todays_wizardos_where_the_shell_is_the_wizard_ux_app(self):
+        # try-wizard#295: the 0.6.0 Mac disk (os.sh, today's WizardOS) has no wizard-shell Service; its shell is the
+        # wizard-ux app. The update installed fine and then failed its receipt, so every fresh 0.6.0 Mac rolled back.
+        class TodayStack(Stub):
+            def check_output(self, args, **kw):
+                if args[:2] == ['docker', 'ps']:
+                    self.calls.append(list(args))
+                    return 'beef01\n' if args[-1].endswith('=wizard-ux') else '\n'
+                if args[:2] == ['docker', 'inspect']:
+                    self.calls.append(list(args))
+                    return 'sha256:' + 'b' * 64 + '\n' if args[2] == 'beef01' else 'unknown\n'
+                return super().check_output(args, **kw)
+        stub = TodayStack()
+        self.assertEqual(installer.apply(self.payload, root=self.root, run=stub.run, check_output=stub.check_output), 0)
+        receipt = self.receipt()
+        self.assertEqual(receipt['service_image'], 'sha256:' + 'b' * 64)
+        exec(host_check(), {'d': receipt})
+        # The October disk's wizard-shell Service is still asked first.
+        ps = [c[-1] for c in stub.calls if c[:2] == ['docker', 'ps']]
+        self.assertEqual(ps, ['label=com.docker.compose.service=wizard-shell', 'label=com.docker.compose.service=wizard-ux'])
+
+    def test_no_shell_container_at_all_still_gives_no_receipt(self):
+        class NoShell(Stub):
+            def check_output(self, args, **kw):
+                if args[:2] == ['docker', 'ps']:
+                    return ''
+                return super().check_output(args, **kw)
+        with self.assertRaisesRegex(SystemExit, 'Ambiguous WizardOS Service container'):
+            installer.apply(self.payload, root=self.root, run=Stub().run, check_output=NoShell().check_output)
+        self.assertFalse((self.root / 'var/lib/wizard/patches/mac-stack-v1/applied.json').exists())
+
     def test_programs_stay_executable_whatever_mode_the_payload_carries(self):
         # try-wizard#208: wizard-ux-bridge is 0644 in git before this fix and the installer copied that mode, so the
         # Mac window's bridge couldn't start after the restart that ends the update ("Connection reset by peer").
