@@ -18,9 +18,11 @@ W=${W:-$HERE/../../out/wizard-os-build}   # must be inside Docker/colima's share
 BUILD_SOURCE_SHA=${BUILD_SOURCE_SHA:-$(git -C "$HERE" rev-parse HEAD)}
 COLIMA_PROFILE=${COLIMA_PROFILE:-wb}
 OUT=$W/out; WORK=$W/work; mkdir -p "$OUT" "$WORK"
-# Pins (WizardOS release 0.2.0 + wizard-app-manager main).
-WAM_COMMIT=${WAM_COMMIT:-1eab0eb991e4031f3fd992c9745f0f9d9f4bfd7a}
-WAM_IMAGE=${WAM_IMAGE:-ghcr.io/humanitylabs-org/wizard-app-manager@sha256:8afef790d701d8bdd6728187f943c5d4de50cd09da5dc29f245f636af32c1117}
+# Pins (WizardOS release 0.2.0 + wizard-app-manager main). Set both EMPTY (WAM_COMMIT= WAM_IMAGE=) to install today's
+# WizardOS release exactly as os.sh does on a Linux box (its release pins, then it follows WizardOS updates like any
+# box): .github/workflows/os-image.yml builds the Mac disk that way (try-wizard#266). Unset keeps the old pins.
+WAM_COMMIT=${WAM_COMMIT-1eab0eb991e4031f3fd992c9745f0f9d9f4bfd7a}
+WAM_IMAGE=${WAM_IMAGE-ghcr.io/humanitylabs-org/wizard-app-manager@sha256:8afef790d701d8bdd6728187f943c5d4de50cd09da5dc29f245f636af32c1117}
 BUILD_DISK_GB=${BUILD_DISK_GB:-48}
 # Slim factory (default): voice, Browser and AI Accounts are left out of the download (voice installs itself after
 # first launch). FACTORY=full keeps every default app. HERMES_IMAGE pins the Hermes engine image (slim build).
