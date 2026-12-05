@@ -1516,8 +1516,9 @@ async def get_agent_import(_: web.Request) -> web.Response:
 
 
 # ── phone: "Use Wizard on your phone" ──────────────────────────────────────
-# The Agent Service owns phone setup (wizard-agent-service docs/phone-setup.md: /wizard/v1/setup/phone*). The front
-# door only relays it and opens the Tailscale links in the Mac's browser; it never touches Tailscale itself.
+# The Agent Service owns phone setup when it has it (wizard-agent-service docs/phone-setup.md: /wizard/v1/setup/phone*):
+# the front door relays it and opens the Tailscale links in the Mac's browser. When it has none (today's WizardOS),
+# the front door uses the Wizard's own Tailscale with the same steps (box_phone_status below, try-wizard#268).
 PHONE_STEPS = {"unavailable", "off", "signin", "https", "serving", "phone_seen"}
 # Where to get the phone app. An env link wins (TestFlight / Play testing links can go here). Without one, Android is
 # the current For everyone WizardOS Android release on GitHub (try-wizard#268): wizard-ux publishes each as
@@ -1603,11 +1604,180 @@ def _phone_view(status: int, payload: Any) -> dict[str, Any]:
     return view
 
 
-async def _phone_status() -> tuple[int, Any]:
+async def _service_phone_status() -> tuple[int, Any]:
     try:
         return await shell("GET", "/wizard/v1/setup/phone", timeout=20)
     except (aiohttp.ClientError, asyncio.TimeoutError):
         return 503, None
+
+
+def _service_has_phone(status: int, payload: Any) -> bool:
+    return status == 200 and isinstance(payload, dict) and payload.get("step") in PHONE_STEPS - {"unavailable"}
+
+
+# ── phone, on the Wizard's own Tailscale (try-wizard#268) ──────────────────
+# Today's WizardOS (the os.sh install every Mac disk since 0.6.0 carries, like every Linux box) installs Tailscale on
+# the host itself (wizard-app-manager scripts/setup-private-access.sh, wizard-os spec/PRIVATE_ACCESS.md) and the App
+# Manager publishes the shell on it (`wam links`: https://<box>.<tailnet>.ts.net:<shell port>/, owner = the tailnet
+# login). It ships no Agent Service phone helper, so /wizard/v1/setup/phone answers `unavailable` (the 0.4.0 disk's
+# older Service: 404) and Connect said "Device access isn't available". The guest's `wizard` user may run
+# `sudo -n` (etc/sudoers.d/10-wizard), so when the Service has no phone setup this page drives that same host
+# Tailscale through the same steps and payload: off → signin → https → serving. No auth key, Funnel, SSH or routes.
+TAILSCALE = os.environ.get("WIZARD_TAILSCALE", "tailscale")
+WAM = os.environ.get("WIZARD_WAM", str(Path.home() / ".wizard-os" / "bin" / "wam"))
+SHELL_PORT_CMD = os.environ.get("WIZARD_SHELL_PORT_CMD", "/opt/wizard/bin/wizard-shell-port")
+TAILSCALE_ADMIN_DNS = "https://login.tailscale.com/admin/dns"
+TAILSCALE_INSTALL = "https://tailscale.com/download"
+PHONE_OSES = {"android", "ios"}
+BOX_UP_WAIT_S = 1800        # how long one `tailscale up` waits for the owner's sign-in (as os.sh does)
+BOX_LINKS_EVERY_S = 60.0    # `wam links` (publishes the shell on the tailnet) at most this often
+_box: dict[str, Any] = {"up": None, "up_at": 0.0, "up_error": None, "links": None, "links_at": 0.0}
+
+
+def _as_root(args: list[str]) -> list[str]:
+    return args if os.geteuid() == 0 else ["sudo", "-n", *args]
+
+
+def _run_quiet(args: list[str], timeout: float) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _box_tailscale_json(*args: str) -> dict | None:
+    """`tailscale <args> --json` as root; None when Tailscale isn't on this Wizard or doesn't answer."""
+    p = _run_quiet(_as_root([TAILSCALE, *args, "--json"]), 15)
+    if p is None or p.returncode != 0:
+        return None
+    try:
+        data = json.loads(p.stdout or "{}")
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _shell_port() -> int:
+    p = _run_quiet([SHELL_PORT_CMD], 5)
+    out = (p.stdout or "").strip() if p is not None and p.returncode == 0 else ""
+    return int(out) if out.isdigit() and 0 < int(out) < 65536 else 8796
+
+
+def _box_up_running() -> bool:
+    proc = _box["up"]
+    return proc is not None and proc.poll() is None
+
+
+def _box_up_reaped() -> None:
+    """Note why a finished `tailscale up` failed (shown on the page), once."""
+    proc = _box["up"]
+    if proc is None or proc.poll() is None:
+        return
+    _box["up"] = None
+    if proc.returncode not in (0, None):
+        try:
+            text = proc.stdout.read() if proc.stdout else ""
+        except (OSError, ValueError):
+            text = ""
+        # "non-default" prefs: replay only the CLI's own preservation command (setup-private-access.sh does the same).
+        for line in (text or "").splitlines():
+            words = line.strip().split()
+            if words[:2] == ["tailscale", "up"] and "non-default" in text and not _box.get("replayed"):
+                _box["replayed"] = True
+                _box_up_start(words[2:])
+                return
+        _box["up_error"] = "helper_error"
+
+
+def _box_up_start(extra: list[str] | None = None) -> None:
+    if _box_up_running():
+        return
+    _box["up_error"] = None
+    try:
+        _box["up"] = subprocess.Popen(_as_root([TAILSCALE, "up", f"--timeout={BOX_UP_WAIT_S}s", *(extra or [])]),
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      text=True, start_new_session=True)
+        _box["up_at"] = time.monotonic()
+    except OSError:
+        _box["up"], _box["up_error"] = None, "helper_error"
+
+
+def _box_links_kick() -> None:
+    """Publish the shell on the tailnet the way every box does (`wam links`), in the background, at most once a minute."""
+    proc = _box["links"]
+    if (proc is not None and proc.poll() is None) or time.monotonic() - _box["links_at"] < BOX_LINKS_EVERY_S:
+        return
+    _box["links_at"] = time.monotonic()
+    try:
+        _box["links"] = subprocess.Popen([WAM, "links", "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        _box["links"] = None
+
+
+def _served_origin(serve: dict | None, host: str, port: int) -> str | None:
+    """https://host[:port] when Serve sends `/` on the shell's port to this box's loopback (what `wam links` sets)."""
+    web_cfg = (serve or {}).get("Web") or {}
+    handlers = ((web_cfg.get(f"{host}:{port}") or {}).get("Handlers") or {}) if isinstance(web_cfg, dict) else {}
+    root = handlers.get("/") if isinstance(handlers, dict) else None
+    proxy = str((root or {}).get("Proxy") or "") if isinstance(root, dict) else ""
+    if not re.fullmatch(r"http://(127\.0\.0\.1|localhost):\d{1,5}/?", proxy):
+        return None
+    return f"https://{host}" + ("" if port == 443 else f":{port}")
+
+
+_box_lock = threading.Lock()
+
+
+def box_phone_status(start: bool = False) -> dict[str, Any] | None:
+    """The Agent Service phone payload, from the Wizard's own Tailscale. None when Tailscale isn't installed here."""
+    with _box_lock:
+        return _box_phone_status(start)
+
+
+def _box_phone_status(start: bool) -> dict[str, Any] | None:
+    if start:
+        _box_up_start()
+    _box_up_reaped()
+    st = _box_tailscale_json("status")
+    if st is None:
+        return None
+    me = st.get("Self") or {}
+    host = str(me.get("DNSName") or "").rstrip(".")
+    phones = [{"name": str(p.get("HostName") or p.get("DNSName") or "phone").split(".")[0],
+               "os": str(p.get("OS") or ""), "online": p.get("Online") is True}
+              for p in (st.get("Peer") or {}).values()
+              if isinstance(p, dict) and str(p.get("OS") or "").lower() in PHONE_OSES]
+    payload: dict[str, Any] = {"step": "off", "auth_url": None, "https_enable_url": None, "wizard_url": None,
+                               "device_name": host.split(".")[0] or str(me.get("HostName") or "") or None,
+                               "phones": phones, "install_url": TAILSCALE_INSTALL, "error": _box["up_error"]}
+    state = st.get("BackendState")
+    if state == "Running":
+        _box["up_error"] = payload["error"] = None
+        tailnet = st.get("CurrentTailnet") or {}
+        if tailnet.get("MagicDNSEnabled") is False or not st.get("CertDomains") or not host:
+            payload.update(step="https", https_enable_url=TAILSCALE_ADMIN_DNS)
+            return payload
+        origin = _served_origin(_box_tailscale_json("serve", "status"), host, _shell_port())
+        if origin:
+            payload.update(step="serving", wizard_url=origin + "/")
+        else:
+            _box_links_kick()   # signed in and HTTPS on: the shell is being published ("Setting up the secure address")
+            payload["step"] = "https"
+        return payload
+    auth = st.get("AuthURL")
+    if auth or state == "NeedsMachineAuth" or _box_up_running():
+        payload.update(step="signin", auth_url=auth or None)
+    return payload
+
+
+async def _phone_status() -> tuple[int, Any]:
+    """The Agent Service's phone setup when it has one, else the Wizard's own Tailscale (try-wizard#268)."""
+    status, payload = await _service_phone_status()
+    if _service_has_phone(status, payload):
+        return status, payload
+    box = await asyncio.to_thread(box_phone_status)
+    return (200, box) if box is not None else (status, payload)
 
 
 async def get_phone(_: web.Request) -> web.Response:
@@ -1616,12 +1786,17 @@ async def get_phone(_: web.Request) -> web.Response:
 
 
 async def post_phone_start(_: web.Request) -> web.Response:
-    try:
-        # A same-origin write as Wizard UX itself makes it (the Setup API refuses cross-origin writes).
-        status, payload = await shell("POST", "/wizard/v1/setup/phone/start", {}, timeout=30,
-                                      headers={"Origin": PUBLIC_UX_ORIGIN})
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        status, payload = 503, None
+    status, payload = await _service_phone_status()
+    if _service_has_phone(status, payload):
+        try:
+            # A same-origin write as Wizard UX itself makes it (the Setup API refuses cross-origin writes).
+            status, payload = await shell("POST", "/wizard/v1/setup/phone/start", {}, timeout=30,
+                                          headers={"Origin": PUBLIC_UX_ORIGIN})
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            status, payload = 503, None
+    else:
+        box = await asyncio.to_thread(box_phone_status, True)
+        status, payload = (200, box) if box is not None else (status, payload)
     return web.json_response({**_phone_view(status, payload), **await phone_apps()})
 
 

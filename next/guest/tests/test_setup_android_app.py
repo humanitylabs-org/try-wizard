@@ -45,6 +45,8 @@ class AndroidApp(unittest.TestCase):
             patch.object(server, "PHONE_APPS", {"ios": "", "android": ""}),
             patch.object(server, "_android_release", {"at": 0.0, "app": None}),
             patch.object(server, "open_on_mac", side_effect=lambda url: self.opened.append(url) or True),
+            # No Tailscale on this Wizard (test_setup_phone_tailscale.py covers the Wizard's own Tailscale).
+            patch.object(server, "box_phone_status", lambda start=False: None),
         ]
         for p in self.patches:
             p.start()
