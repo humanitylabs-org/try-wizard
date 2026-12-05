@@ -33,6 +33,10 @@ ZRAM = 'etc/systemd/system/wizard-zram.service'
 LOCAL_ROUTES_PATH = 'etc/systemd/system/wizard-local-routes.path'
 WINDOW_DOOR = ('opt/wizard/local-proxy.conf', 'opt/wizard/local-proxy-owner.inc', 'opt/wizard/bin/wizard-local-routes')
 HERMES_DATA = 'home/wizard/runtipi/app-data/wizardapps/hermes-agent/data'
+# The Wizard shell's container, named in the receipt: the October Mac disk (0.4.0) runs one `wizard-shell` Service;
+# today's WizardOS (the 0.6.0+ Mac disks, os.sh) runs the Wizard UX shell as its own `wizard-ux` app. Looking only
+# for wizard-shell rolled every update back on a 0.6.0 disk after it had installed fine (try-wizard#295).
+SHELL_SERVICES = ('wizard-shell', 'wizard-ux')
 # The agent runtime (User=wizard) writes each new agent's app into the store folder, which is root's on every Mac disk
 # (try-wizard#254). The drop-in opens it to the wizard group whenever the runtime starts; the update opens it now too,
 # without restarting the runtime (it holds this update's maintenance lease).
@@ -202,7 +206,12 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
         run(['systemctl', 'start', 'wizard-local-routes.path'], check=True)
     run(['systemctl', 'is-active', '--quiet', 'wizard-local-proxy', 'wizard-setup'], check=True)
 
-    service_cid = check_output(['docker', 'ps', '-q', '--filter', 'label=com.docker.compose.service=wizard-shell'], text=True).strip()
+    service_cid = ''
+    for service in SHELL_SERVICES:
+        service_cid = check_output(['docker', 'ps', '-q', '--filter', 'label=com.docker.compose.service=' + service],
+                                   text=True).strip()
+        if service_cid:
+            break
     if not service_cid or '\n' in service_cid:
         raise SystemExit('Ambiguous WizardOS Service container')
     service_image = check_output(['docker', 'inspect', service_cid, '--format', '{{.Image}}'], text=True).strip()

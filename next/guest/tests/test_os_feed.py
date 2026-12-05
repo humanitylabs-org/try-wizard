@@ -167,10 +167,23 @@ class OSFeed(unittest.TestCase):
         self.assertEqual((self.bucket / 'os/latest.json').read_bytes(), self.live)
         self.assertIn('promoted=false', (self.dir / 'output').read_text())
 
+    def test_promotion_waits_for_the_app_whose_guest_update_installs_on_the_disk(self):
+        # try-wizard#295: 0.6.0 was published with minAppBuild 354, but app 354's bundled guest update rolls back on
+        # that disk and setup never finishes. os/ waits for build 355 whatever the feed says.
+        self.assertEqual(self.run_feed('publish', str(self.feed(min_app=354))).returncode, 0)
+        r = self.run_feed('promote', '--public-build', '354')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('HELD: tester disk 0.6.0 needs Mac app build 355+', r.stdout)
+        self.assertEqual((self.bucket / 'os/latest.json').read_bytes(), self.live)
+        r = self.run_feed('promote', '--public-build', '355')
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertNotIn('HELD', r.stdout)
+        self.assertEqual(json.loads((self.bucket / 'os/latest.json').read_text())['version'], '0.6.0')
+
     def test_promotion_copies_the_disk_keeps_a_rollback_and_switches_the_feed_last(self):
         d = self.feed()
         self.assertEqual(self.run_feed('publish', str(d)).returncode, 0)
-        r = self.run_feed('promote', '--public-build', '354')
+        r = self.run_feed('promote', '--public-build', '355')
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         for name in ('wizard-os-0.6.0.tar.xz.part00', 'wizard-os-0.6.0.tar.xz.part01'):
             self.assertEqual((self.bucket / 'os/0.6.0' / name).read_bytes(), (d / name).read_bytes())
