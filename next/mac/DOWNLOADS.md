@@ -15,6 +15,8 @@ Wizard's Mac app, its in-app updates and the WizardOS image are served publicly 
 | `mac/<build>/Wizard-<version>.dmg` | First-install DMG (the landing page links the newest) | cached at the edge |
 | `os/latest.json` | WizardOS feed the app reads on first install (`Store.osFeedURL`) | never cached at the edge |
 | `os/<version>/wizard-os-<version>.tar.xz.partNN` | WizardOS image in parts, URLs relative to `latest.json`'s folder or absolute | cached at the edge |
+| `os-beta/latest.json`, `os-beta/<version>/…` | Tester WizardOS disk (`.github/workflows/os-image.yml`), promoted to `os/` by its release train | feed never cached |
+| `os/rollback/latest-before-<version>.json` | The `os/latest.json` a promotion replaced: put it back as `os/latest.json` to undo | never cached |
 | `index.html` | Plain landing page the app opens when the feed is unreachable | never cached at the edge |
 
 Rules: versioned paths are immutable (never overwrite a published file; publish a new version path). Only
@@ -73,6 +75,20 @@ rebuild and no new signature: the public feed points at the very archive testers
 finally marks the GitHub release latest. To stop a tester build reaching everyone, open (or label) any org issue
 `release-blocker`.
 The temporary R2 credentials in `mac-publish` must include the `mac-beta/` prefix.
+
+### The WizardOS disk (try-wizard#266)
+
+Every new Mac downloads its disk from `os/latest.json`. `.github/workflows/os-image.yml` builds it from today's WizardOS
+(Run workflow on main with a new version, 0.6.0 or higher): `next/guest/build-image.sh` with empty pins on the
+self-hosted Apple Silicon runner (labels `self-hosted, macOS, ARM64, thales, try-wizard`; main only, no secrets), so
+`os.sh` installs the WizardOS release exactly as on a Linux box and the Mac's Wizard then follows WizardOS updates. The
+job refuses a disk that was not installed from a WizardOS release or still carries the October `wizard-shell:mac-mvp`
+image, installs it the way a new Mac does and boots it in a real VM (`next/guest/os-boot-test.sh`). A GitHub-hosted job
+in `mac-publish` uploads it to `os-beta/<version>/` and writes `os-beta/latest.json` last (`next/guest/os-feed.py
+publish`). Its release train (every 6 hours and after each publish, `os-feed.py promote`) copies it to `os/` and
+switches `os/latest.json` once the public Mac app accepts it (the feed's `minAppBuild`: apps before build 354 only take
+the 0.3.0/0.4.0 disks) and no `release-blocker` issue is open. The R2 credentials in `mac-publish` must cover `os/`,
+`os-beta/` and `os-dryrun/`.
 
 ### Make a Mac tester build public now (try-wizard#232)
 

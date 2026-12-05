@@ -16,6 +16,16 @@ enum WizardShared {
     static let devShellPort: UInt16 = 48000       // -> guest 9200, only when `dev-shell` exists (QA)
     static let guestDevShellPort: UInt32 = 9200
     static var devShell: Bool { FileManager.default.fileExists(atPath: supportDir.appendingPathComponent("dev-shell").path) }
+    /// The WizardOS disk stack every Runtipi-based disk names in its manifest (next/guest/build-image.sh).
+    static let runtipiStack = "wizard-os-0.2-runtipi"
+    /// True when a disk manifest's "a.b.c" version is at or above `minimum` (try-wizard#266: disks newer than 0.4.0).
+    static func diskVersion(_ version: String?, atLeast minimum: [Int]) -> Bool {
+        guard let version else { return false }
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false).compactMap { Int($0) }
+        guard parts.count == 3, version.split(separator: ".", omittingEmptySubsequences: false).count == 3,
+              parts.allSatisfy({ $0 >= 0 }) else { return false }
+        return !parts.lexicographicallyPrecedes(minimum)
+    }
     private static var validatedGuestPayload: (app: String, nonce: String, url: URL)?
     static var guestUpdatePayload: URL? {
         let journal = WizardUpdate.json(WizardUpdate.journal)
@@ -39,7 +49,8 @@ enum WizardShared {
     static var legacyBootstrapNeeded: Bool {
         guard osInstalled else { return false }
         let manifest = WizardUpdate.json(osDir.appendingPathComponent("manifest.json"))
-        if manifest["version"] as? String == "0.4.0" { return false }
+        // 0.4.0 and every newer standard-install disk (try-wizard#266) already run the current stack.
+        if diskVersion(manifest["version"] as? String, atLeast: [0, 4, 0]) { return false }
         let receipt = WizardUpdate.json(WizardUpdate.dir.appendingPathComponent("legacy-complete.json"))
         let modern = WizardUpdate.json(WizardUpdate.dir.appendingPathComponent("guest-receipt.json"))
         return !WizardDiskIdentity.completed(receipt, modern: modern, journal: WizardUpdate.json(WizardUpdate.journal),

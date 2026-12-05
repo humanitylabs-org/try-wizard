@@ -515,7 +515,7 @@ class PageOffersTinfoil(unittest.TestCase):
 
     def test_tinfoil_is_offered_unless_forced_off_and_asks_for_the_key_here(self):
         self.assertIn("const offered = on || pf.offered === true", self.html)
-        self.assertIn("$('#pfChoices').classList.toggle('hidden', !offered)", self.html)
+        self.assertIn("tinfoil.classList.toggle('hidden', !offered)", self.html)
         self.assertIn('<input id="tinfoilKey" type="password"', self.html)
         self.assertIn("dash.tinfoil.sh", self.html)
         self.assertIn("$('#sub-private').classList.toggle('show', brainKind === 'private' && tinfoilHere())", self.html)

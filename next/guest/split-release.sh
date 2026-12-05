@@ -9,6 +9,9 @@
 #   - Refuses an archive whose rootfs.img would unpack dense (free space stored as data) or whose installBytes is the
 #     full disk size: the app shows installBytes as the space Wizard takes, and the Mac writes what the archive stores.
 #
+#   - MIN_APP_BUILD=<build> adds `minAppBuild`: the first Mac app build that accepts this disk (try-wizard#266: disks
+#     above 0.4.0 need build 354+). os-feed.py promote waits until the public app is at least that build.
+#
 #   split-release.sh <wizard-os-x.tar.xz> <out dir> [part MiB, default 240] [url prefix, default relative]
 set -euo pipefail
 OS=${1:?wizard-os tar.xz}; OUT=${2:?out dir}; MIB=${3:-240}; PREFIX=${4:-}
@@ -25,9 +28,9 @@ if [ "$SIZE" -le $(( MIB * 1024 * 1024 )) ]; then
 else
   split -b "${MIB}m" -a 2 -d "$OS" "$OUT/$NAME.part"
 fi
-python3 - "$OS" "$OUT" "$NAME" "$VER" "$PREFIX" "$BACKGROUND_JSON" <<'PY'
+python3 - "$OS" "$OUT" "$NAME" "$VER" "$PREFIX" "$BACKGROUND_JSON" "${MIN_APP_BUILD:-}" <<'PY'
 import hashlib, json, os, sys, glob
-src, out, name, ver, prefix, background = sys.argv[1:]
+src, out, name, ver, prefix, background, min_app = sys.argv[1:]
 def sha(p):
     h = hashlib.sha256()
     with open(p, 'rb') as f:
@@ -61,6 +64,9 @@ if stored > install + (256 << 20):
                      "write it all; punch it into holes first (next/guest/punch-zero-holes.sh)")
 feed = {"version": ver, "sha256": whole, "bytes": os.path.getsize(src), "installBytes": manifest.get("installBytes"),
         "background": json.loads(background)}
+if min_app:
+    assert min_app.isdigit() and int(min_app) > 0, "MIN_APP_BUILD must be a Mac app build number"
+    feed["minAppBuild"] = int(min_app)
 parts = sorted(glob.glob(os.path.join(out, name + '.part*')))
 if parts:
     joined = hashlib.sha256(); rows = []

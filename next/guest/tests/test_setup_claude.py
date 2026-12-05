@@ -188,10 +188,29 @@ class SetupClaude(unittest.TestCase):
         html = (SETUP / "static/index.html").read_text()
         choices = re.search(r'<div class="choices" id="stdChoices">(.*?)</div>\s*\n', html, re.S).group(1)
         kinds = re.findall(r'data-kind="(\w+)"', choices)
-        self.assertEqual(kinds, ["claude", "chatgpt", "apikey"])
+        # try-wizard#273: Claude leads alone and is recommended; the others follow, smaller.
+        self.assertEqual(kinds, ["claude"])
         self.assertIn("Sign in with Claude", choices)
+        self.assertIn('<span class="tag">Recommended</span>', choices)
+        more = re.search(r'<div class="choices more" id="moreChoices">(.*?)</div>\s*\n\s*</div>', html, re.S).group(1)
+        self.assertEqual(re.findall(r'data-kind="(\w+)"', more), ["chatgpt", "apikey"])
+        self.assertNotIn("Recommended", more)
         for path in ("/api/brain/claude/start", "/api/brain/claude/open", "'/api/brain/claude'"):
             self.assertIn(path, html)
+
+    def test_brain_step_masks_the_code_and_scrolls_to_connect(self):
+        # try-wizard#273: the pasted code is masked, Return submits it, and a step taller than the window scrolls
+        # (the body used to hide its overflow, cutting off Connect on a 13-inch MacBook Air).
+        html = (SETUP / "static/index.html").read_text()
+        self.assertIn('<input id="claudeCode" type="password"', html)
+        self.assertIn("$('#claudeCode').addEventListener('keydown', (e) => { if (e.key === 'Enter'", html)
+        body = re.search(r"\n  body \{([^}]*)\}", html).group(1)
+        self.assertIn("overflow-y: auto", body)
+        self.assertNotIn("overflow: hidden", body)
+        self.assertIn("margin: auto", re.search(r"\n  \.card \{([^}]*)\}", html).group(1))
+        # Private first on: Tinfoil goes back to lead alone, with its tag; otherwise it heads the smaller list.
+        self.assertIn(";(on ? $('#pfChoices') : $('#moreChoices')).prepend(tinfoil)", html)
+        self.assertIn("$('#pfTag').classList.toggle('hidden', !on)", html)
 
 
 class TokenEndpoint(http.server.BaseHTTPRequestHandler):

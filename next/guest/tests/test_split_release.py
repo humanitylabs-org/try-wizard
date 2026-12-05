@@ -53,6 +53,18 @@ class SplitReleaseRefusesDenseRootfs(unittest.TestCase):
         self.assertIn('FEED_OK', r.stdout)
         self.assertEqual(json.loads((self.dir / 'out/latest.json').read_text())['installBytes'], MIB + 8192)
 
+    def test_min_app_build_names_the_first_mac_app_that_accepts_the_disk(self):
+        # try-wizard#266: disks above 0.4.0 need Mac app build 354+; os-feed.py promote waits for it.
+        archive = self.pack(rootfs_written_zeros=False, install_bytes=MIB + 8192)
+        r = self.split(archive)
+        self.assertNotIn('minAppBuild', json.loads((self.dir / 'out/latest.json').read_text()))
+        r = subprocess.run(['bash', str(SPLIT), str(archive), str(self.dir / 'out'), '240', '9.9.9/'],
+                           capture_output=True, text=True, env={**os.environ, 'MIN_APP_BUILD': '354'})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        feed = json.loads((self.dir / 'out/latest.json').read_text())
+        self.assertEqual(feed['minAppBuild'], 354)
+        self.assertEqual(feed['url'], '9.9.9/wizard-os-9.9.9.tar.xz')
+
     def test_full_disk_install_bytes_is_refused(self):
         # What the 0.4.0 feed shipped: installBytes = rootfs size + boot files.
         r = self.split(self.pack(rootfs_written_zeros=True, install_bytes=32 * MIB + 8192))
