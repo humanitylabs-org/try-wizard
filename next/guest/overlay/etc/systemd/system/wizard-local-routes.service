@@ -1,6 +1,7 @@
 [Unit]
 Description=Copy Tailscale Serve's Wizard paths into the Mac window's local ingress
 After=tailscaled.service wizard-local-proxy.service
+ConditionKernelCommandLine=!wizard.provision=1
 # Started by the 30 s timer and by wizard-local-routes.path on every App Manager publish (several writes per Store
 # install): never let systemd's start limit (5 in 10 s) fail the path unit and leave only the timer (try-wizard#248).
 StartLimitIntervalSec=0
