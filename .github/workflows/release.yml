@@ -8,6 +8,7 @@ name: Mac release
 #              exists) with the code-only guest update (next/guest/build-code-payload.py, try-wizard#123) and
 #              next/mac/tools/stage-release.py: Sparkle zip, DMG, an appcast with the archive signature left
 #              as a placeholder, and the downloads landing page.
+#  1b. notarize environment mac-sign: Developer ID sign + Apple notarization, on by itself once its secrets exist.
 #  2. sign     environment mac-sign (main only), secret SPARKLE_ED_PRIVATE_KEY. Runs only pinned download/upload-artifact
 #              and Sparkle's sign_update from the checksum-pinned release below. No checkout, no project code.
 #  3. publish  environment mac-publish (main only), secrets R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_SESSION_TOKEN and
@@ -255,10 +256,160 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  sign:
-    name: Sign the appcast (mac-sign)
+  notarize:
+    # Apple Developer ID signing + notarization (wizard-os#680). Switches itself on once these secrets are loaded in
+    # environment mac-sign: MACOS_CERT_P12 (base64 Developer ID Application .p12), MACOS_CERT_PASSWORD,
+    # APPLE_NOTARY_KEY (base64 App Store Connect API .p8), APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER.
+    # Until then it passes the ad-hoc stage through unchanged. Like sign: no checkout, no project code; it only
+    # re-signs the staged bundles inside-out, notarizes and staples them, rebuilds the zip and DMG from those bytes and
+    # rewrites their sizes and SHA-256 in the staged appcast template, release-stage.json and landing page.
+    name: Developer ID sign and notarize (mac-sign)
     needs: build
     if: needs.build.outputs.mode == 'release' || needs.build.outputs.mode == 'dry-run'
+    runs-on: macos-15
+    environment: mac-sign
+    timeout-minutes: 60
+    outputs:
+      notarized: ${{ steps.go.outputs.notarized }}
+    steps:
+      - name: Are the Apple keys loaded?
+        id: go
+        env:
+          P12: ${{ secrets.MACOS_CERT_P12 }}
+          KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+        run: |
+          if [[ -n "$P12" && -n "$KEY" ]]; then echo "notarized=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
+            echo "Apple Developer ID not loaded yet: release stays ad-hoc signed (wizard-os#680)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Download staged release
+        if: steps.go.outputs.notarized == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mac-stage
+          path: stage
+
+      - name: Download the upgrade test's staged files
+        if: steps.go.outputs.notarized == 'true' && needs.build.outputs.upgrade == 'yes'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mac-upgrade-stage
+          path: upgrade
+
+      - name: Sign with Developer ID, notarize, staple
+        if: steps.go.outputs.notarized == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          kc="$RUNNER_TEMP/notary.keychain-db"; kcpw=$(uuidgen)
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          printf '%s' "$APPLE_NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpw" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" login.keychain-db
+          rm -f "$RUNNER_TEMP/cert.p12"
+          ID=$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
+          [[ -n "$ID" ]] || { echo "::error::no Developer ID Application identity in MACOS_CERT_P12"; exit 1; }
+          echo "Signing as: $ID" >> "$GITHUB_STEP_SUMMARY"
+          notary() { xcrun notarytool submit "$1" --key "$RUNNER_TEMP/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" \
+                       --issuer "$APPLE_NOTARY_ISSUER" --wait --timeout 40m --output-format json | tee "$RUNNER_TEMP/notary.json"
+                     python3 -c "import json,sys; s=json.load(open(sys.argv[1]))['status']; sys.exit(0 if s=='Accepted' else 1)" \
+                       "$RUNNER_TEMP/notary.json" || { echo "::error::Apple did not accept $1"; exit 1; }; }
+          sign1() { # $1 path, re-sign keeping its own entitlements (minus the ad-hoc-only library-validation opt-out)
+            local ent="$RUNNER_TEMP/ent.plist"
+            codesign -d --entitlements - --xml "$1" > "$ent" 2>/dev/null || true
+            if [[ -s "$ent" ]]; then
+              /usr/libexec/PlistBuddy -c 'Delete :com.apple.security.cs.disable-library-validation' "$ent" 2>/dev/null || true
+              codesign --force --timestamp --options runtime --sign "$ID" --keychain "$kc" --entitlements "$ent" "$1"
+            else
+              codesign --force --timestamp --options runtime --sign "$ID" --keychain "$kc" "$1"
+            fi
+          }
+          sign_app() { # $1 WizardOS.app / Wizard.app: inside-out, like build.sh
+            local app=$1 fw="$1/Contents/Frameworks/Sparkle.framework" x
+            for x in "$fw"/Versions/B/XPCServices/*.xpc "$fw"/Versions/B/Updater.app "$fw"/Versions/B/Autoupdate; do
+              [[ ! -e "$x" ]] || sign1 "$x"
+            done
+            [[ ! -e "$fw" ]] || sign1 "$fw"
+            while IFS= read -r x; do sign1 "$x"; done < <(find "$app/Contents/Library" "$app/Contents/Resources" -depth -name '*.app' 2>/dev/null)
+            while IFS= read -r x; do file -b "$x" | grep -q Mach-O && sign1 "$x"; done \
+              < <(find "$app/Contents/Resources" -type f -perm -u+x -not -path "*/GuestUpdate/*" 2>/dev/null)
+            sign1 "$app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+          }
+          repoint() { # $1 old file sha, $2 old bytes, $3 new file: rewrite both in every staged text file
+            local nsha nbytes; nsha=$(shasum -a 256 "$3" | cut -d' ' -f1); nbytes=$(stat -f %z "$3")
+            { grep -rlF -e "$1" -e "\"$2\"" stage upgrade 2>/dev/null || true; } | { grep -E '\.(json|xml|html)$' || true; } | while read -r f; do
+              sed -i '' -e "s/$1/$nsha/g" -e "s/length=\"$2\"/length=\"$nbytes\"/g" -e "s/\"bytes\": $2,/\"bytes\": $nbytes,/g" "$f"
+            done
+          }
+          rezip() { # $1 staged Sparkle zip: re-sign, notarize, staple the app inside, zip it again in place
+            local zip=$1 osha obytes w; osha=$(shasum -a 256 "$zip" | cut -d' ' -f1); obytes=$(stat -f %z "$zip")
+            w=$(mktemp -d); ditto -x -k "$zip" "$w"; local app; app=$(find "$w" -maxdepth 1 -name '*.app' -print -quit)
+            sign_app "$app"
+            if [[ "${2:-notarize}" == notarize ]]; then
+              ditto -c -k --keepParent "$app" "$RUNNER_TEMP/n.zip"; notary "$RUNNER_TEMP/n.zip"; xcrun stapler staple "$app"
+            fi
+            rm -f "$zip"; ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
+            repoint "$osha" "$obytes" "$zip"; echo "$app"
+          }
+          zip=$(find stage -maxdepth 2 -name 'Wizard-*.zip' -print -quit)
+          dmg=$(find stage -maxdepth 2 -name 'Wizard-*.dmg' -print -quit)
+          [[ -f "$zip" && -f "$dmg" ]] || { echo "::error::staged zip or DMG missing"; ls -R stage; exit 1; }
+          app=$(rezip "$zip" | tail -1)
+          # DMG: the same contents as the build's DMG, with the notarized app swapped in.
+          osha=$(shasum -a 256 "$dmg" | cut -d' ' -f1); obytes=$(stat -f %z "$dmg")
+          vol=$(hdiutil imageinfo "$dmg" | sed -n 's/^.*Volume name: //p' | head -1); src=$(mktemp -d); mnt=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$dmg" >/dev/null
+          ditto "$mnt" "$src/root"; hdiutil detach "$mnt" >/dev/null
+          inner=$(find "$src/root" -maxdepth 1 -name '*.app' -print -quit)
+          rm -rf "$inner"; ditto "$app" "$inner"
+          rm -f "$dmg"; hdiutil create -quiet -volname "${vol:-WizardOS}" -srcfolder "$src/root" -format UDZO -ov "$dmg"
+          codesign --force --timestamp --sign "$ID" --keychain "$kc" "$dmg"
+          notary "$dmg"; xcrun stapler staple "$dmg"
+          repoint "$osha" "$obytes" "$dmg"
+          spctl -a -vv -t open --context context:primary-signature "$dmg"
+          # The upgrade test's test-only candidate + 1 has to carry the same Team ID (Sparkle checks it); signed, not notarized.
+          if [[ -d upgrade/plus-one ]]; then
+            for z in upgrade/plus-one/Wizard-*.zip; do rezip "$z" sign-only >/dev/null; done
+          fi
+          echo "Developer ID signed, notarized and stapled: app, update zip and DMG" >> "$GITHUB_STEP_SUMMARY"
+          security delete-keychain "$kc"; rm -f "$RUNNER_TEMP/notary.p8"
+
+      - name: Replace the staged release with the notarized one
+        if: steps.go.outputs.notarized == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac-stage
+          path: stage/
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Replace the upgrade test's staged files
+        if: steps.go.outputs.notarized == 'true' && needs.build.outputs.upgrade == 'yes'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac-upgrade-stage
+          path: upgrade/
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign the appcast (mac-sign)
+    needs: [build, notarize]
+    if: needs.notarize.result == 'success' && (needs.build.outputs.mode == 'release' || needs.build.outputs.mode == 'dry-run')
     runs-on: macos-15
     environment: mac-sign
     timeout-minutes: 20
@@ -430,10 +581,11 @@ jobs:
 
   launch-test:
     name: Launch test on ${{ matrix.os }} (fresh Mac, DMG install, 60s)
-    needs: build
+    needs: [build, notarize]
     # Every run that built something, pull requests included, and a dmg_url run (build skipped on purpose).
+    # After notarize when it runs (release / dry run), so the DMG under test is the one that gets published.
     if: >-
-      !cancelled() && (needs.build.result == 'success'
+      !cancelled() && needs.notarize.result != 'failure' && (needs.build.result == 'success'
       || (github.event_name == 'workflow_dispatch' && inputs.dmg_url != '' && needs.build.result == 'skipped'))
     # try-wizard#250: also on the newest macOS image GitHub offers (xcode-27 runs macOS 27); publish needs every leg.
     strategy:
