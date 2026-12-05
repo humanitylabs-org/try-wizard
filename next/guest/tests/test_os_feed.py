@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -238,6 +239,77 @@ class BootTest(unittest.TestCase):
         # Only the test boots with the console journal: the disk's own command line (what the app boots) stays quiet.
         build = (GUEST / 'build-image.sh').read_text()
         self.assertNotIn('forward_to_console', build)
+
+
+# A stand-in VM for os-boot-test.sh: serves the front door with 200 and the window's door the way local-proxy.conf
+# does: 421 for any Host but the Mac window's, the Wizard shell page for 127.0.0.1:48023 (or 421 for every Host
+# when DOOR_SHELL=none: nginx up, nothing behind it).
+FAKE_VMRUN = r'''#!/usr/bin/env python3
+import http.server, os, sys, threading
+args = sys.argv[1:]
+bridges = [args[i + 1] for i, a in enumerate(args) if a == '--bridge']
+console = args[args.index('--console') + 1]
+open(console, 'w').write('[    1.000000] systemd[1]: Started stand-in.\n')
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        guest = self.server.guest
+        if guest == '8930' or (os.environ.get('DOOR_SHELL') != 'none' and self.headers.get('Host') == '127.0.0.1:48023'):
+            body = b'<html><head><title>Wizard</title></head></html>'
+            self.send_response(200)
+        else:
+            body = b'misdirected'
+            self.send_response(421)
+        self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+for b in bridges:
+    host, guest = b.split(':')
+    s = http.server.ThreadingHTTPServer(('127.0.0.1', int(host)), H)
+    s.guest = guest
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+threading.Event().wait()
+'''
+
+
+class BootTestRun(unittest.TestCase):
+    """Runs the real os-boot-test.sh against a stand-in VM (try-wizard#266: the first 0.6.0 disk passed its boot test
+    on a 421 from the window's door, which says only that nginx is up, not that the Wizard shell answers)."""
+
+    def run_boot_test(self, door_shell):
+        tmp = Path(tempfile.mkdtemp(prefix='boot-test-266-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = tmp / 'src'; (src / 'boot').mkdir(parents=True)
+        files = {'rootfs.img': b'\0' * 4096, 'boot/vmlinux': b'kernel', 'boot/initrd': b'initrd'}
+        for rel, data in files.items():
+            (src / rel).write_bytes(data)
+        (src / 'manifest.json').write_text(json.dumps({
+            'version': '0.6.0', 'stack': 'wizard-os-0.2-runtipi', 'cmdline': 'console=hvc0 root=/dev/vda rw',
+            'files': {rel: hashlib.sha256(data).hexdigest() for rel, data in files.items()},
+            'provision': {'wizardos_release': '0.3.615'}, 'memoryMiB': 512}))
+        archive = tmp / 'wizard-os-0.6.0.tar.xz'
+        subprocess.run(f'tar -cf - -C "{src}" . | xz -0 > "{archive}"', shell=True, check=True)
+        vmrun = tmp / 'vmrun'; vmrun.write_text(FAKE_VMRUN); vmrun.chmod(0o755)
+        ports = []
+        for _ in range(2):
+            with socket.socket() as s:
+                s.bind(('127.0.0.1', 0)); ports.append(s.getsockname()[1])
+        env = dict(os.environ, BOOT_VMRUN=str(vmrun), BOOT_SETUP_PORT=str(ports[0]), BOOT_UX_PORT=str(ports[1]),
+                   BOOT_WAIT='15', BOOT_WAIT_MAX='15', BOOT_DISK_DIR=str(tmp / 'disk'), DOOR_SHELL=door_shell)
+        r = subprocess.run(['bash', str(GUEST / 'os-boot-test.sh'), str(archive), str(tmp / 'work')], env=env,
+                           capture_output=True, text=True, timeout=120)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_passes_when_the_window_gets_the_wizard_shell(self):
+        rc, out = self.run_boot_test('up')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('Wizard shell HTTP 200', out)
+        self.assertIn('title: Wizard', out)
+        self.assertIn('BOOT_OK', out)
+
+    def test_fails_when_the_door_only_answers_421(self):
+        rc, out = self.run_boot_test('none')
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn('Wizard shell HTTP 421', out)
+        self.assertNotIn('BOOT_OK', out)
 
 
 if __name__ == '__main__':
