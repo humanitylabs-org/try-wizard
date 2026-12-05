@@ -7,7 +7,8 @@
 #   2. check manifest.json like OSInstaller.verifyManifest: version 0.6.0+, the Runtipi stack, every file's SHA-256
 #   3. disk.img grown to 64 GB sparse like OSInstaller.finish, then boot it in a real VM (mac/tools/vmrun) with the
 #      manifest's command line plus the Host's DNS servers, the setup and Wizard ports bridged over vsock like the Host
-#   4. pass when the front door (guest 8930) answers 200 and the Wizard shell port (guest 8923) answers, within
+#   4. pass when the front door (guest 8930) answers 200 and the Wizard shell answers (2xx/3xx) through the window's
+#      door (guest 8923) when asked with the Mac window's Host (127.0.0.1:48023), within
 #      BOOT_WAIT seconds (default 1500); the console log is kept as <work dir>/boot-console.log either way.
 #   5. on a fail it keeps watching up to BOOT_WAIT_MAX seconds (default 3600) to measure when the doors do open, and
 #      prints what the boot spent its time on: the test boots with journald forwarded to the console (timestamps for
@@ -22,7 +23,9 @@
 set -euo pipefail
 ARCHIVE=${1:?wizard-os tar.xz}; W=${2:?work dir}
 HERE="$(cd "$(dirname "$0")" && pwd)"
-VMRUN=$HERE/../mac/tools/vmrun
+VMRUN=${BOOT_VMRUN:-$HERE/../mac/tools/vmrun}
+# The Mac window's own address (wizard-env WIZARD_PUBLIC_UX_ORIGIN): the window door serves only this Host.
+WINDOW_HOST=127.0.0.1:48023
 SETUP_PORT=${BOOT_SETUP_PORT:-48730}; UX_PORT=${BOOT_UX_PORT:-48723}; WAIT=${BOOT_WAIT:-1500}
 WAIT_MAX=${BOOT_WAIT_MAX:-3600}; (( WAIT_MAX >= WAIT )) || WAIT_MAX=$WAIT
 mkdir -p "$W"
@@ -82,12 +85,15 @@ s=$(date +%s); setup=000; ux=000; up=""; first_setup=""
 while (( $(date +%s) - s < WAIT_MAX )); do
   kill -0 $VM 2>/dev/null || { echo "the VM stopped early:"; tail -20 "$W/vmrun.log"; tail -40 "$W/boot-console.log"; exit 1; }
   setup=$(curl -s -o "$W/front-door.html" -w '%{http_code}' --max-time 10 "http://127.0.0.1:$SETUP_PORT/" || true)
-  ux=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:$UX_PORT/" || true)
+  # Ask the way the Mac window does: its Host is 127.0.0.1:48023, and the door answers any other Host with 421, which
+  # proves only that nginx is up, not that the Wizard shell answers behind it (the first 0.6.0 disk passed on a 421).
+  ux=$(curl -s -o "$W/window.html" -w '%{http_code}' --max-time 10 -H "Host: $WINDOW_HOST" "http://127.0.0.1:$UX_PORT/" || true)
   [[ -z "$first_setup" && "$setup" == 200 ]] && first_setup=$(( $(date +%s) - s ))
-  [[ "$setup" == 200 && "$ux" =~ ^[1-4][0-9][0-9]$ ]] && { up=$(( $(date +%s) - s )); break; }
+  [[ "$setup" == 200 && "$ux" =~ ^[23][0-9][0-9]$ ]] && { up=$(( $(date +%s) - s )); break; }
   sleep 10
 done
 echo "front door HTTP $setup (first 200 after ${first_setup:-never}s), Wizard shell HTTP $ux after $(( $(date +%s) - s ))s"
+echo "window page: $(wc -c < "$W/window.html" 2>/dev/null || echo 0) bytes, title: $(grep -o '<title>[^<]*' "$W/window.html" 2>/dev/null | head -1 | cut -c8- || true)"
 if [[ -n "$up" ]] && (( up <= WAIT )); then echo BOOT_OK; exit 0; fi
 # What the boot waited on: every unit start/finish with its boot time (journald on the console, see CMDLINE).
 echo "== units by boot time (seconds):"
