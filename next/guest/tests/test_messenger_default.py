@@ -32,11 +32,11 @@ class Box:
         (self.td / 'setup.json').write_text(json.dumps({'done': True}) if setup_done else '{}')
         self.fresh = FreshApps(record)
 
-    def install(self, c, ref):
+    def install(self, ref):
         self.calls.append(ref)
         if self.fail:
             self.fail -= 1
-            raise SystemExit('App Index not reachable')
+            raise RuntimeError('App Index not reachable')
         self.have.add('messenger')
 
     def run(self):
@@ -46,7 +46,7 @@ class Box:
                 patch.object(apps, 'MESSENGER_STATUS', self.td / 'messenger.json'), \
                 patch.object(apps, 'SETUP_STATE', self.td / 'setup.json'), \
                 patch.object(cli, 'Config', return_value=config, create=True), \
-                patch.object(cli, 'install', side_effect=self.install, create=True), \
+                patch.object(apps, 'wam_install', side_effect=self.install), \
                 patch.object(apps, 'installed', side_effect=lambda c: set(self.have)), \
                 patch.object(apps.time, 'sleep'):
             return apps.fetch_messenger()
@@ -97,6 +97,18 @@ class MessengerOnANewMac(unittest.TestCase):
             box = Box(td, record=None)
             self.assertEqual(box.run()['state'], 'done')
             self.assertIsNone(box.fresh.doc)
+
+
+class WamInstall(unittest.TestCase):
+    def test_runs_the_owners_wam_install_and_raises_on_failure(self):
+        seen = []
+        ok = types.SimpleNamespace(returncode=0, stdout='{}', stderr='')
+        with patch.object(apps.subprocess, 'run', side_effect=lambda a, **k: seen.append(a) or ok):
+            apps.wam_install('humanitylabs-org/wizard-messenger')
+        self.assertEqual(seen, [[str(apps.WAM), 'install', 'humanitylabs-org/wizard-messenger']])
+        bad = types.SimpleNamespace(returncode=1, stdout='', stderr='index unreachable')
+        with patch.object(apps.subprocess, 'run', return_value=bad), self.assertRaisesRegex(RuntimeError, 'index unreachable'):
+            apps.wam_install('humanitylabs-org/wizard-messenger')
 
 
 class FactoryAndImage(unittest.TestCase):

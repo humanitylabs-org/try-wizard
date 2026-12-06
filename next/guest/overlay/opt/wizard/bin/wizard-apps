@@ -330,6 +330,17 @@ def remember_fresh_app(c, app: str) -> None:
         say("fresh-install record not updated:", type(e).__name__)
 
 
+WAM = Path.home() / ".local/bin/wam"
+
+
+def wam_install(ref: str) -> None:
+    """`wam install <ref>`, exactly as the owner would run it: the App Manager's own install lock, and its links and
+    apps.json afterwards, so the Mac window routes to the new app (wizard-local-routes.path)."""
+    r = subprocess.run([str(WAM), "install", ref], capture_output=True, text=True, timeout=3600)
+    if r.returncode != 0:
+        raise RuntimeError(((r.stderr or "") + (r.stdout or "")).strip()[-300:] or f"wam install exited {r.returncode}")
+
+
 def fetch_messenger(max_delay: int = 600) -> dict:
     doc = messenger_decision()
     if doc["state"] != "due":
@@ -342,7 +353,7 @@ def fetch_messenger(max_delay: int = 600) -> dict:
             if MESSENGER not in installed(c):
                 say("installing", MESSENGER, "from", MESSENGER_REPO)
                 write_json(MESSENGER_STATUS, {**doc, "detail": "installing", "updated": int(time.time())})
-                cli.install(c, MESSENGER_REPO)
+                wam_install(MESSENGER_REPO)
             if MESSENGER not in installed(c):
                 raise RuntimeError("Messenger is not listed as installed after its install")
             remember_fresh_app(c, MESSENGER)
