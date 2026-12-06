@@ -1,0 +1,32 @@
+name: Fresh Mac check
+on:
+  pull_request:
+    paths: ['.github/workflows/fresh-mac.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64, thales, try-wizard]
+    timeout-minutes: 10
+    steps:
+      - name: Read-only look at the runner
+        run: |
+          set +e
+          echo "user=$(id -un) uid=$(id -u) home=$HOME realhome=$(dscl . -read /Users/$(id -un) NFSHomeDirectory 2>/dev/null)"
+          echo "manager=$(launchctl managername)"; sw_vers; uname -m
+          echo "console user: $(stat -f %Su /dev/console)"
+          who
+          ls -la "$(eval echo ~$(id -un))/Library/Application Support/Wizard" 2>&1 | head -20
+          ls -la "$(eval echo ~$(id -un))/Applications" "$(eval echo ~$(id -un))/Applications/WizardNext" /Applications 2>&1 | grep -i -E "wizard|total|cannot" | head
+          defaults read org.humanitylabs.wizard.mvp 2>&1 | head -20
+          pgrep -fl "Wizard" | head
+          ls /Volumes/ThalesMedia/ 2>&1 | head -40
+          ls -la /Volumes/ThalesMedia/Acceptance 2>&1 | head -40
+          find /Volumes/ThalesMedia/Acceptance -maxdepth 3 \( -name '*.sh' -o -name '*.py' -o -name 'README*' -o -name 'VERDICT.md' \) 2>/dev/null | head -60
+          df -h / /Volumes/ThalesMedia | cat
+          command -v xcrun swift colima docker python3 gh jq
+          ls /Volumes/ThalesMedia/WizardCI 2>&1
+          ls /Volumes/ThalesMedia/AndroidBuilds 2>&1 | head
+          sysctl -n hw.memsize hw.ncpu
+          exit 0
