@@ -106,6 +106,14 @@ class FactoryAndImage(unittest.TestCase):
         self.assertIn('for app in PER_MAC:', text)
         self.assertIn('+ PER_MAC:', text)   # its data (keys) is removed too
 
+    def test_disk_build_asks_the_app_manager_to_leave_messenger_off(self):
+        src = (ROOT / 'overlay/opt/wizard/bin/wizard-provision').read_text()
+        runs = [l for l in src.splitlines() if ('bash /tmp/os.sh' in l or 'wizard-app-manager/install.sh' in l)
+                and not l.lstrip().startswith('#')]
+        self.assertEqual(len(runs), 2)
+        for line in runs:
+            self.assertIn('WIZARD_MESSENGER_DEFAULT=0', line)
+
     def test_unit_runs_after_first_launch_only_and_is_enabled_in_the_image(self):
         unit = (ROOT / 'overlay/etc/systemd/system/wizard-messenger.service').read_text()
         self.assertIn('ConditionKernelCommandLine=!wizard.provision=1', unit)
