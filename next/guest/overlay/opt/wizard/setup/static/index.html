@@ -156,7 +156,7 @@
 
   <!-- 2. Brain -->
   <section data-step="2" class="hidden">
-    <h1>Connect <span class="wname">its</span> brain</h1>
+    <h1>Connect <span class="wname-of">its</span> brain</h1>
     <p class="lead" id="lead2">Your Wizard thinks with a language model. Pick how it connects. You can change this later.</p>
     <!-- Tinfoil (try-wizard#227: private mode is standard, offered on every box). With the box's private-first route
          (try-wizard#134) it leads alone. On every box the owner pastes a Tinfoil API key here, and setup is done only once
@@ -279,6 +279,8 @@ function show(step) {
 
 function setName(name) {
   $$('.wname').forEach((el) => { el.textContent = name || el.textContent })
+  // "Connect bob's brain" (try-wizard#306): the name's possessive, "its" until there is a name.
+  if (name) $$('.wname-of').forEach((el) => { el.textContent = name + "'s" })
 }
 
 // 1. Name

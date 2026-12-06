@@ -47,7 +47,8 @@ class LeaseRetryWiringTests(unittest.TestCase):
         self.assertIn('static let leasePrefix = "Local maintenance deferred:"', self.rule)
         update = (MAC / 'Shared/UpdateContract.swift').read_text()
         self.assertIn('done(ok ? nil : "Local maintenance deferred:', update)
-        self.assertIn('guard let reason, reason.hasPrefix(leasePrefix), elapsed < window else { return .done }', self.rule)
+        self.assertIn('guard let reason, elapsed < window else { return .done }', self.rule)
+        self.assertIn('guard reason.hasPrefix(leasePrefix) else { return .done }', self.rule)
         activation = (MAC / 'App/WizardGuestActivation.swift').read_text()
         self.assertIn('waitApplied(nonce, Date().addingTimeInterval(950))', activation)
 
@@ -84,6 +85,24 @@ class LeaseRetryWiringTests(unittest.TestCase):
         tests = (MAC / 'Tests/LeaseRetry/LeaseRetryTests.swift').read_text()
         for name in ('testEngineStartingUpIsAskedAgainUntilGranted', 'testTerminalReallyOpenIsStillRefusedAtTheEndOfTheWindow',
                      'testWorkingAgentStaysFinalOnceTheEngineAnswers'):
+            self.assertIn(f'func {name}()', tests)
+
+    def test_standard_guest_check_waits_like_the_lease(self):
+        # try-wizard#306: a standard guest (0.6.0 disk, no lease route) answered the Host's check with "can't tell yet"
+        # and then its own boot work, and the first answer rolled the update back. Those two (and only those) wait
+        # in the same window, before the lease prefix rules.
+        settling = block(self.rule, 'static let standardSettling = [', ']')
+        admission = (MAC / 'Shared/StandardAdmission.swift').read_text()
+        unknown = re.search(r'static let unknownText = "([^"]+)"', admission).group(1)
+        self.assertIn('"Wizard couldn\'t check what is running"', settling)
+        self.assertTrue(unknown.startswith("Wizard couldn't check what is running"))
+        self.assertIn('"Wizard is working on "', settling)
+        self.assertIn('return "Wizard is working on \\(list) — updates when it finishes"', admission)
+        step = block(self.rule, 'static func step(', '\n    }')
+        self.assertLess(step.index('elapsed < window'), step.index('standardSettling.contains'))
+        self.assertLess(step.index('standardSettling.contains'), step.index('hasPrefix(leasePrefix)'))
+        tests = (MAC / 'Tests/LeaseRetry/LeaseRetryTests.swift').read_text()
+        for name in ('testStandardGuestSettlingIsAskedAgainUntilQuiet', 'testStandardGuestStillBusyOrUnreadableIsRefusedAtTheEndOfTheWindow'):
             self.assertIn(f'func {name}()', tests)
 
     def test_host_build_and_package_compile_the_rule(self):

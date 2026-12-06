@@ -1,5 +1,6 @@
 import XCTest
 @testable import WizardLeaseRetry
+@testable import WizardStandardAdmission
 
 /// try-wizard#191: a fresh Mac's bundled guest update asked for the maintenance lease seconds after the guest booted,
 /// got `runtime_control_failed` once, and rolled back for good. The refusal texts here are the guest's own
@@ -73,13 +74,44 @@ final class LeaseRetryTests: XCTestCase {
     }
 
     func testNonLeaseAnswersAreNotRetried() {
-        // The standard-install check (onMissing) and the Mac's own failures have no lease prefix.
-        for reason in ["Wizard is working on a chat reply — updates when it finishes",
-                       "Wizard couldn't check what is running on this Mac — it updates when it can",
-                       "Cannot retain local maintenance recovery token"] {
+        // The Mac's own failures have no lease prefix and say nothing about the guest settling.
+        for reason in ["Cannot retain local maintenance recovery token", "Guest migration failed; private updater.log retained"] {
             let run = Run(answers: { _ in reason })
             XCTAssertEqual(run.asks, 1, reason)
             XCTAssertEqual(run.result, .some(reason), reason)
+        }
+    }
+
+    /// try-wizard#306: the 0.6.0 disk (a standard guest, no lease route) answered the Host's check, in this order, as
+    /// it came up from the boot the app made for its guest update: the App Manager couldn't read the Agent Service
+    /// yet, then its own boot-time app-updates run, then quiet. The first answer used to roll the update back.
+    static let unknown = WizardStandardAdmission.unknownText
+    static let bootWork = WizardStandardAdmission.busyText(["App updates"])
+
+    func testStandardGuestSettlingIsAskedAgainUntilQuiet() {
+        let answers: [String?] = [Self.unknown, Self.unknown, Self.bootWork, Self.bootWork, nil]
+        let run = Run(answers: { answers[min($0, answers.count) - 1] })
+        XCTAssertEqual(run.asks, 5)
+        XCTAssertEqual(run.result, .some(nil), "quiet once the boot settled: the update goes in")
+        XCTAssertEqual(run.waits, Array(repeating: WizardLeaseRetry.interval, count: 4))
+        XCTAssertEqual(run.healthAsks, 0, "the standard check needs no engine probe")
+        XCTAssertTrue(run.logs.contains("maintenance lease granted on try 5"))
+    }
+
+    func testStandardGuestStillBusyOrUnreadableIsRefusedAtTheEndOfTheWindow() {
+        for reason in [Self.unknown, WizardStandardAdmission.busyText(["A chat reply"])] {
+            let run = Run(answers: { _ in reason })
+            XCTAssertEqual(run.result, .some(reason), reason)
+            XCTAssertEqual(run.asks, Int(WizardLeaseRetry.window / WizardLeaseRetry.interval) + 1, reason)
+            XCTAssertLessThanOrEqual(run.waits.reduce(0, +), WizardLeaseRetry.window, reason)
+        }
+    }
+
+    func testStandardTextsAreTheAdmissionsOwn() {
+        XCTAssertTrue(WizardLeaseRetry.standardSettling.contains { WizardStandardAdmission.unknownText.hasPrefix($0) })
+        for names in [["A chat reply"], ["App updates", "Hermes is working"], ["a", "b", "c", "d"]] {
+            let text = WizardStandardAdmission.busyText(names)
+            XCTAssertTrue(WizardLeaseRetry.standardSettling.contains { text.hasPrefix($0) }, text)
         }
     }
 
@@ -154,5 +186,9 @@ final class LeaseRetryTests: XCTestCase {
         XCTAssertEqual(WizardLeaseRetry.step(busy, elapsed: WizardLeaseRetry.window, engineStarting: true), .done)
         XCTAssertEqual(WizardLeaseRetry.step(Self.terminal, elapsed: 0), .retry)
         XCTAssertEqual(WizardLeaseRetry.step(Self.terminal, elapsed: WizardLeaseRetry.window), .done)
+        XCTAssertEqual(WizardLeaseRetry.step(Self.unknown, elapsed: 0), .retry)
+        XCTAssertEqual(WizardLeaseRetry.step(Self.bootWork, elapsed: 0), .retry)
+        XCTAssertEqual(WizardLeaseRetry.step(Self.unknown, elapsed: WizardLeaseRetry.window), .done)
+        XCTAssertEqual(WizardLeaseRetry.step("Cannot retain local maintenance recovery token", elapsed: 0), .done)
     }
 }
