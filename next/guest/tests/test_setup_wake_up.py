@@ -41,9 +41,10 @@ def plan_400(model):
             "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}
 
 
-NEW_ENGINE_429 = {"object": "hermes.session.chat.completion", "status": "failed", "session_id": "api_1",
+# A usage or rate limit (HTTP 429) has its own answer since try-wizard#307 (test_setup_out_of_usage.py).
+NEW_ENGINE_500 = {"object": "hermes.session.chat.completion", "status": "failed", "session_id": "api_1",
                   "message": {"role": "assistant", "content": "API call failed after 3 retries.\n\n"
-                                                              "Provider said: HTTP 429: rate limited"},
+                                                              "Provider said: HTTP 500: Internal server error"},
                   "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}
 
 
@@ -71,6 +72,7 @@ class WakeUp(unittest.TestCase):
             patch.object(server, "hermes", side_effect=self.fake_hermes),
             patch.object(server, "shell", side_effect=self.fake_shell),
             patch.object(server, "brain_exec", return_value={}),
+            patch.object(server, "engine_trouble", return_value=None),   # the engine's log: nothing (#307)
         ]
         for p in self.patches:
             p.start()
@@ -146,14 +148,14 @@ class WakeUp(unittest.TestCase):
         self.assertTrue(self.state()["verified"])
 
     def test_other_failures_stay_on_the_wake_up_step_with_the_reason(self):
-        self.reply = NEW_ENGINE_429
+        self.reply = NEW_ENGINE_500
         status, data = self.post("/api/verify")
         self.assertEqual(status, 502, data)
         self.assertFalse(data.get("brainRejected"))
         self.assertIn("didn't answer", data["error"])
         # The provider's own words go under Details, not into the sentence.
-        self.assertNotIn("HTTP 429", data["error"])
-        self.assertIn("HTTP 429", data["detail"])
+        self.assertNotIn("HTTP 500", data["error"])
+        self.assertIn("HTTP 500", data["detail"])
         self.assertFalse(data.get("planRefused"))
         self.assertFalse(self.state()["verified"])
 

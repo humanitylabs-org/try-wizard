@@ -533,6 +533,26 @@ async function verify() {
     if (err.data?.brainRejected) { brainRefused(err.message, err.data.brain); return }
     $('#orb3').className = 'orb'
     if (err.data?.detail) { $('#why3Text').textContent = err.data.detail; $('#why3').classList.remove('hidden') }
+    if (err.data?.usageLimit) {
+      // The account is out of usage (or credits) for now (try-wizard#307): no point waiting or trying again.
+      const limit = err.data.usageLimit
+      const brain = err.data.brain || state.brain
+      const until = limit.what === 'usage' ? untilWords(limit.resetAt) : ''
+      $('#h3').textContent = `${state.name || 'Your Wizard'} can't wake up yet`
+      $('#l3').textContent = limit.what === 'usage'
+        ? `${limit.who} is out of usage ${until || 'for now'}. ${limit.fix}` : err.message
+      $('#next3').textContent = brain?.kind === 'apikey' ? 'Use another key' : 'Change account'
+      $('#next3').disabled = false
+      $('#next3').onclick = () => changeAccount(brain)
+      return
+    }
+    if (err.data?.providerDown) {
+      $('#h3').textContent = `${err.data.providerDown} isn't answering`
+      $('#l3').textContent = err.message
+      $('#next3').textContent = 'Try again'; $('#next3').disabled = false
+      $('#next3').onclick = () => verify()
+      return
+    }
     if (err.data?.planRefused) {
       // Retrying can't help: the account's plan has no model to run. One way on: pick another brain.
       $('#h3').textContent = `${state.name || 'Your Wizard'} needs another brain`
@@ -552,6 +572,32 @@ async function verify() {
   }
 }
 $('#next3').addEventListener('click', () => { if (!$('#next3').onclick) show(4) })
+
+// "until 3:47 PM" (today) or "until Tue 9 Dec, 3:47 PM", in the Mac's own time; '' when the provider didn't say.
+function untilWords(iso) {
+  const when = iso ? new Date(iso) : null
+  if (!when || isNaN(when)) return ''
+  const time = when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  if (when.toDateString() === new Date().toDateString()) return `until ${time}`
+  return `until ${when.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}, ${time}`
+}
+
+// Out of usage (try-wizard#307): back to the brain step with a fresh sign-in for the same kind of account, so the
+// owner can use another one; Change brain (the other button) picks something else.
+function changeAccount(brain) {
+  show(2)
+  const kind = brain?.kind === 'chatgpt' || brain?.kind === 'apikey' ? brain.kind : 'claude'
+  const choice = $(`.choice[data-kind="${kind}"]`)
+  if (choice) choice.click()
+  if (kind === 'apikey') {
+    if (brain.provider && [...$('#provider').options].some((o) => o.value === brain.provider)) $('#provider').value = brain.provider
+    $('#key').value = ''; $('#key').focus()
+    $('#err2').textContent = 'Paste another key.'
+  } else {
+    const site = kind === 'chatgpt' ? 'chatgpt.com' : 'claude.ai'
+    $('#err2').textContent = `Sign in with another ${kind === 'chatgpt' ? 'ChatGPT' : 'Claude'} account. If ${site} signs you in to the same one, log out there first.`
+  }
+}
 
 // The provider refused the key or the sign-in (try-wizard#218): back to the brain step, with the same choice open
 // and the key box empty, so the owner pastes the right key. Never shown as the Wizard's first words.

@@ -10,6 +10,7 @@ Commands (one JSON object per output line):
   soul            stdin {"name": "..."}: write SOUL.md
   codexmodels     the ChatGPT (openai-codex) models Hermes knows, preferred first: {"models": [...]}
   usemodel        stdin {"model": "..."}: make that ChatGPT model the agent's model (the sign-in stays)
+  usage           the signed-in Claude/ChatGPT account's usage: {"known", "out", "resetAt", ...} (try-wizard#307)
 """
 import json
 import os
@@ -180,6 +181,40 @@ def usemodel():
     say({"ok": True, "provider": "openai-codex", "model": model})
 
 
+def usage():
+    """The signed-in account's usage, read with Hermes's own account-usage reader (Claude: Anthropic's OAuth usage
+    API, ChatGPT: the Codex usage API), try-wizard#307. `out` only when an account-wide window is used up and no paid
+    extra usage or credits could carry on; `resetAt` is when the last used-up window opens again. `known: false` when
+    the provider (or this engine) has no usage to read."""
+    from hermes_cli.config import read_raw_config
+    provider = str(((read_raw_config() or {}).get("model") or {}).get("provider") or "")
+    try:
+        from agent.account_usage import fetch_account_usage
+    except ImportError:
+        say({"provider": provider, "known": False})
+        return
+    snapshot = None
+    if provider == "anthropic":
+        # The sign-in `claude` saved. Never ask Hermes's resolver: once a turn hit the limit, its credential pool
+        # benches that token and the resolver hands back nothing, so the usage read would come back empty.
+        from hermes_cli.config import get_env_value
+        token = (get_env_value("ANTHROPIC_TOKEN") or get_env_value("CLAUDE_CODE_OAUTH_TOKEN") or "").strip()
+        snapshot = fetch_account_usage(provider, api_key=token) if token else None
+    elif provider == "openai-codex":
+        snapshot = fetch_account_usage(provider)
+    windows = [w for w in (getattr(snapshot, "windows", None) or ()) if getattr(w, "scope", "account") == "account"]
+    if not snapshot or getattr(snapshot, "unavailable_reason", None) or not windows:
+        say({"provider": provider, "known": False})
+        return
+    spent = [w for w in windows if isinstance(w.used_percent, (int, float)) and w.used_percent >= 100]
+    paid = any(str(d).startswith(("Extra usage", "Credits balance")) for d in (snapshot.details or ()))
+    resets = [w.reset_at for w in spent if w.reset_at]
+    say({"provider": provider, "known": True, "out": bool(spent) and not paid,
+         "resetAt": max(resets).isoformat() if resets else None, "window": spent[0].label if spent else None,
+         "windows": [{"label": w.label, "used": w.used_percent,
+                      "resetAt": w.reset_at.isoformat() if w.reset_at else None} for w in windows]})
+
+
 def soul():
     name = " ".join(str(json.loads(sys.stdin.read() or "{}").get("name", "")).split())[:40] or "Wizard"
     from hermes_constants import get_hermes_home
@@ -207,7 +242,7 @@ def soul():
 if __name__ == "__main__":
     try:
         {"apikey": apikey, "codex": codex, "claude": claude, "soul": soul, "codexmodels": codexmodels,
-         "usemodel": usemodel}[sys.argv[1]]()
+         "usemodel": usemodel, "usage": usage}[sys.argv[1]]()
     except Exception as error:  # surfaced to the onboarding page
         say({"error": str(error) or error.__class__.__name__})
         sys.exit(1)

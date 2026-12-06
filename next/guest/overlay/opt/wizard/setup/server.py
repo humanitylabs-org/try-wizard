@@ -54,6 +54,7 @@ import threading
 import time
 import traceback
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -254,7 +255,9 @@ def write_shell_settings(name: str) -> None:
 
 
 async def restart_hermes() -> None:
+    global _stopped_turn
     await asyncio.to_thread(docker, "restart", "-t", "20", engine(), timeout=120)
+    _stopped_turn = False   # a wake-up turn setup stopped waiting for ends with the engine (try-wizard#307)
     await wait_hermes_ready(timeout=120)
 
 
@@ -1465,6 +1468,137 @@ def wake_up_failure(state: dict[str, Any], text: str, detail: Any = None) -> web
                               "detail": said or "no reply", **public_state()}, status=502)
 
 
+# ── A provider that won't answer for a while (try-wizard#307) ─────────────────
+# Hermes retries a turn its provider turned away for now (a Claude or ChatGPT plan out of usage: HTTP 429, "Retrying
+# API call in 600s"; an outage: "auto-recovery cycle") and its chat API shows nothing while it waits, so the wake-up
+# check used to sit out its whole 180 s and say "no reply in time". Setup now reads the account's usage (Hermes's own
+# reader, `hermes_brain.py usage`) as the wake-up starts, and watches the engine's log for Hermes's own failure lines,
+# and stops waiting the moment either says why.
+USAGE_BRAINS = ("claude", "chatgpt")
+WATCH_EVERY_S = 1.5
+_ENGINE_FAILED = re.compile(r"API call failed \(([^)]*)\)(.*)$")
+_ENGINE_RECOVERY = re.compile(r"Provider unavailable[^\n]*auto-recovery cycle|auto-recovery cycle \d+/\d+",
+                              re.IGNORECASE)
+_LIMIT_WORDS = re.compile(r"\bHTTP\s*429\b|rate.?limit|usage.?limit|too many requests|quota|resource.?exhausted",
+                          re.IGNORECASE)
+_CREDIT_WORDS = re.compile(r"\bHTTP\s*402\b|credit balance|out of credits|insufficient.?(?:credits|funds|balance)|"
+                           r"billing|payment required", re.IGNORECASE)
+
+
+def limit_kind(said: str, error_type: str = "") -> str | None:
+    """'usage' (a usage or rate limit) or 'credits' (out of paid credits) from the provider's words, else None."""
+    if error_type == "RateLimitError" or _LIMIT_WORDS.search(said):
+        return "usage"
+    if _CREDIT_WORDS.search(said):
+        return "credits"
+    return None
+
+
+def account_usage() -> dict[str, Any] | None:
+    """The signed-in account's usage ({known, out, resetAt, ...}), or None when it can't be read."""
+    try:
+        return brain_exec("usage", timeout=40)
+    except Exception:
+        log_failure("Reading the account's usage")
+        return None
+
+
+def engine_trouble(since: float) -> dict[str, Any] | None:
+    """Hermes's own word that its provider turned the turn away for now, from the engine's log since `since`:
+    {kind: usage|credits|unreachable, said}. A refusal Hermes doesn't retry ("not retryable") ends the turn by itself."""
+    try:
+        r = docker("logs", "--since", f"{since:.3f}", engine(), timeout=15)
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        return None
+    said = ""
+    for line in (r.stdout + "\n" + r.stderr).splitlines():
+        failed = _ENGINE_FAILED.search(line)
+        if failed and "not retryable" not in failed.group(1):
+            summary = re.search(r"summary=(.*)$", failed.group(2))
+            said = (summary.group(1) if summary else failed.group(2)).strip()[:300]
+            error_type = re.search(r"error_type=(\S+)", failed.group(2))
+            kind = limit_kind(said, error_type.group(1) if error_type else "")
+            if kind:
+                return {"kind": kind, "said": said}
+        elif _ENGINE_RECOVERY.search(line):
+            error = re.search(r"\berror=(.*)$", line)
+            return {"kind": "unreachable", "said": said or (error.group(1).strip()[:300] if error else "")}
+    return None
+
+
+async def provider_trouble(since: float) -> dict[str, Any]:
+    """Waits until the provider is known to be out of usage or unreachable (never returns otherwise)."""
+    brain = load_state().get("brain") or {}
+    usage_read = (asyncio.ensure_future(asyncio.to_thread(account_usage))
+                  if isinstance(brain, dict) and brain.get("kind") in USAGE_BRAINS else None)
+    while True:
+        if usage_read and usage_read.done():
+            usage = usage_read.result()
+            if isinstance(usage, dict) and usage.get("out"):
+                return {"kind": "usage", "said": "", "usage": usage}
+        seen = await asyncio.to_thread(engine_trouble, since)
+        if seen:
+            if seen["kind"] == "usage" and usage_read:
+                # When the usage API says when it opens again, the owner gets that time.
+                try:
+                    seen["usage"] = await asyncio.wait_for(asyncio.shield(usage_read), 20)
+                except asyncio.TimeoutError:
+                    pass
+            return seen
+        await asyncio.sleep(WATCH_EVERY_S)
+
+
+# Hermes keeps a turn it was told to retry running after setup stops waiting (closing the request doesn't end it: it
+# retries in up to 10 minutes and holds one of the engine's 10 run slots). Every new sign-in or key restarts the engine
+# anyway, which ends it; a wake-up asked again without one (Try again) restarts the engine first.
+_stopped_turn = False
+
+
+_BRAIN_WHO = {"claude": ("This Claude account", "Claude"), "chatgpt": ("This ChatGPT account", "ChatGPT")}
+_KEY_WHO = {"anthropic": ("This Anthropic key", "Anthropic"), "openrouter": ("This OpenRouter key", "OpenRouter")}
+
+
+def _reset_words(reset_at: Any) -> str:
+    """' until 11:47 UTC' (the page shows it in the Mac's own time), or '' when the provider didn't say."""
+    try:
+        when = datetime.fromisoformat(str(reset_at).replace("Z", "+00:00")).astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return ""
+    day = "" if when.date() == datetime.now(timezone.utc).date() else when.strftime("%a %d %b ")
+    return f" until {day}{when.strftime('%H:%M')} UTC"
+
+
+def provider_stop(state: dict[str, Any], trouble: dict[str, Any]) -> web.Response:
+    """The wake-up stopped early: say why in plain words, with what the owner can do."""
+    brain: dict[str, Any] = state.get("brain") if isinstance(state.get("brain"), dict) else {}  # type: ignore[assignment]
+    kind = str(brain.get("kind") or "")
+    keyed = kind == "apikey"
+    who, provider = (_KEY_WHO.get(str(brain.get("provider")), ("This key", "The provider")) if keyed
+                     else _BRAIN_WHO.get(kind, ("This account", "The brain")))
+    fix = ("Use another key or choose another brain." if keyed
+           else "Sign in with another account or choose another brain.")
+    usage: dict[str, Any] = trouble["usage"] if isinstance(trouble.get("usage"), dict) else {}
+    said = str(trouble.get("said") or "")
+    if not said and usage.get("window"):
+        said = f"{usage['window']}: 100% used"
+    reset = usage.get("resetAt") if usage.get("out") or trouble["kind"] == "usage" else None
+    public = public_state()
+    if trouble["kind"] == "unreachable":
+        name = str(state.get("name") or "Your Wizard")
+        return web.json_response({
+            "error": f"{provider} isn't answering right now, so {name} can't wake up. Try again in a few minutes, "
+                     "or choose another brain.",
+            "detail": said or "no answer from the provider", "providerDown": provider, **public}, status=502)
+    if trouble["kind"] == "credits":
+        return web.json_response({
+            "error": f"{who} is out of credits. {fix}", "detail": said or "out of credits",
+            "usageLimit": {"who": who, "what": "credits", "resetAt": None, "fix": fix}, **public}, status=502)
+    return web.json_response({
+        "error": f"{who} is out of usage{_reset_words(reset)}. {fix}",
+        "detail": said or "usage limit reached",
+        "usageLimit": {"who": who, "what": "usage", "resetAt": reset, "fix": fix}, **public}, status=502)
+
+
 # The ChatGPT sign-in works but the account's plan doesn't include this model, e.g. a free account on Sol: "HTTP 400:
 # The 'gpt-6-sol' model is not supported when using Codex with a ChatGPT account." Another model on the same sign-in
 # often answers, so setup tries the next ones before giving up.
@@ -1484,6 +1618,8 @@ def plan_refused(state: dict[str, Any], said: str) -> web.Response:
 
 
 async def post_verify(_: web.Request) -> web.Response:
+    if _stopped_turn:
+        await restart_hermes()
     state = load_state()
     name = state.get("name") or "Wizard"
     save_state(verified=False)
@@ -1514,6 +1650,7 @@ async def post_verify(_: web.Request) -> web.Response:
 
 async def wake_up_once(name: str, target: tuple[str, str] | None = None) -> tuple[bool, str, Any] | web.Response:
     """One wake-up turn on a throwaway session: (answered, text, detail)."""
+    global _stopped_turn
     status, session = await hermes("POST", "/api/sessions", {"source": "wizard-setup", "title": f"Wake-up check {secrets.token_hex(3)}"},
                                    timeout=30, target=target)
     session_id = _session_id(session)
@@ -1521,20 +1658,51 @@ async def wake_up_once(name: str, target: tuple[str, str] | None = None) -> tupl
         return json_error(f"Hermes could not open a session ({status}).", 502)
     prompt = (f"Your name is {name}. This is your first moment awake. In one short, warm sentence, "
               "introduce yourself by name. No preamble.")
+    since = time.time() - 1
+    chat = asyncio.ensure_future(hermes("POST", f"/api/sessions/{session_id}/chat", {"message": prompt}, timeout=180,
+                                        target=target))
+    trouble: dict[str, Any] | None = None
+    status, reply = 504, {"error": "no reply"}
     try:
-        status, reply = await hermes("POST", f"/api/sessions/{session_id}/chat", {"message": prompt}, timeout=180,
-                                     target=target)
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as error:
-        # A first turn that takes too long (or a dropped connection) is "didn't answer", not a disk error (#254).
-        status, reply = 504, {"error": "no reply in time" if isinstance(error, asyncio.TimeoutError) else "no reply"}
+        if target is None:   # the main Hermes: its engine's log and its account's usage can be read
+            watch = asyncio.ensure_future(provider_trouble(since))
+            await asyncio.wait({chat, watch}, return_when=asyncio.FIRST_COMPLETED)
+            if not chat.done():
+                try:
+                    trouble = watch.result()
+                except Exception:   # the watch itself failed: the turn decides, as before
+                    log_failure("Watching the wake-up turn")
+            else:
+                watch.cancel()
+        if trouble is None:
+            try:
+                status, reply = await chat
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as error:
+                # A first turn that takes too long (or a dropped connection) is "didn't answer", not a disk error (#254).
+                status, reply = 504, {"error": "no reply in time" if isinstance(error, asyncio.TimeoutError) else "no reply"}
     finally:
+        if not chat.done():
+            chat.cancel()
         try:
             await hermes("DELETE", f"/api/sessions/{session_id}", timeout=15, target=target)
         except Exception:
             log_failure("Deleting the wake-up check session")
+    if trouble is not None:
+        _stopped_turn = True
+        return provider_stop(load_state(), trouble)
     text = _reply_text(reply).strip()
     if status >= 300 or not text or _turn_failed(reply):
         detail = (reply.get("error") or status) if isinstance(reply, dict) else (str(reply)[:300] or status)
+        # A limit Hermes gave up on by itself (e.g. a ChatGPT plan's "usage limit reached", which it doesn't retry)
+        # gets the same plain answer as one setup stopped waiting for.
+        said = _provider_said(text or (str(detail) if detail else ""))
+        kind = limit_kind(said) if said and not _REFUSED.search(said) else None
+        if kind:
+            state = load_state()
+            brain = state.get("brain") if isinstance(state.get("brain"), dict) else {}
+            usage = (await asyncio.to_thread(account_usage)
+                     if kind == "usage" and target is None and brain.get("kind") in USAGE_BRAINS else None)
+            return provider_stop(state, {"kind": kind, "said": said, "usage": usage})
         return False, text, detail
     return True, text, None
 
