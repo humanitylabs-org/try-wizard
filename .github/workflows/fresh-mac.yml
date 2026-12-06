@@ -12,8 +12,8 @@ name: Fresh Mac check
 #                (dmg_url). Only pull requests from branches of this repository; never a fork.
 #  2. check      the Thales runner (self-hosted, macOS, ARM64, thales, try-wizard). Runs only from main, so the steps
 #                and next/mac/tools/fresh-mac-check.sh are reviewed code; the PR's code arrives only as the built app.
-#                No checkout credentials, no environment; one secret, WIZARD_QA_ANTHROPIC_KEY (setup's brain step),
-#                passed only to the check script. Shares Archimedes' acceptance lock so two fresh-Mac runs never
+#                No checkout credentials, no environment; only the setup brain key (WIZARD_QA_ANTHROPIC_KEY, or
+#                WIZARD_QA_OPENROUTER_KEY), passed only to the check script. Shares Archimedes' acceptance lock so two fresh-Mac runs never
 #                overlap. Evidence: the fresh-mac-check-evidence artifact and Acceptance/fresh-mac-check/run-<id>/
 #                on Thales's media disk (the repository variable FRESH_MAC_MEDIA_ROOT names that disk).
 #  3. report     ubuntu-latest. Puts the verdict on the PR's head commit as the status "Fresh Mac check".
@@ -149,6 +149,7 @@ jobs:
       - name: Set up the PR's Wizard like a new Mac and check it
         env:
           WIZARD_QA_ANTHROPIC_KEY: ${{ secrets.WIZARD_QA_ANTHROPIC_KEY }}
+          WIZARD_QA_OPENROUTER_KEY: ${{ secrets.WIZARD_QA_OPENROUTER_KEY }}
           ADVISORY: ${{ vars.FRESH_MAC_ADVISORY }}
           DMG: ${{ runner.temp }}/candidate/${{ needs.candidate.outputs.dmg }}
         run: |
@@ -158,6 +159,7 @@ jobs:
           lockf -k -t 3600 "$MEDIA/AndroidBuilds/worker.lock" bash next/mac/tools/fresh-mac-check.sh "$DMG" "$EV"
           rc=$?
           cat "$EV/VERDICT.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          [[ $rc == 2 ]] && echo "::error::BLOCKED: a step could not be tried on this runner (see VERDICT.md); not a verdict on the change"
           exit $rc
 
       - name: Keep the evidence on Thales

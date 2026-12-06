@@ -11,7 +11,7 @@ GitHub-hosted runner).
 A second exception, Miguel 6 Dec 2026 (try-wizard#306, agreed with James there): fresh-mac.yml's check job sets up a
 pull request's built Wizard.app on Thales like a new Mac before the change merges. It is workflow_dispatch only (the
 runner's own job hook refuses pull_request events), gated on refs/heads/main so its steps are reviewed code, holds no
-environment, checks out without credentials and passes one secret, the setup brain key, to the check script only.
+environment, checks out without credentials and passes only the setup brain key to the check script.
 The PR's code reaches Thales only as the app built on GitHub's Mac runners, and only for branches of this repository."""
 import re
 import unittest
@@ -78,7 +78,7 @@ class NoSelfHostedRunners(unittest.TestCase):
         self.assertNotIn('environment:', check)
         self.assertNotIn('github.token', check)
         self.assertIn('persist-credentials: false', check)
-        self.assertEqual(re.findall(r'secrets\.([A-Z0-9_]+)', check), ['WIZARD_QA_ANTHROPIC_KEY'])
+        self.assertEqual(re.findall(r'secrets\.([A-Z0-9_]+)', check), ['WIZARD_QA_ANTHROPIC_KEY', 'WIZARD_QA_OPENROUTER_KEY'])
         # Only branches of this repository, never a fork.
         self.assertIn('head.repo.full_name', all_jobs['candidate'])
 

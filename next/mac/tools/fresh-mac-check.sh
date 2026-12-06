@@ -6,9 +6,10 @@
 #
 #   fresh-mac-check.sh <Wizard-x.dmg> <evidence dir>
 #
-# Env: FEED_URL (default os-beta/latest.json: the disk a fresh Mac gets with a tester app), WIZARD_QA_ANTHROPIC_KEY
-# (setup's brain step; read from the env, never argv), STORE_APP (default wizard-notes), QA_TIMEOUT (seconds for the
-# disk download + first boot, default 2400), ADVISORY (comma list of step ids that are reported but do not fail).
+# Env: FEED_URL (default os-beta/latest.json: the disk a fresh Mac gets with a tester app), WIZARD_QA_ANTHROPIC_KEY or
+# WIZARD_QA_OPENROUTER_KEY (setup's brain step, "Use an API key"; read from the env, never argv), STORE_APP (default
+# wizard-notes), QA_TIMEOUT (seconds for the disk download + first boot, default 2400), ADVISORY (comma list of step ids
+# that are reported but do not fail).
 #
 # Steps (ids are what VERDICT.md, results.json and the Builder read):
 #   install    DMG installs, codesign --verify --deep --strict passes
@@ -21,7 +22,8 @@
 #   store      the window's App Store lists apps from the App Index
 #   install-app one Store app installs (App Manager, as the Store's Get does) and shows as installed in the window
 #   messenger  Messenger is installed on the fresh Wizard
-# Exit 0 when every non-advisory step passed, 1 otherwise. Never prints the key.
+# Exit 0 PASS: every non-advisory step passed. 1 FAIL: a step failed. 2 BLOCKED: nothing failed, but a step could not be
+# tried for a reason outside the change (no brain key on this runner). Never prints the key.
 set -u
 DMG=${1:?usage: fresh-mac-check.sh <dmg> <evidence dir>}; EV=${2:?evidence dir}
 HERE="$(cd "$(dirname "$0")/.." && pwd)"          # next/mac (qa.sh, qa-guest.sh)
@@ -80,7 +82,8 @@ by = {r['step']: r for r in rows}
 for s in order:
     by.setdefault(s, {'step': s, 'verdict': 'NOT RUN', 'detail': 'an earlier step stopped the check'})
 failed = [s for s in order if by[s]['verdict'] != 'PASS' and f',{s},' not in advisory]
-verdict = 'PASS' if not failed else 'FAIL'
+hard = [s for s in failed if by[s]['verdict'] != 'BLOCKED']
+verdict = 'PASS' if not failed else 'FAIL' if hard else 'BLOCKED'
 mins = round((time.time() - t0) / 60, 1)
 out = {'verdict': verdict, 'failed': failed, 'minutes': mins, 'steps': [by[s] for s in order]}
 json.dump(out, open(f'{ev}/results.json', 'w'), indent=1)
@@ -91,7 +94,7 @@ for s in order:
     lines.append(f"| {s} | {v} | {by[s]['detail'].replace('|', '/').replace(chr(10), ' ')} |")
 open(f'{ev}/VERDICT.md', 'w').write('\n'.join(lines) + '\n')
 print('\n'.join(lines))
-sys.exit(0 if verdict == 'PASS' else 1)
+sys.exit({'PASS': 0, 'FAIL': 1, 'BLOCKED': 2}[verdict])
 PY
   RC=$?
   echo "== clean up: stop Wizard, remove the disk (evidence stays)"
@@ -178,9 +181,9 @@ SN=$(jget "$B/api/state" | tee "$EV/state-after-name.json" | python3 -c "import 
   || { result name FAIL "POST /api/name answered HTTP $NC, state name='$SN'"; snap 4-name-failure; }
 
 # ---- brain ----
-if [ -n "${WIZARD_QA_ANTHROPIC_KEY:-}" ]; then
+if [ -n "${WIZARD_QA_ANTHROPIC_KEY:-}${WIZARD_QA_OPENROUTER_KEY:-}" ]; then
   t=$(now)
-  python3 -c 'import json,os;print(json.dumps({"kind":"apikey","provider":"anthropic","key":os.environ["WIZARD_QA_ANTHROPIC_KEY"]}))' \
+  python3 -c 'import json,os;a=os.environ.get("WIZARD_QA_ANTHROPIC_KEY");print(json.dumps({"kind":"apikey","provider":"anthropic" if a else "openrouter","key":a or os.environ["WIZARD_QA_OPENROUTER_KEY"]}))' \
     | curl -s -m 200 "${J[@]}" -XPOST "$B/api/brain" -d @- > "$EV/brain.json"
   BL=$(python3 -c "import json;d=json.load(open('$EV/brain.json'));print((d.get('brain') or {}).get('label') or 'ERROR '+str(d.get('error','')))" 2>/dev/null)
   curl -s -m 300 -XPOST "$B/api/verify" > "$EV/verify.json"
@@ -189,7 +192,7 @@ if [ -n "${WIZARD_QA_ANTHROPIC_KEY:-}" ]; then
   [ -n "$RP" ] && result brain PASS "brain '$BL' answered the wake-up check in $(since "$t")s: $RP" \
                || { result brain FAIL "brain '$BL': no wake-up reply after $(since "$t")s ${VE:+($VE)}"; snap 5-brain-failure; }
 else
-  result brain FAIL "no Claude credential: the repo secret WIZARD_QA_ANTHROPIC_KEY is not set, so setup's brain step could not be tried"
+  result brain BLOCKED "no brain key on this runner (repository secret WIZARD_QA_ANTHROPIC_KEY or WIZARD_QA_OPENROUTER_KEY), so setup's brain step could not be tried"
 fi
 
 # ---- phone ----
@@ -229,6 +232,8 @@ print(txt[-1].replace(chr(10),' ')[:160] if txt else '')" 2>/dev/null)
   [ -n "$R" ] && result chat PASS "setup finished; first chat replied in $(since "$TF")s: $R" \
               || result chat FAIL "setup finish ${SID:+made chat $SID but it got}${SID:-gave no first chat; }no reply in 300s"
   qa reload; sleep 8; snap 7-wizard-ux
+elif grep -q '"step": "brain", "verdict": "BLOCKED"' "$RES"; then
+  result chat BLOCKED "not tried: no brain key on this runner"
 else
   result chat FAIL "not tried: setup cannot finish without a working brain"
 fi
