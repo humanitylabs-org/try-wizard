@@ -126,13 +126,29 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertNotIn('always()', condition)
         self.assertIn('needs: [build, publish]', jobs()['tag'])
 
+    def test_notarize_switches_on_with_the_apple_keys(self):
+        """wizard-os#680: Developer ID signing and notarization run by themselves once the secrets exist, else pass through."""
+        n = jobs()['notarize']
+        self.assertIn('environment: mac-sign', n)
+        self.assertNotIn('actions/checkout', n)   # the signing key never meets project code
+        for secret in ('MACOS_CERT_P12', 'MACOS_CERT_PASSWORD', 'APPLE_NOTARY_KEY', 'APPLE_NOTARY_KEY_ID', 'APPLE_NOTARY_ISSUER'):
+            self.assertIn('secrets.' + secret, n)
+        self.assertIn('notarized=false', n)
+        self.assertIn('xcrun notarytool submit', n)
+        self.assertIn('xcrun stapler staple "$dmg"', n)
+        self.assertIn('overwrite: true', n)
+        self.assertIn('needs: [build, notarize]', jobs()['sign'])
+        self.assertIn("needs.notarize.result == 'success'", jobs()['sign'])
+
     def test_publish_waits_for_the_launch_test(self):
         """try-wizard#241: a build that hangs or won't open on a fresh Mac is never published, so never promoted."""
         publish = jobs()['publish']
         condition = publish.split('if: >-', 1)[1].split('runs-on:', 1)[0]
         self.assertIn("needs.launch-test.result == 'success'", condition)
         test = jobs()['launch-test']
-        self.assertIn('needs: build', test)
+        # After notarize (wizard-os#680), so the DMG it opens is the one that gets published.
+        self.assertIn('needs: [build, notarize]', test)
+        self.assertIn("needs.notarize.result != 'failure'", test)
         # Apple silicon, and (try-wizard#250) also the newest macOS image GitHub offers: xcode-27 runs macOS 27.
         self.assertIn('runs-on: ${{ matrix.os }}', test)
         self.assertIn('os: [macos-15, xcode-27]', test)
