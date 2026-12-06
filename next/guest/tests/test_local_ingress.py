@@ -71,8 +71,11 @@ class Routes(unittest.TestCase):
    m.tailscale_json=lambda *a:{}
    m.main()
    routes=(m.OUT/'routes.conf').read_text()
-   self.assertEqual(routes.count('location '),1)
+   self.assertEqual(routes.count('location '),2)
    self.assertIn('location ~ ^/wizard\\-os\\-home/store\\-install(/.*)?$ {',routes)
+   # try-wizard#308: the Store's app list and installed apps (the App Manager's Store data service, path kept).
+   self.assertIn('location ~ ^/wizard\\-os\\-home/store\\-data(/.*)?$ {',routes)
+   self.assertIn('proxy_pass http://127.0.0.1:9584/wizard-os-home/store-data$wz_rest$is_args$args;',routes)
    self.assertIn('proxy_pass http://127.0.0.1:7791$wz_rest$is_args$args;',routes)
    self.assertIn('include /run/wizard-local-proxy/owner.conf;',routes)
    self.assertIn('proxy_set_header Origin $http_origin;',routes)
@@ -80,17 +83,20 @@ class Routes(unittest.TestCase):
    self.assertNotIn('$wz_serve_origin',routes)
    # Signed in, Serve's own row (Serve's origin and Host) and nothing else.
    serve={'Web':{'box.example-tailnet.ts.net:8796':{'Handlers':{'/':{'Proxy':'http://127.0.0.1:8796'},
-    '/wizard-os-home/store-install':{'Proxy':'http://127.0.0.1:7791'}}}}}
+    '/wizard-os-home/store-install':{'Proxy':'http://127.0.0.1:7791'},
+    '/wizard-os-home/store-data':{'Proxy':'http://127.0.0.1:9584/wizard-os-home/store-data'}}}}}
    m.tailscale_json=lambda *a:(serve if a==('serve','status') else {'Self':{'UserID':1},'User':{'1':{'LoginName':'me@example.com'}}})
    m.main()
    routes=(m.OUT/'routes.conf').read_text()
-   self.assertEqual(routes.count('location '),1)
+   self.assertEqual(routes.count('location '),2)
+   self.assertNotIn('Origin $http_origin',routes)
    self.assertIn('proxy_set_header Origin $wz_serve_origin;',routes)
    self.assertIn('Tailscale-User-Login "me@example.com";',(m.OUT/'owner.conf').read_text())
    # Signed in but Serve not published yet (the App Manager publishes a moment later): the Store still answers.
    m.tailscale_json=lambda *a:({} if a==('serve','status') else {'Self':{'UserID':1},'User':{'1':{'LoginName':'me@example.com'}}})
    m.main()
    self.assertIn('127.0.0.1:7791',(m.OUT/'routes.conf').read_text())
+   self.assertIn('127.0.0.1:9584',(m.OUT/'routes.conf').read_text())
  def test_same_serve_table_writes_the_same_routes_in_every_process(self):
   # A set's order differs per process (PYTHONHASHSEED): equal-length mounts came out shuffled, so the 30 s timer
   # rewrote routes.conf and reloaded nginx on most runs (269 reloads in 3 h on a Mac).
@@ -252,13 +258,14 @@ class Ingress(unittest.TestCase):
   m=load_routes()
   with tempfile.TemporaryDirectory() as td:
    root=pathlib.Path(td);run=root/'run'
-   shell,store=serve(),serve()
+   shell,store,data=serve(),serve(),serve()
    with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
    m.OUT=run;m.SHELL_COMPOSE=[];m.shell_port=lambda:shell.server_port;m.tailscale_json=lambda *a:{}
    m.main()
    for name in ('routes.conf','owner.conf','shell-owner.conf','shell.conf'):
     p=run/name;p.write_text(p.read_text().replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
-     .replace('/run/wizard-local-proxy/',f'{run}/').replace('http://127.0.0.1:7791',f'http://127.0.0.1:{store.server_port}'))
+     .replace('/run/wizard-local-proxy/',f'{run}/').replace('http://127.0.0.1:7791',f'http://127.0.0.1:{store.server_port}')
+     .replace('http://127.0.0.1:9584',f'http://127.0.0.1:{data.server_port}'))
    (root/'owner.inc').write_text(OWNER_INC.read_text().replace('/run/wizard-local-proxy/',f'{run}/'))
    (root/'nginx.conf').write_text(CONFIG.read_text().replace('/run/wizard-local-proxy.pid',str(root/'nginx.pid')).replace('user root root;','')
     .replace('/run/wizard-local-proxy/',f'{run}/').replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
@@ -280,12 +287,21 @@ class Ingress(unittest.TestCase):
      self.assertEqual((body['port'],body['path'],body['login'],body['fwd'],body['origin'],body['host']),
       (store.server_port,want,'owner@wizard.local','wizard-mac-window','http://127.0.0.1:48023',['127.0.0.1:48023']),path)
     self.assertEqual(window('/wizard-os-home/store-install/_updates',{'Origin':'https://attacker.test'})['origin'],'https://attacker.test')
+    # try-wizard#308: the Store's list and installed apps reach the Store data service with its own prefix (it answers
+    # nothing else); before, they fell to the shell and the Store said "The App Index isn't reachable right now".
+    for path in ('/wizard-os-home/store-data/wizard/v1/index/search?limit=100&offset=0','/wizard-os-home/store-data/api/apps/installed',
+                 '/wizard-os-home/store-data/wizard/v1/installed-apps'):
+     body=window(path,{})
+     self.assertEqual((body['port'],body['path'],body['host']),(data.server_port,path,['127.0.0.1:48023']),path)
+    self.assertEqual(window('/wizard-os-home/store-database',{})['port'],shell.server_port)
     self.assertEqual(window('/files/a',{})['port'],shell.server_port)   # other Serve paths wait for Serve
     c=http.client.HTTPConnection('127.0.0.1',port,timeout=2);c.request('GET','/wizard-os-home/store-install/_updates',headers={'Host':'127.0.0.1:48023'})
     self.assertEqual(json.loads(c.getresponse().read())['port'],shell.server_port);c.close()   # guest loopback: shell only
+    c=http.client.HTTPConnection('127.0.0.1',port,timeout=2);c.request('GET','/wizard-os-home/store-data/api/apps/installed',headers={'Host':'127.0.0.1:48023'})
+    self.assertEqual(json.loads(c.getresponse().read())['port'],shell.server_port);c.close()
    finally:
     process.terminate();process.communicate(timeout=5)
-    for s in (shell,store):s.shutdown();s.server_close()
+    for s in (shell,store,data):s.shutdown();s.server_close()
 class AppPages(unittest.TestCase):
  APPS={'apps':[{'id':'wizard-tinfoil','view':{'url':'http://127.0.0.1:18804/'}},
   {'id':'files','view':{'url':'http://127.0.0.1:8794/files/'}},
