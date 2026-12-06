@@ -518,10 +518,12 @@ class PageOffersTinfoil(unittest.TestCase):
         self.assertIn("tinfoil.classList.toggle('hidden', !offered)", self.html)
         self.assertIn('<input id="tinfoilKey" type="password"', self.html)
         self.assertIn("dash.tinfoil.sh", self.html)
-        self.assertIn("$('#sub-private').classList.toggle('show', brainKind === 'private' && tinfoilHere())", self.html)
-        self.assertIn("const body = tinfoilHere() ? { key: $('#tinfoilKey').value } : {}", self.html)
-        # Without a hand-over target the page goes on to the wake-up check.
-        self.assertIn("if (data.target) { location.replace(data.target); return }", self.html)
+        # Every box: the key is asked here (try-wizard#303: also with the private-first route), and the page goes on
+        # to the wake-up check, never straight to the Wizard UX.
+        self.assertIn("$('#sub-private').classList.toggle('show', brainKind === 'private')", self.html)
+        self.assertIn("JSON.stringify({ key: $('#tinfoilKey').value })", self.html)
+        self.assertNotIn("tinfoilHere", self.html)
+        self.assertNotIn("You sign in to Tinfoil in the next step", self.html)
         self.assertIn("if (brain?.kind === 'private')", self.html)
 
 

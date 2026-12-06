@@ -23,12 +23,13 @@ when env WIZARD_PRIVATE_FIRST=1,
 or when the box's own `wizard/private-first-setup` switch is on (the Agent Service's GET /wizard/v1/private-first).
 WIZARD_PRIVATE_FIRST=0 forces it off. With it on, the brain step leads with Tinfoil and this server runs none of the
 brains above: Continue switches the box's `wizard/private-first-setup` on (the owner's Look file, the same switch the
-Linux install uses) and hands over to the Wizard UX Welcome, whose Connect your AI signs in through the wizard-tinfoil
-app; the Agent Service then makes the private agent the default. Claude or ChatGPT are added there or later as a
-separate standard agent.
+Linux install uses) and gives the owner's Tinfoil key to the wizard-tinfoil app on the box, whose hand-off has the
+Agent Service make the private agent the default. Setup is done only once that agent has answered the owner's first
+chat, opened through the Agent Service (try-wizard#303; it used to hand over to the Wizard UX Welcome before the agent
+existed). Claude or ChatGPT are added later as a separate standard agent.
 
 Tinfoil is always offered (try-wizard#227, James 30 Nov: private mode is standard; setup offers Claude, ChatGPT and
-Tinfoil), unless WIZARD_PRIVATE_FIRST=0. Choosing it is the ask above. Every Mac disk so far runs an Agent Service
+Tinfoil), unless WIZARD_PRIVATE_FIRST=0. Choosing it is the ask above. The 0.4.0 Mac disk runs an Agent Service
 without the private-first route (and a UX without that Welcome), so there setup connects Tinfoil itself: the owner
 pastes a Tinfoil API key, setup saves it where the guest's agent runtime reads it (runtime-secrets/tinfoil-key, 0600)
 and creates the private agent through the Agent Service (/wizard/v1/agents, Private preset, Tinfoil's model; the
@@ -569,6 +570,185 @@ async def connect_private_agent(body: Any) -> web.Response:
     return web.json_response({**public_state(), "privateFirst": await private_first()})
 
 
+# ── Tinfoil on a box with the private-first route (try-wizard#303) ──────────
+# Setup used to hand over to the Wizard UX Welcome here, before Tinfoil was even signed in, and marked itself done
+# with no agent. The window then read its agent list before the private agent existed and kept the switched-off
+# standard agent ("Default model", every message "Not sent"), and the first chat hit the private agent while it was
+# still starting (503 agent_unavailable). Now setup signs in to Tinfoil itself, through the Tinfoil app on the box
+# (its own /api/connect, the call its sign-in page makes; Tinfoil then hands off to the Agent Service, which makes
+# the private agent the box's default), waits until that agent runs, and opens the owner's first chat through the
+# Agent Service (the route the window uses), retrying while it still answers 503, until the agent replies. Only then
+# is setup done, and the window opens on that agent.
+WIZARD_OS_HOME = Path(os.environ.get("WIZARD_OS_HOME", str(Path.home() / ".wizard-os"))).expanduser()
+TINFOIL_APP = "wizard-tinfoil"
+TINFOIL_DEFAULT_ORIGIN = "http://127.0.0.1:18804"
+# Tinfoil's Connect checks the key with Tinfoil, then waits for the Agent Service's hand-off (its own wait: 260 s).
+TINFOIL_CONNECT_S = 330.0
+FIRST_CHAT_RETRY_S = 300.0   # the private agent answers 503 agent_unavailable until its Hermes is up
+FIRST_REPLY_S = 300.0        # a first turn on a just-started agent (Tinfoil's attestation, cold model)
+VIA_PRIVATE_FIRST = "private-first"
+# Tinfoil took the key but its hand-off didn't land (e.g. "agent not reachable"): it tries again by itself after
+# 2 minutes, so the agent may still come; after this long the owner gets Tinfoil's words and Connect again.
+HANDOFF_GRACE_S = 300.0
+
+
+def tinfoil_origin() -> str:
+    """The Tinfoil app's own loopback address (apps.json `view.url`), which it trusts as Host and Origin."""
+    forced = os.environ.get("WIZARD_TINFOIL_URL", "").strip()
+    if forced:
+        return forced.rstrip("/")
+    try:
+        listed = json.loads((WIZARD_OS_HOME / "apps.json").read_text())
+    except (OSError, ValueError):
+        listed = None
+    apps = listed.get("apps") if isinstance(listed, dict) else listed
+    for app in apps if isinstance(apps, list) else []:
+        if isinstance(app, dict) and app.get("id") == TINFOIL_APP:
+            url = (app.get("view") or {}).get("url") if isinstance(app.get("view"), dict) else None
+            parts = urlsplit(url) if isinstance(url, str) else None
+            if parts and parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost") and parts.port:
+                return f"http://{parts.hostname}:{parts.port}"
+    return TINFOIL_DEFAULT_ORIGIN
+
+
+async def tinfoil_connect(key: str) -> tuple[web.Response | None, str]:
+    """Give the owner's key to the Tinfoil app: (its refusal or None, what it said about the hand-off when that
+    didn't land; '' when it handed the key to the private agent or is still handing off)."""
+    origin = await asyncio.to_thread(tinfoil_origin)
+    headers = {"Content-Type": "application/json", "Origin": origin, "X-Wizard-Request": "1"}
+    try:
+        status, answer = await _request("POST", f"{origin}/api/connect", {"apiKey": key}, headers, TINFOIL_CONNECT_S)
+    except asyncio.TimeoutError:
+        # Tinfoil saved the key and is still waiting for the Agent Service: the agent comes; wait_private_first_agent.
+        print("setup: Tinfoil's Connect is still handing off to the Agent Service; waiting for the agent", flush=True)
+        return None, ""
+    except (aiohttp.ClientError, OSError):
+        log_failure("Connecting Tinfoil")
+        return json_error("Your Wizard couldn't reach its Tinfoil app. Try again in a moment.", 502), ""
+    said = answer.get("error") if isinstance(answer, dict) and isinstance(answer.get("error"), str) else ""
+    if status == 400:
+        return json_error(said or "Tinfoil didn't accept this key. Check it and try again.", 400), ""
+    if status >= 300:
+        print(f"setup: Tinfoil's Connect answered {status}: {said[:200]}", flush=True)
+        return json_error(f"Tinfoil couldn't connect ({said[:120] or f'error {status}'}). Try again.", 502), ""
+    if isinstance(answer, dict) and answer.get("chatIntegration") == "private_agent":
+        return None, ""
+    print(f"setup: Tinfoil took the key; its hand-off didn't land yet: {said[:200]}", flush=True)
+    return None, said[:300] or "Tinfoil couldn't hand your key to the private agent yet."
+
+
+async def wait_private_first_agent(limit: float | None = None) -> str | None:
+    """The private agent the Agent Service made the box's default (its private-first state), once it names one."""
+    end = time.monotonic() + (PRIVATE_AGENT_CREATE_S if limit is None else limit)
+    while True:
+        try:
+            status, answer = await shell("GET", PRIVATE_FIRST_STATE, timeout=15)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            status, answer = 0, None
+        agent = answer.get("private_agent") if status == 200 and isinstance(answer, dict) else None
+        if isinstance(agent, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", agent):
+            return agent
+        if time.monotonic() >= end:
+            return None
+        await asyncio.sleep(2)
+
+
+async def wait_service_agent(agent_id: str, limit: float | None = None) -> str | None:
+    """None once the Agent Service lists the agent running (its Hermes answers), else why not."""
+    end, why = time.monotonic() + (PRIVATE_AGENT_START_S if limit is None else limit), "starting"
+    while True:
+        try:
+            status, answer = await shell("GET", f"/wizard/v1/agents/{agent_id}", timeout=15)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            status, answer = 0, None
+        agent = answer.get("agent") if status == 200 and isinstance(answer, dict) else None
+        if status == 404:
+            return "it is gone"
+        if isinstance(agent, dict):
+            if agent.get("status") == "running":
+                return None
+            why = str(agent.get("status_detail") or agent.get("status") or "starting")[:120]
+        if time.monotonic() >= end:
+            return why
+        await asyncio.sleep(2)
+
+
+async def shell_retrying(method: str, path: str, body: Any, limit: float, **kwargs: Any) -> tuple[int, Any]:
+    """A call the agent may still refuse while it starts (503 agent_unavailable): asked again until `limit`."""
+    end = time.monotonic() + limit
+    while True:
+        try:
+            status, answer = await shell(method, path, body, **kwargs)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            status, answer = 0, None
+        if status not in (0, 502, 503, 504) or time.monotonic() >= end:
+            return status, answer
+        await asyncio.sleep(3)
+
+
+def _message_text(message: Any) -> str:
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(part.get("text", "") for part in content if isinstance(part, dict)
+                       and isinstance(part.get("text"), str))
+    return ""
+
+
+async def first_reply(session_id: str, agent_id: str, limit: float | None = None) -> str:
+    """The agent's first answer in the owner's first chat (read through the Agent Service), or '' after `limit`."""
+    end = time.monotonic() + (FIRST_REPLY_S if limit is None else limit)
+    while True:
+        try:
+            status, answer = await shell("GET", f"/wizard/hermes/api/sessions/{session_id}/messages?agent={agent_id}",
+                                         timeout=15)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            status, answer = 0, None
+        rows = (answer.get("messages") or answer.get("data")) if status == 200 and isinstance(answer, dict) else None
+        for message in rows if isinstance(rows, list) else []:
+            if isinstance(message, dict) and message.get("role") == "assistant" and _message_text(message).strip():
+                return _message_text(message).strip()
+        if time.monotonic() >= end:
+            return ""
+        await asyncio.sleep(2)
+
+
+async def first_chat_via_service(state: dict[str, Any], private: dict[str, Any]) -> web.Response:
+    """The wake-up check for a private-first box: the owner's first chat, opened through the Agent Service on the
+    private agent, answered by it. Its reply is the Wizard's first words; the chat stays in its Chats."""
+    agent_id, name = private["agent"], str(state.get("name") or "Wizard")
+    why = await wait_service_agent(agent_id)
+    if why:
+        return json_error(f"Your private agent hasn't started yet ({why}). Try again in a moment.", 503)
+    pin = {"agent": agent_id}
+    session_id = state.get("firstSessionId") if isinstance(state.get("firstSessionId"), str) else None
+    asked = False
+    if not session_id:
+        session_id = f"wizard_{int(time.time() * 1000)}_{uuid.uuid4().hex[:12]}"
+        status, _ = await shell_retrying("POST", "/wizard/hermes/api/sessions",
+                                         {"source": "wizard-mobile", "id": session_id, **pin}, FIRST_CHAT_RETRY_S)
+        if status >= 300 or status == 0:
+            return json_error(f"Your private agent isn't taking chats yet ({status or 'no answer'}). "
+                              "Try again in a moment.", 503)
+        await shell("PATCH", f"/wizard/hermes/api/sessions/{session_id}", {"title": f"Meet {name}", **pin})
+        save_state(firstSessionId=session_id, firstSessionOpened=True)
+    elif await first_reply(session_id, agent_id, limit=0):
+        asked = True   # answered already (an earlier check timed out just before the reply)
+    if not asked:
+        status, _ = await shell_retrying("POST", "/wizard/hermes/v1/runs", {
+            "session_id": session_id, "input": FIRST_TASK.format(name=name), **pin}, FIRST_CHAT_RETRY_S,
+            headers={"Idempotency-Key": uuid.uuid4().hex})
+        if status >= 300 or status == 0:
+            return json_error(f"Your private agent didn't take its first message ({status or 'no answer'}). "
+                              "Try again in a moment.", 503)
+    reply = await first_reply(session_id, agent_id)
+    if not reply or _REFUSED.search(reply) and re.search(r"Provider said:", reply, re.IGNORECASE):
+        return wake_up_failure(state, reply, None if reply else "no reply in time")
+    save_state(verified=True, verifyReply=reply)
+    return web.json_response({"reply": reply, **public_state()})
+
+
 async def private_agent_containers(agent_id: str) -> list[str]:
     """The private agent's running Hermes container(s), by compose service, else by name."""
     r = await asyncio.to_thread(docker, "ps", "--filter", f"label=com.docker.compose.service=agent-{agent_id}",
@@ -911,10 +1091,12 @@ async def post_private_first(request: web.Request) -> web.Response:
 async def post_brain_private(request: web.Request) -> web.Response:
     """Tinfoil at the brain step (try-wizard#227: offered on every box unless WIZARD_PRIVATE_FIRST=0).
 
-    With the Agent Service's private-first route, choosing it is the ask: switch the box's private-first switch on,
-    then hand over to the Wizard UX Welcome, whose Connect your AI signs in to Tinfoil in the wizard-tinfoil app (the
-    Agent Service makes the private agent). Without the route (every Mac disk so far), setup connects Tinfoil itself
-    with the key the owner pastes here (connect_private_agent); the wake-up check follows as for the other brains."""
+    The owner pastes a Tinfoil API key here on every box. Without the Agent Service's private-first route (the
+    0.4.0 disk) setup makes the private agent itself (connect_private_agent). With it (try-wizard#303), choosing it is
+    the ask: setup switches the box's private-first switch on and gives the key to the Tinfoil app, whose hand-off has
+    the Agent Service make the private agent the box's default; setup waits until the Agent Service names it. The
+    wake-up check that follows is the owner's first chat on that agent (first_chat_via_service), so setup is done only
+    once the private agent has answered."""
     try:
         body = await request.json()
     except ValueError:
@@ -924,12 +1106,17 @@ async def post_brain_private(request: web.Request) -> web.Response:
     with _codex_lock:
         if _codex.get("status") != "idle":
             return json_error("Cancel ChatGPT sign-in before changing brains.", 409)
+    if load_state().get("done"):
+        return json_error("Setup is already finished.", 409)
     pf = await private_first()
     if not pf["supported"]:
-        if load_state().get("done"):
-            return json_error("Setup is already finished.", 409)
         return await connect_private_agent(body)
-    if not pf["on"] and not load_state().get("done"):
+    key = str(body.get("key", "") if isinstance(body, dict) else "").strip()
+    if not key:
+        return json_error("Paste your Tinfoil API key. You make one at dash.tinfoil.sh, under API Keys.")
+    if not TINFOIL_KEY_SHAPE.fullmatch(key):
+        return json_error("That key doesn't look right. Paste the whole Tinfoil API key.")
+    if not pf["on"]:
         save_state(privateFirst=True)
         pf = await private_first()
     if not pf["on"]:
@@ -940,25 +1127,20 @@ async def post_brain_private(request: web.Request) -> web.Response:
         log_failure("Switching private first on")
         return json_error("Your Wizard could not switch private first on. Try again.", 502)
     if not await wait_until_private_first_reads_on():
-        print("setup: the Agent Service did not read private first on yet; handing over anyway", flush=True)
-    state = load_state()
-    name = state.get("name") or "Wizard"
-    if state.get("soulPending"):
-        try:
-            await asyncio.to_thread(brain_exec, "soul", {"name": name})
-            save_state(soulPending=False)
-        except Exception:
-            pass
-    if state.get("shellSettingsPending"):
-        try:
-            await asyncio.to_thread(write_shell_settings, name)
-            save_state(shellSettingsPending=False)
-        except Exception:
-            log_failure("Writing the shell settings for private first")
-    # No first chat here: a deep link would keep the Welcome away, and the Welcome sends its own first message.
-    save_state(privateFirst=True, brain={"kind": "private", "provider": "tinfoil", "label": "Tinfoil (private)"},
-               verified=False, done=True, firstSessionId=None, firstSessionOpened=True, finishedAt=time.time())
-    return web.json_response({"target": f"{PUBLIC_UX_ORIGIN}{UX_PATH}", **public_state(), "privateFirst": pf})
+        print("setup: the Agent Service did not read private first on yet; connecting Tinfoil anyway", flush=True)
+    refused, unhanded = await tinfoil_connect(key)
+    if refused is not None:
+        return refused
+    agent = await wait_private_first_agent(HANDOFF_GRACE_S if unhanded else PRIVATE_AGENT_CREATE_S)
+    if not agent:
+        if unhanded:
+            again = "" if re.search(r"try again", unhanded, re.IGNORECASE) else " Press Connect to try again."
+            return json_error(f"{unhanded}{again}", 502)
+        return json_error("Your Wizard is still making its private agent. Press Connect again in a minute.", 503)
+    save_state(privateFirst=True, verified=False, brain={
+        "kind": "private", "provider": "tinfoil", "model": TINFOIL_MODEL, "agent": agent,
+        "label": "Tinfoil (private)", "via": VIA_PRIVATE_FIRST})
+    return web.json_response({**public_state(), "privateFirst": await private_first()})
 
 
 async def post_name(request: web.Request) -> web.Response:
@@ -1307,6 +1489,8 @@ async def post_verify(_: web.Request) -> web.Response:
     save_state(verified=False)
     target: tuple[str, str] | None = None
     private = private_brain(state)
+    if private and private.get("via") == VIA_PRIVATE_FIRST:
+        return await first_chat_via_service(state, private)
     if private:
         found = await wait_private_agent(private["agent"])
         if isinstance(found, str):
@@ -1426,6 +1610,10 @@ async def post_finish(_: web.Request) -> web.Response:
     # Agent Service lists it in Chats. With the private agent as the brain (try-wizard#227) every call names it, so
     # the chat lives in that agent's own Chats and never touches the main agent.
     private = private_brain(state)
+    if private and private.get("via") == VIA_PRIVATE_FIRST and state.get("firstSessionId"):
+        # The first chat is already open on the private agent, answered (first_chat_via_service).
+        save_state(done=True, firstSessionOpened=True, finishedAt=time.time())
+        return web.json_response({"target": f"{PUBLIC_UX_ORIGIN}{UX_PATH}?agent={private['agent']}", **public_state()})
     pin = {"agent": private["agent"]} if private else {}
     session_id = f"wizard_{int(time.time() * 1000)}_{uuid.uuid4().hex[:12]}"
     status, session = await shell("POST", "/wizard/hermes/api/sessions", {"source": "wizard-mobile", "id": session_id, **pin})
