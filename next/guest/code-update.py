@@ -29,6 +29,9 @@ NET_MSS = 'etc/systemd/system/wizard-net-mss.service'
 # Compressed swap in RAM: enabled and started on install. Started, never restarted: a restart would first swap
 # everything already compressed back into a VM that is short of memory.
 ZRAM = 'etc/systemd/system/wizard-zram.service'
+# Messenger on a new Mac (try-wizard#308): enabled only. It runs at the next boot (the update ends with a VM restart)
+# and installs nothing on a Mac whose setup is already done.
+MESSENGER = 'etc/systemd/system/wizard-messenger.service'
 # Re-copies Serve's paths into the window when the App Manager writes links.json/apps.json (a just-installed app).
 LOCAL_ROUTES_PATH = 'etc/systemd/system/wizard-local-routes.path'
 WINDOW_DOOR = ('opt/wizard/local-proxy.conf', 'opt/wizard/local-proxy-owner.inc', 'opt/wizard/bin/wizard-local-routes')
@@ -176,6 +179,8 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
             run(['systemctl', 'enable', 'wizard-net-mss.service'], check=True, stdout=subprocess.DEVNULL)
         if ZRAM in targets:
             run(['systemctl', 'enable', 'wizard-zram.service'], check=True, stdout=subprocess.DEVNULL)
+        if MESSENGER in targets:
+            run(['systemctl', 'enable', 'wizard-messenger.service'], check=True, stdout=subprocess.DEVNULL)
     if NET_MSS in targets:
         # Before anything else goes out: Start free right after this update needs it, not only the next boot.
         run(['systemctl', 'restart', 'wizard-net-mss.service'], check=True)

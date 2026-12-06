@@ -40,6 +40,8 @@ CODE = (
     'opt/wizard/bin/wizard-open-url',
     'opt/wizard/bin/wizard-import-hermes',
     'opt/wizard/bin/wizard-apps',
+    # Messenger on a new Mac (try-wizard#308): installed once at first launch; a Mac already set up gets nothing.
+    'etc/systemd/system/wizard-messenger.service',
     'opt/wizard/bin/wizard-phone-access',
     'opt/wizard/private-access',
     # The Mac window door (wizard-local-proxy.service) with the route generator and units it needs since #98.

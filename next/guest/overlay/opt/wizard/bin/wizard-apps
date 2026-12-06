@@ -13,6 +13,14 @@
       First launch: install the Transcriber app with local Parakeet voice (/opt/wizard/voice, on the Hermes image that
       is already on the box; the model downloads on first start). Idempotent; retries until done. Writes
       /var/lib/wizard/voice.json (state, downloaded/total bytes) for the onboarding/status pages.
+  wizard-apps fetch-messenger
+      First launch of a new Mac: install Messenger (app `messenger`, humanitylabs-org/wizard-messenger) once, from the
+      App Store, so every new Wizard has it (try-wizard#308). Installed here on each Mac, never in the factory disk:
+      Messenger makes its own server keys and tokens when it installs, and a disk copied to every Mac would give them
+      all the same ones. A Mac whose setup was already done when this first ran (an existing Mac that got this in a
+      guest update) is not a new Wizard and gets nothing. Decided once, done once: an owner who uninstalls Messenger
+      never gets it back. Retries (App Index or network not reachable yet) until installed.
+      /var/lib/wizard/messenger.json says what was decided and where it stands.
 """
 import json
 import os
@@ -64,6 +72,13 @@ services:
 VOICE_MODEL = "istupakov/parakeet-tdt-0.6b-v2-onnx"
 VOICE_TOTAL = 661191781      # model bytes (engine.py FILES); the wheels add about 40 MB
 HERMES_IMAGE_FILE = Path("/var/lib/wizard/hermes-image")
+# try-wizard#308: Messenger on every new Wizard. Per Mac (its own keys), so the factory removes it and the first
+# launch installs it (fetch-messenger, wizard-messenger.service).
+MESSENGER = "messenger"
+MESSENGER_REPO = "humanitylabs-org/wizard-messenger"
+MESSENGER_STATUS = Path("/var/lib/wizard/messenger.json")
+SETUP_STATE = Path("/var/lib/wizard/setup.json")
+PER_MAC = [MESSENGER]   # never shipped installed in the factory disk
 
 
 def say(*a):
@@ -123,7 +138,10 @@ def factory(hermes_image: str | None) -> None:
     from wam import builder_bundle
     if builder_bundle.main(["fresh", "--restart"]) != 0:
         raise SystemExit("stock builder provisioning failed; factory is incomplete")
-    for app in ([] if stock_stack() else LATER):   # app data left behind by the uninstall (the Whisper model lives here)
+    for app in PER_MAC:
+        if app in installed(c):   # e.g. once the App Manager makes Messenger a new-box default: not in the shared disk
+            say("uninstall", app, "(installed per Mac at first launch)", json.dumps(cli.uninstall(c, app, force=True)))
+    for app in ([] if stock_stack() else LATER) + PER_MAC:   # app data left behind by the uninstall (the Whisper model, Messenger's keys)
         p = c.runtipi_root / "app-data" / cli.STORE / app
         if p.exists():
             subprocess.run(["sudo", "rm", "-rf", str(p)], check=True)
@@ -270,6 +288,87 @@ def fetch_voice() -> None:
         delay = min(delay * 2, 600)
 
 
+def read_json(path: Path) -> dict:
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def write_json(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(doc))
+    tmp.replace(path)
+
+
+def messenger_decision() -> dict:
+    """Decided once per Mac: due on a new Mac (its setup not done yet), skipped on one already set up."""
+    doc = read_json(MESSENGER_STATUS)
+    if doc.get("state") in ("due", "done", "skipped"):
+        return doc
+    new = not read_json(SETUP_STATE).get("done")
+    doc = {"app": MESSENGER, "new_box": new, "decided": int(time.time()), "state": "due" if new else "skipped"}
+    write_json(MESSENGER_STATUS, doc)
+    return doc
+
+
+def remember_fresh_app(c, app: str) -> None:
+    """Name the app in the App Manager's fresh-install record (wam fresh_apps, WAM#1279) when the disk has one, so the
+    App Manager treats it like an app the installer put on this box: it gets the Wizard's address and owner once the
+    Mac signs in to Tailscale (address_fresh_apps), and is never put back after an uninstall. Best effort."""
+    try:
+        from wam import fresh_apps
+        doc = fresh_apps._read(c.home)
+        if doc is None or app in (doc.get("done") or []):
+            return
+        doc["due"] = [*(doc.get("due") or []), *([] if app in (doc.get("due") or []) else [app])]
+        doc["done"] = [*(doc.get("done") or []), app]
+        fresh_apps._write(c.home, doc)
+    except Exception as e:  # noqa: BLE001 - older App Manager or unreadable record: Messenger is installed anyway
+        say("fresh-install record not updated:", type(e).__name__)
+
+
+WAM = Path.home() / ".local/bin/wam"
+
+
+def wam_install(ref: str) -> None:
+    """`wam install <ref>`, exactly as the owner would run it: the App Manager's own install lock, and its links and
+    apps.json afterwards, so the Mac window routes to the new app (wizard-local-routes.path)."""
+    r = subprocess.run([str(WAM), "install", ref], capture_output=True, text=True, timeout=3600)
+    if r.returncode != 0:
+        raise RuntimeError(((r.stderr or "") + (r.stdout or "")).strip()[-300:] or f"wam install exited {r.returncode}")
+
+
+def fetch_messenger(max_delay: int = 600) -> dict:
+    doc = messenger_decision()
+    if doc["state"] != "due":
+        say("messenger:", doc["state"])
+        return doc
+    delay = 30
+    while True:
+        try:
+            c = cli.Config()
+            if MESSENGER not in installed(c):
+                say("installing", MESSENGER, "from", MESSENGER_REPO)
+                write_json(MESSENGER_STATUS, {**doc, "detail": "installing", "updated": int(time.time())})
+                wam_install(MESSENGER_REPO)
+            if MESSENGER not in installed(c):
+                raise RuntimeError("Messenger is not listed as installed after its install")
+            remember_fresh_app(c, MESSENGER)
+            doc = {**doc, "state": "done", "detail": "", "updated": int(time.time())}
+            write_json(MESSENGER_STATUS, doc)
+            say("messenger installed")
+            return doc
+        except (Exception, SystemExit) as e:  # noqa: BLE001  (App Index or network not reachable yet, App Manager starting)
+            doc = {**doc, "detail": f"retrying: {type(e).__name__}: {str(e)[:200]}", "updated": int(time.time())}
+            write_json(MESSENGER_STATUS, doc)
+            say("messenger not installed yet:", doc["detail"])
+        time.sleep(delay)
+        delay = min(delay * 2, max_delay)
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args[:1] == ["factory"]:
@@ -279,6 +378,8 @@ if __name__ == "__main__":
         write_status(state="preparing", detail="checking local voice")
     elif args[:1] == ["fetch-voice"]:
         fetch_voice()
+    elif args[:1] == ["fetch-messenger"]:
+        fetch_messenger()
     else:
         print(__doc__)
         sys.exit(2)
