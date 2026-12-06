@@ -27,8 +27,9 @@
 set -u
 DMG=${1:?usage: fresh-mac-check.sh <dmg> <evidence dir>}; EV=${2:?evidence dir}
 HERE="$(cd "$(dirname "$0")/.." && pwd)"          # next/mac (qa.sh, qa-guest.sh)
-AS="$HOME/Library/Application Support/Wizard"
-APP="$HOME/Applications/WizardNext/Wizard.app"
+# Its own data home (the app's DataHome preference, its internal-test identity): never the daily "Wizard MVP" VM.
+AS=${FRESH_MAC_DATA_HOME:-"$HOME/Library/Application Support/Wizard Fresh Mac Check"}
+APP="$HOME/Applications/WizardOS.app"         # where the DMG's Install WizardOS package puts it (try-wizard#250)
 FEED_URL=${FEED_URL:-https://downloads.aiwizards.com/os-beta/latest.json}
 STORE_APP=${STORE_APP:-wizard-notes}
 ADVISORY=",${ADVISORY:-},"
@@ -58,7 +59,8 @@ guest() { bash "$HERE/qa-guest.sh" "$1"; }
 as_wizard() { guest "sudo -iu wizard env XDG_RUNTIME_DIR=/run/user/1000 bash -lc $(printf '%q' "$1")"; }
 jget() { curl -s -m "${2:-20}" "$1"; }
 stop_wizard() {
-  pkill -x Wizard 2>/dev/null; pkill -TERM -f "Wizard Host.app/Contents/MacOS" 2>/dev/null
+  pkill -f '/WizardOS.app/Contents/MacOS/Wizard$' 2>/dev/null; pkill -x Wizard 2>/dev/null
+  pkill -TERM -f "Wizard Host.app/Contents/MacOS" 2>/dev/null
   for _ in $(seq 1 90); do pgrep -f "Wizard Host.app/Contents/MacOS" >/dev/null || return 0; sleep 1; done
   pkill -KILL -f "Wizard Host.app/Contents/MacOS" 2>/dev/null; return 0
 }
@@ -99,6 +101,7 @@ PY
   RC=$?
   echo "== clean up: stop Wizard, remove the disk (evidence stays)"
   stop_wizard; rm -rf "$AS/os" "$AS/os-staging"
+  defaults delete org.humanitylabs.wizard.mvp >/dev/null 2>&1 || true
   exit $RC
 }
 
@@ -108,21 +111,24 @@ bash "$HERE/qa.sh" state >/dev/null 2>&1   # compiles the QA poster once
 # ---- install ----
 echo "== stop any Wizard; wipe WizardOS, logs, prefs and the files-folder choice (a brand-new Mac)"
 stop_wizard
-rm -rf "$AS/os" "$AS/os-staging" "$AS/logs" "$AS/updates" "$AS/host-status.json" "$AS/files-folder.json"
+rm -rf "$AS"
 defaults delete org.humanitylabs.wizard.mvp >/dev/null 2>&1 || true
 mkdir -p "$AS"; touch "$AS/dev-shell"     # QA only: root shell into the guest (qa-guest.sh)
+defaults write org.humanitylabs.wizard.mvp DataHome "$AS"
 MNT=$(hdiutil attach -nobrowse -readonly "$DMG" | awk -F'\t' '/\/Volumes\//{print $NF}')
+# The DMG keeps the app under the hidden name .WizardOS.app since the Install WizardOS package (try-wizard#250).
+SRC=$(find "${MNT:-/nonexistent}" -maxdepth 1 -name '*.app' -print -quit 2>/dev/null)
 rm -rf "$APP"; mkdir -p "$(dirname "$APP")"
-if [ -n "$MNT" ] && ditto "$MNT/Wizard.app" "$APP"; then
+if [ -n "$SRC" ] && ditto "$SRC" "$APP"; then
   hdiutil detach -quiet "$MNT"
   if codesign --verify --deep --strict "$APP" 2>"$EV/codesign.txt"; then
     V=$(defaults read "$APP/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null); BLD=$(defaults read "$APP/Contents/Info.plist" CFBundleVersion 2>/dev/null)
-    result install PASS "Wizard $V (build $BLD) installed from the DMG; codesign --verify --deep --strict ok"
+    result install PASS "WizardOS $V (build $BLD) installed from the DMG; codesign --verify --deep --strict ok"
   else
     result install FAIL "codesign --verify failed: $(tail -2 "$EV/codesign.txt" | tr '\n' ' ')"; finish
   fi
 else
-  result install FAIL "the DMG did not mount or has no Wizard.app"; finish
+  result install FAIL "the DMG did not mount or has no app"; finish
 fi
 defaults write org.humanitylabs.wizard.mvp QAHooks -bool true
 defaults write org.humanitylabs.wizard.mvp osFeedURL "$FEED_URL"

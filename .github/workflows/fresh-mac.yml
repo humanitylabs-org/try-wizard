@@ -137,7 +137,8 @@ jobs:
       - name: Can this Mac run a fresh setup?
         run: |
           set -euo pipefail
-          # James's opt-in on Thales: the check wipes this user's Wizard (app state, WizardOS disk, prefs) every run.
+          # James's opt-in on Thales: every run replaces ~/Applications/WizardOS.app and the app's preferences for this
+          # user and boots a fresh WizardOS disk in its own data home (never the daily "Wizard MVP" one).
           [[ -n "$MEDIA" && -d "$MEDIA" ]] || { echo "::error::set the repository variable FRESH_MAC_MEDIA_ROOT to Thales's media disk"; exit 1; }
           ok="$MEDIA/WizardCI/fresh-mac-check.enabled"
           [[ -f "$ok" ]] || { echo "::error::Thales has not opted in to fresh-Mac checks ($ok missing; see try-wizard#306)"; exit 1; }
