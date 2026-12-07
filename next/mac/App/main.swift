@@ -1132,10 +1132,15 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         WizardDockApps.shared.install(window: window)
         // updates.*: the Mac app's own update state for the page (try-wizard#126; on for every Mac, the old `AppUpdates`
         // switch is gone). Every change also reaches the trusted page as `wizard:app-update` (sendAppUpdate).
-        NativeBridge.shared.register("updates.") { method, _, reply in
+        NativeBridge.shared.register("updates.") { method, params, reply in
             let updater = WizardUpdater.shared
             switch method {
             case "updates.status": reply(updater.status)
+            // The page shows the bar's notice as a notification (wizard-ux core/notify.js): the bar steps aside.
+            case "updates.notices": updater.pageNotices = (params["on"] as? Bool) == true; reply(updater.status)
+            case "updates.action": reply(updater.actionFromPage())
+            case "updates.later": reply(updater.laterFromPage())
+            case "updates.dismiss": reply(updater.dismissFromPage())
             case "updates.check": updater.checkFromPage { reply($0) }
             case "updates.install": reply(updater.installFromPage())
             case "updates.download": reply(updater.downloadFromPage())
@@ -1912,6 +1917,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView === web else { return }
         documentGeneration &+= 1
+        WizardUpdater.shared.pageLoadStarted()   // a new document shows the bar until it claims the notice again
         WizardNowPlayingCenter.shared.reset()
     }
 
