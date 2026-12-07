@@ -1,2 +1,3 @@
-# HTTP front-door tests use an in-process server; no VM or live Wizard.
+# HTTP front-door tests use an in-process server; no VM or live Wizard. PyYAML: wizard-apps reads compose recipes.
 aiohttp>=3.13.3,<4
+PyYAML>=6,<7

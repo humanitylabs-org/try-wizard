@@ -44,11 +44,15 @@ class TodayStackFactory(unittest.TestCase):
         events = []
         mod = load(events)
         self.assertTrue(mod.stock_stack())
-        docker = lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout='', stderr='')
+        docker = lambda *a, **kw: events.append(('docker',) + a) or types.SimpleNamespace(returncode=0, stdout='', stderr='')
+        cache = lambda c: events.append('cache-messenger') or {}
         with patch.dict(sys.modules, {'wam': mod.wam}), patch.object(mod, 'docker', docker), \
+             patch.object(mod, 'cache_messenger_images', cache), \
              patch.object(mod.subprocess, 'run') as run, patch.object(mod, 'say'):
             mod.factory(None)
         self.assertFalse([e for e in events if e[0:1] == ('uninstall',)], events)
+        # try-wizard#340: Messenger's images go into the disk after the factory's image prune (which would drop them).
+        self.assertLess(events.index(('docker', 'image', 'prune', '-af')), events.index('cache-messenger'))
         self.assertIn('relink', events)
         self.assertLess(events.index('builder'), events.index('registry'))
         cmds = [c.args[0] for c in run.call_args_list]
