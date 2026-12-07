@@ -191,6 +191,99 @@ def app_routes(doc, taken=()) -> list[tuple[str, str, int, bool]]:
     return sorted(rows, key=lambda r: (-len(r[0]), r))
 
 
+# An app that isn't answering yet (try-wizard#336): Messenger is in apps.json, with its address and status "installing",
+# minutes before its containers listen, and the shell lists it at once. Its window got nginx's bare "502 Bad Gateway".
+# Each app page route now answers a page load nginx can't pass on (502/503/504 made by nginx itself: nothing listens,
+# the app hangs up, a timeout; never an answer the app gave) with a small "<App> is getting ready" page that checks
+# every few seconds and opens the app as soon as it answers. An app's own calls (fetch, XHR) keep the plain 502.
+WAIT_BUSY = {"installing": 5, "updating": 5, "restoring": 5, "backing_up": 3}   # minutes, roughly (2.7 min measured)
+WAIT_DOWN = {"stopped", "error", "missing", "failed"}
+WAIT_GIVE_UP_MIN = 20
+APP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .,:+()&-]{0,47}$")
+
+
+def app_facts(doc) -> dict[int, tuple[str, str]]:
+    """{app port: (display name, apps.json status)} for every installed app with a box-local page."""
+    facts = {}
+    for app in (doc.get("apps") if isinstance(doc, dict) else None) or []:
+        if not isinstance(app, dict) or not APP_ID.match(str(app.get("id") or "")):
+            continue
+        view = app.get("view") if isinstance(app.get("view"), dict) else {}
+        url = next((u for u in (view.get("local"), view.get("url")) if isinstance(u, str) and APP_VIEW.match(u)), "")
+        if not url:
+            continue
+        name = str(app.get("name") or "").strip()
+        name = name if APP_NAME.match(name) else app["id"]
+        status = str(app.get("status") or "").strip().lower()
+        facts.setdefault(int(APP_VIEW.match(url).group(2)), (name, status if re.fullmatch(r"[a-z_-]{1,24}", status) else ""))
+    return facts
+
+
+def wait_page(name: str, status: str) -> str:
+    """The page a window shows while the app isn't answering (no `$`, `"` or backslash: it sits in an nginx string)."""
+    name = name.replace("&", "&amp;")
+    minutes = WAIT_BUSY.get(status, 1)
+    down = "1" if status in WAIT_DOWN else "0"
+    page = (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{name} is getting ready</title>"
+        "<noscript><meta http-equiv='refresh' content='5'></noscript>"
+        "<style>html{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;place-items:center;"
+        "font:16px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:Canvas;color:CanvasText}"
+        "main{max-width:22rem;padding:2rem;text-align:center}h1{font-size:1.25rem;font-weight:600;margin:1rem 0 .4rem}"
+        "p{margin:0;opacity:.7}.s{width:28px;height:28px;margin:auto;border-radius:50%;border:3px solid;"
+        "border-color:currentColor transparent currentColor currentColor;opacity:.55;animation:r 1s linear infinite}"
+        "@keyframes r{to{transform:rotate(1turn)}}button{margin-top:1.2rem;font:inherit;padding:.5rem 1.4rem;"
+        "border-radius:999px;border:1px solid;background:transparent;color:inherit;cursor:pointer}[hidden]{display:none}"
+        f"</style></head><body><main data-wizard-app-wait data-name='{name}'>"
+        "<div class='s' id='s'></div>"
+        f"<h1 id='t'>{name} is getting ready…</h1>"
+        f"<p id='p'>About {minutes} min. It opens by itself when it’s ready.</p>"
+        "<button id='b' type='button' hidden>Retry</button></main><script>(function(){"
+        f"var est={minutes},down={down},give={WAIT_GIVE_UP_MIN},start=Date.now(),"
+        "q=function(i){return document.getElementById(i)},t=q('t'),p=q('p'),s=q('s'),b=q('b'),"
+        "name=document.querySelector('main').getAttribute('data-name');"
+        "b.onclick=function(){location.reload()};"
+        "function paint(){var min=(Date.now()-start)/60000,fail=down||min>give;s.hidden=fail;b.hidden=!fail;"
+        "if(fail){t.textContent=name+' didn’t start';p.textContent=down?"
+        "'It isn’t running right now. Try again in a moment.':"
+        "'It still isn’t answering. Try again, or restart your Wizard.';return}"
+        "t.textContent=name+' is getting ready…';p.textContent=min>est?"
+        "'Taking longer than usual. It opens by itself when it’s ready.':"
+        "'About '+est+' min. It opens by itself when it’s ready.'}"
+        # Same address, asked as a page: while the app isn't answering, the door answers with X-Wizard-App-Wait,
+        # readable from a sandboxed frame too (Access-Control-Allow-Origin *). The app's own answer has no such
+        # header, or isn't readable cross-origin at all: either way it is there, so the frame loads it.
+        "function check(){fetch(location.href,{credentials:'omit',cache:'no-store',headers:{Accept:'text/html'}})"
+        ".then(function(r){var w=r.headers.get('X-Wizard-App-Wait');if(!w){location.reload();return}"
+        "down=w==='down'?1:0;paint();setTimeout(check,3000)})"
+        ".catch(function(){location.reload()})}"
+        "paint();setTimeout(check,3000)})()</script></body></html>")
+    return page
+
+
+def wait_location(port: int, name: str, status: str) -> str:
+    page = wait_page(name, status)
+    if any(c in page for c in '$"\\'):
+        raise ValueError("wait page must not hold $, \" or a backslash")
+    state = "down" if status in WAIT_DOWN else "starting"
+    return (f"location @wz_wait_{port} {{\n"
+            # An app's own call (not a page load) keeps nginx's plain 502, as before.
+            f"  if ($wz_page = 0) {{ return 502; }}\n"
+            # (set after that `if`: an app's own call leaves them empty, so it gets none of these headers)
+            f"  set $wz_wait \"{state}\";\n"
+            f"  set $wz_wait_cache \"no-store\";\n"
+            f"  set $wz_wait_any \"*\";\n"
+            f"  default_type text/html;\n"
+            f"  add_header Cache-Control $wz_wait_cache always;\n"
+            f"  add_header X-Wizard-App-Wait $wz_wait always;\n"
+            f"  add_header Access-Control-Allow-Origin $wz_wait_any always;\n"
+            f"  add_header Access-Control-Expose-Headers $wz_wait_any always;\n"
+            f"  return 503 \"{page}\";\n"
+            f"}}\n")
+
+
 def read_apps() -> dict:
     try:
         return json.loads(APPS_JSON.read_text())
@@ -198,7 +291,7 @@ def read_apps() -> dict:
         return {}
 
 
-def app_location(path: str, view_host: str, port: int, strip: bool) -> str:
+def app_location(path: str, view_host: str, port: int, strip: bool, wait: bool = False) -> str:
     """An app's page for the window as if the window had opened the app's own loopback address (try-wizard#300).
 
     Without Serve, the only Host and Origin a builder-made or AI connection app trusts are its own loopback address
@@ -210,7 +303,8 @@ def app_location(path: str, view_host: str, port: int, strip: bool) -> str:
             f"  set $wz_rest $1;\n"
             f"  set $wz_app_origin $http_origin;\n"
             f"  if ($http_origin = \"http://127.0.0.1:48023\") {{ set $wz_app_origin \"{own}\"; }}\n"
-            f"  proxy_pass http://127.0.0.1:{port}{head}$wz_rest$is_args$args;\n"
+            + (f"  error_page 502 503 504 = @wz_wait_{port};\n" if wait else "")
+            + f"  proxy_pass http://127.0.0.1:{port}{head}$wz_rest$is_args$args;\n"
             f"  proxy_redirect {own}/ {'$scheme://$http_host' + path if strip else '$scheme://$http_host/'};\n"
             f"  proxy_set_header Host \"{view_host}\";\n"
             f"  proxy_set_header Origin $wz_app_origin;\n"
@@ -235,7 +329,7 @@ def store_data_location() -> str:
     return location(STORE_DATA_MOUNT, STORE_DATA_TARGET, serve=False)
 
 
-def location(mount: str, target: str, serve: bool = True) -> str:
+def location(mount: str, target: str, serve: bool = True, wait: int = 0) -> str:
     # Serve semantics: the mount prefix is replaced by the target's path.
     base = urlsplit(target)
     prefix, path = f"http://{base.netloc}", base.path
@@ -248,7 +342,8 @@ def location(mount: str, target: str, serve: bool = True) -> str:
     return (f"location ~ {rx} {{\n"
             f"  set $wz_rest $1;\n"
             f"  if ($wz_rest = \"\") {{ set $wz_rest \"{empty}\"; }}\n"
-            f"  proxy_pass {prefix}{head}$wz_rest$is_args$args;\n"
+            + (f"  error_page 502 503 504 = @wz_wait_{wait};\n" if wait else "")
+            + f"  proxy_pass {prefix}{head}$wz_rest$is_args$args;\n"
             f"  include /opt/wizard/local-proxy-owner.inc;\n"
             f"  include /run/wizard-local-proxy/owner.conf;\n"
             + (f"  proxy_set_header Origin $wz_serve_origin;\n"
@@ -302,11 +397,18 @@ def copy_once() -> bool:
     serve = tailscale_json("serve", "status") if login else {}
     rows = handlers(serve, port)
     origin = served_origin(serve, port)
+    apps = read_apps()
+    facts = app_facts(apps)
+    pages = app_routes(apps, [m for m, _ in rows])
+    # An installed app's page, from Serve or from apps.json, gets its "getting ready" page (try-wizard#336).
+    serve_waits = {m: urlsplit(t).port for m, t in rows if urlsplit(t).port in facts}
+    waits = sorted(set(serve_waits.values()) | {r[2] for r in pages if r[2] in facts})
     routes = "# generated by wizard-local-routes from Tailscale Serve; do not edit\n" + \
-        "".join(location(m, t) for m, t in rows) + \
+        "".join(location(m, t, wait=serve_waits.get(m, 0)) for m, t in rows) + \
         ("" if any(m == STORE_MOUNT for m, _ in rows) else store_location()) + \
         ("" if any(m == STORE_DATA_MOUNT for m, _ in rows) else store_data_location()) + \
-        "".join(app_location(*r) for r in app_routes(read_apps(), [m for m, _ in rows]))
+        "".join(app_location(*r, wait=r[2] in facts) for r in pages) + \
+        "".join(wait_location(port, *facts[port]) for port in waits)
     owner = owner_conf(login or LOCAL_OWNER)
     shell_owner = owner_conf(shell_login(login, service_owners()))
     shell = shell_conf(port, origin)
