@@ -84,5 +84,42 @@ class SplitReleaseRefusesDenseRootfs(unittest.TestCase):
         self.assertFalse((self.dir / 'out/latest.json').exists())
 
 
+@unittest.skipUnless(shutil.which('xz') and tar_sparse_flags() is not None, 'needs xz + GNU tar or bsdtar')
+class SplitReleaseRefusesOneBigXZBlock(unittest.TestCase):
+    """try-wizard#339: the Mac app decodes the disk's xz blocks on every core; one big block unpacks on one core."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        (self.dir / 'boot').mkdir()
+        (self.dir / 'boot/vmlinux').write_bytes(b'k' * 4096)
+        (self.dir / 'boot/initrd').write_bytes(b'i' * 4096)
+        with open(self.dir / 'rootfs.img', 'wb') as f:
+            f.write(os.urandom(70 * MIB))   # more tar than one 64 MiB block
+            f.truncate(80 * MIB)
+        (self.dir / 'manifest.json').write_text(json.dumps({'rootfs': 'rootfs.img', 'installBytes': 70 * MIB + 8192}))
+        self.tar = self.dir / 'os.tar'
+        subprocess.run(['tar', '-C', str(self.dir), *tar_sparse_flags(), '-cf', str(self.tar),
+                        'manifest.json', 'boot', 'rootfs.img'], check=True)
+
+    def split(self, *xz):
+        archive = self.dir / 'wizard-os-9.9.9.tar.xz'
+        with open(self.tar, 'rb') as src, open(archive, 'wb') as dst:
+            subprocess.run(['xz', '-0', *xz], stdin=src, stdout=dst, check=True)
+        return subprocess.run(['bash', str(SPLIT), str(archive), str(self.dir / 'out')], capture_output=True, text=True)
+
+    def test_one_block_is_refused(self):
+        r = self.split('-T1')
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn('unpack it on one core', r.stderr)
+        self.assertFalse((self.dir / 'out/latest.json').exists())
+
+    def test_blocks_like_build_image_are_published(self):
+        r = self.split('-T2', '--block-size=24MiB')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('xz blocks: 3 for', r.stdout)
+        self.assertIn('FEED_OK', r.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()

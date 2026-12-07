@@ -5,8 +5,10 @@
       Build time only. Leaves the factory disk with what's needed to reach a first chat: the App Manager stack,
       the shell, Files, Secret Drop and Hermes. Voice (transcriber), Browser and AI Accounts are uninstalled and
       their images and data removed; voice comes back on its own after first launch (`fetch-voice`), Browser and
-      AI Accounts install from the App Store or as a dependency the first time they're needed. With
-      --hermes-image the Hermes engine runs that image through a stock Runtipi user-config override.
+      AI Accounts install from the App Store or as a dependency the first time they're needed. On a disk from today's
+      WizardOS (stock stack) only voice is left out (try-wizard#339: its speaches image and Whisper model were about
+      2.7 GB of the 12 GB disk); `fetch-voice` installs it again after first launch, like the Linux release would.
+      With --hermes-image the Hermes engine runs that image through a stock Runtipi user-config override.
       The factory also points Hermes' terminal at this VM (stock `terminal.backend: ssh` to wizard@wizard-vm), so the
       agent builds and runs software with the tools installed here, not only what its image carries.
   wizard-apps fetch-voice
@@ -48,6 +50,9 @@ except ImportError:
 
 LATER = ["transcriber", "browser", "wizard-ai-accounts"]   # installed after first launch / on first use
 VOICE = "transcriber"
+# try-wizard#339: on today's stock stack only voice is left out of the disk; wizard-voice.service (fetch-voice ->
+# fetch_stock_voice) installs it again after first launch. Browser and AI Accounts stay: they have no way back yet.
+LATER_STOCK = [VOICE]
 STATUS = Path("/var/lib/wizard/voice.json")
 
 OVERRIDE = """\
@@ -103,15 +108,20 @@ def installed(c) -> set[str]:
 
 def stock_stack() -> bool:
     """A disk from today's WizardOS (try-wizard#266): os.sh installed the release exactly as on a Linux Wizard, with
-    no Mac Hermes image. Its default apps (voice included) stay as the release installed them."""
+    no Mac Hermes image. Its default apps stay as the release installed them, except voice (later_apps)."""
     return fresh_agent is None
+
+
+def later_apps() -> list[str]:
+    """Apps the factory leaves out of the disk because they come back by themselves after first launch."""
+    return LATER_STOCK if stock_stack() else LATER
 
 
 def factory(hermes_image: str | None) -> None:
     c = cli.Config()
     rt = c.runtipi()
     have = installed(c)
-    for app in ([] if stock_stack() else LATER):
+    for app in later_apps():
         if app in have:
             say("uninstall", app, json.dumps(cli.uninstall(c, app, force=True)))
     if hermes_image:
@@ -149,7 +159,7 @@ def factory(hermes_image: str | None) -> None:
     for app in PER_MAC:
         if app in installed(c):   # e.g. once the App Manager makes Messenger a new-box default: not in the shared disk
             say("uninstall", app, "(installed per Mac at first launch)", json.dumps(cli.uninstall(c, app, force=True)))
-    for app in ([] if stock_stack() else LATER) + PER_MAC:   # app data left behind by the uninstall (the Whisper model, Messenger's keys)
+    for app in later_apps() + PER_MAC:   # app data left behind by the uninstall (the Whisper model, Messenger's keys)
         p = c.runtipi_root / "app-data" / cli.STORE / app
         if p.exists():
             subprocess.run(["sudo", "rm", "-rf", str(p)], check=True)

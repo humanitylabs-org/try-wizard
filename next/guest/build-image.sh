@@ -168,8 +168,11 @@ echo "compress"; s=$(t)
 rm -f "$OUT/wizard-os-$VER.tar.xz"
 # GNU tar with sparse entries: the free space of rootfs.img (punched into holes above) stays holes, so the Mac's tar
 # (libarchive) writes only the used blocks when it unpacks. That roughly halves the disk needed to install.
+# xz in independent 24 MiB blocks (try-wizard#339): the Mac app decodes them on every core at once (WizardXZ), so the
+# unpack keeps up with the download; split-release.sh refuses an archive with bigger blocks. Not zstd: macOS's tar
+# can't read zstd without Homebrew, and it would make the download bigger.
 docker run --rm -v "$WORK:/w:ro" debian:trixie tar -C /w --sparse --hole-detection=raw -cf - manifest.json boot rootfs.img \
-  | xz -T0 -6 > "$OUT/wizard-os-$VER.tar.xz"
+  | xz -T0 -6 --block-size=24MiB > "$OUT/wizard-os-$VER.tar.xz"
 echo "compressed in $(( $(t) - s ))s"
 shasum -a 256 "$OUT/wizard-os-$VER.tar.xz" | tee "$OUT/wizard-os-$VER.tar.xz.sha256"
 ls -la "$OUT"
