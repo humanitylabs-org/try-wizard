@@ -169,9 +169,20 @@ class PageWhileInstalling(unittest.TestCase):
         self.assertIn("['claude', 'chatgpt', 'apikey', 'private'].includes(pick)", PAGE)
 
     def test_new_words_stay_short(self):
-        for text in ("You sign in as soon as WizardOS is ready.", "Almost done. WizardOS is still starting on this Mac."):
+        for text in ("You sign in once setup finishes.",):
             self.assertIn(text, PAGE)
             self.assertLessEqual(len(text.split()), 12)
+
+    def test_waiting_card_is_quiet(self):
+        # The bar above says how long; the card says nothing that could contradict it (Miguel, 7 Dec).
+        self.assertNotIn("Almost done", PAGE)
+        self.assertIn("$('#l3').textContent = ''   // the bar above already says how long", PAGE)
+
+    def test_install_line_is_one_stable_line_that_never_goes_back(self):
+        css = PAGE.split(".installline {", 1)[1].split("}", 1)[0]
+        for rule in ("white-space: nowrap", "text-overflow: ellipsis", "font-variant-numeric: tabular-nums", "height:"):
+            self.assertIn(rule, css)
+        self.assertIn("installShown = Math.max(installShown,", PAGE)
 
 
 if __name__ == "__main__":

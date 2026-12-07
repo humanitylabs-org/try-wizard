@@ -207,7 +207,7 @@ final class NoticeBarView: NSView {
             ownership.release()
             WizardGuestActivation.shared.onProgress = { [weak self] raw in
                 let text = WizardGuestUpdateNotice.progress(raw)   // try-wizard#228: say what a rollback does
-                self?.show("guest-activating", text)
+                self?.show("guest-activating", text, quiet: true)   // the setup page's one bar covers it
                 self?.onActivationStatus(text == WizardGuestUpdateNotice.rollingBack ? text : "Adding the latest \(WizardOSName.text) setup to this Mac…", false)
             }
             WizardGuestActivation.shared.onDone = { [weak self] error in
@@ -221,7 +221,8 @@ final class NoticeBarView: NSView {
                 // A failed try put the downloaded disk back: carry on with it rather than stop the first start.
                 // try-wizard#228: why it didn't go in, in owner words; offerBundledGuest then adds Finish updating.
                 if let error { NSLog("Wizard: fresh-install guest update did not go in: %@", error) }
-                self.show(error == nil ? "installed" : "failed", error.map { WizardGuestUpdateNotice.freshInstallFailed($0, osName: WizardOSName.text) } ?? "\(WizardOSName.text) is set up with the latest local software")
+                // Success needs no banner on a first setup; a failure still says why (Finish updating follows).
+                self.show(error == nil ? "installed" : "failed", error.map { WizardGuestUpdateNotice.freshInstallFailed($0, osName: WizardOSName.text) } ?? "Wizard is up to date", quiet: error == nil)
                 self.onGuestFinished()
             }
             WizardGuestActivation.shared.activate()
@@ -498,9 +499,11 @@ final class NoticeBarView: NSView {
     /// window included; the window adds no notice of its own.
     private func osUpdateTick() {}
     private var noticeToken = UUID()
-    private func show(_ state: String, _ text: String, retry: Bool = false, button: String? = nil, waiting: String? = nil) {
+    private func show(_ state: String, _ text: String, retry: Bool = false, button: String? = nil, waiting: String? = nil, quiet: Bool = false) {
         phase = state; message = text; label.stringValue = text; waitingFor = waiting
-        view.isHidden = false; height?.constant = 94
+        // quiet: the state is recorded (ui.json, status) but no banner shows. A fresh Mac's first setup has its own
+        // single progress bar on the setup page; a banner over it only added noise (Miguel, 7 Dec).
+        view.isHidden = quiet; height?.constant = quiet ? 0 : 94
         action.title = button ?? (retry ? "Retry" : "Update and restart")
         action.isEnabled = button != nil && !preparing || retry || ready != nil && !preparing
         // Offer the button only when it can do something (a ready update, a retry, finishing an update), not greyed

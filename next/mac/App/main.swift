@@ -1720,7 +1720,8 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     func pushEarlyInstall() {
         guard let early = earlySetup else { return }
         if let p = firstInstall {
-            early.install = (p.fraction(), [firstInstallLine, p.timeLeftText()].filter { !$0.isEmpty }.joined(separator: " · "))
+            // One bar and one short line across download, unpack, update and start: only the time left (Miguel, 7 Dec).
+            early.install = (p.fraction(), p.timeLeftText())
         }
         guard showingEarlySetup else { return }
         let line = early.applying ?? early.install.line
@@ -1734,7 +1735,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     func openSetupAfterInstall() {
         if let early = earlySetup, showingEarlySetup, early.brain == nil {
             NSLog("Wizard: WizardOS is ready; waiting for the owner to finish Name and Connect brain")
-            early.applying = "\(WizardOSName.text) is ready. Connect a brain to go on."
+            early.applying = "Ready"
             pushEarlyInstall()
             early.onAnswered = { [weak self, weak early] in
                 guard let self, let early, self.earlySetup === early else { return }
@@ -1749,7 +1750,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             return
         }
         early.onAnswered = nil
-        early.applying = "Handing your answers to \(WizardOSName.text)…"
+        early.applying = "Almost ready"
         pushEarlyInstall()
         early.handOver(to: WizardPrivateFirstSetup.setupURL) { [weak self] target in
             guard let self else { return }
