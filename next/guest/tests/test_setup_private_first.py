@@ -447,7 +447,7 @@ class PageAndMacSwitch(unittest.TestCase):
         self.assertIn("<b>Tinfoil</b>", lead)
         self.assertIn('<span class="tag" id="pfTag">Recommended</span>', lead)
         self.assertNotIn("chatgpt", lead.lower())
-        self.assertIn("Add one later as a second agent. Your private agent and its apps stay private.", self.html)
+        self.assertIn("Add Claude or ChatGPT later as a second agent.", self.html)
         self.assertIn("'/api/brain/private'", self.html)
         self.assertIn("private_first", self.html)
 

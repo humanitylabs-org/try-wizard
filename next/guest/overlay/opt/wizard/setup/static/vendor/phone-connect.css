@@ -44,6 +44,10 @@
 .pc .pc-again { margin-top: 14px; }
 .pc .pc-banner { margin: 0 0 10px; padding: 10px 12px; border-radius: 12px; background: var(--pc-surface); font-size: 14px; }
 .pc .pc-wall .pc-note { margin: 0; }
+.pc .pc-more { margin-top: 10px; color: var(--pc-muted); font-size: var(--wz-text-sm, 0.8125rem); }
+.pc .pc-more summary { cursor: pointer; width: max-content; }
+.pc .pc-more[open] summary { margin-bottom: 8px; }
+.pc .pc-more .pc-note { font-size: var(--wz-text-sm, 0.8125rem); }
 @media (max-width: 460px) { .pc .pc-pair { flex-direction: column; align-items: flex-start; } }
 
 /* Domain layout only; buttons, cards and rows are the shared kit above. */
@@ -51,6 +55,8 @@
 .pc .pc-flow-head h4 { margin:0; font-size:20px; line-height:1.3; color:var(--wz-text); text-transform:none; letter-spacing:normal; }
 .pc .pc-flow-step { margin:0 0 16px; padding:16px; }
 .pc .pc-flow-step h5 { margin:0 0 10px; font-size:16px; color:var(--wz-text); }
+.pc .pc-flow-step h5.pc-step-complete { display:flex; align-items:center; gap:10px; color:var(--pc-ok); }
+.pc .pc-step-complete .pc-check { flex:none; }
 .pc .pc-flow-step ol { margin:0; padding-left:20px; color:var(--wz-text-secondary); font-size:15px; line-height:1.6; }
 .pc .pc-flow-step .pc-qr { margin:12px auto; width:216px; height:216px; }
 .pc .pc-flow-step summary { font-size:16px; font-weight:600; cursor:pointer; }
