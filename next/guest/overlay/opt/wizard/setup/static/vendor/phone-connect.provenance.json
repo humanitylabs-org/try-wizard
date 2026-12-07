@@ -5,7 +5,7 @@
     "phone-connect.css": "web/core/phone-connect.css",
     "controls.css": "web/kit/controls.css"
   },
-  "commit": "a97d061ba8a9fc3cad77786050bbf64fda1f53aa",
+  "commit": "3c5ac5d0f73d782b2e019d15d7d337e79b2b51b3",
   "sha256": {
     "phone-connect.js": "110b64c95046c07b4cca05d9f1f24c077c792411454fdbbfd2b22af5c01e6532",
     "phone-connect.css": "d580094f2cac0f63f08f295202145c1228be6de3df866603c949109d4d396ccc",
