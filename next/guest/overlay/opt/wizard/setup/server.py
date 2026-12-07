@@ -1399,6 +1399,36 @@ async def post_claude(request: web.Request) -> web.Response:
         return web.json_response(public_state())
 
 
+async def post_claude_token(request: web.Request) -> web.Response:
+    """A Claude sign-in the Mac app finished while WizardOS was still installing (try-wizard#341): the owner answered
+    the brain step from the page the app carries, and the app hands the finished sign-in over once setup is up.
+    Saved like `post_claude`, then the wake-up check follows."""
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    token = str(body.get("token", "") if isinstance(body, dict) else "").strip()
+    if not token:
+        return json_error("Sign in with Claude again.")
+    refused = await refuse_if_private_first()
+    if refused:
+        return refused
+    if load_state().get("done"):
+        return json_error("Setup is already finished.", 409)
+    async with _codex_lifecycle:
+        with _codex_lock:
+            if _codex.get("status") != "idle":
+                return json_error("Cancel ChatGPT sign-in before changing brains.", 409)
+        try:
+            brain = await asyncio.to_thread(brain_exec, "claudetoken", {"token": token})
+        except Exception as error:
+            return json_error(str(error) or "Claude sign-in failed. Sign in again.")
+        _claude.clear()
+        save_state(brain=brain, verified=False)
+        await restart_hermes()
+        return web.json_response(public_state())
+
+
 def _session_id(payload: Any) -> str | None:
     if isinstance(payload, dict):
         inner = payload.get("session")
@@ -2476,6 +2506,7 @@ def build_app() -> web.Application:
         web.post("/api/brain/claude/start", post_claude_start),
         web.post("/api/brain/claude/open", post_claude_open),
         web.post("/api/brain/claude", post_claude),
+        web.post("/api/brain/claude/token", post_claude_token),
         web.post("/api/verify", post_verify),
         web.post("/api/finish", post_finish),
         web.get("/api/phone", get_phone),
