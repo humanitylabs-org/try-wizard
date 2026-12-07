@@ -20,13 +20,14 @@ PATTERNS = (
     re.compile("/Users/" + HOST_ALIAS + r"(?:/|\b)"),
 )
 
-# A GitHub Actions runner label list (`runs-on: ... ["self-hosted", ..., "<label>"]`) names a runner, not a host to
-# reach or a path: the sprint-mode release input picks the self-hosted Mac by its label (#355, #358).
-RUNNER_LABELS = re.compile(r"\[\s*['\"]self-hosted['\"](?:\s*,\s*['\"][\w.-]+['\"])*\s*\]")
+# Sprint mode (Miguel, 7 Dec; try-wizard#355): release.yml's off-by-default `on_thales` tick names the self-hosted Mac
+# by its runner label. Only this exact expression is a runner, not a host to reach or a path; next/mac/Tests/
+# test_release_workflow.py pins where it may appear.
+THALES_RUNNER = "${{ inputs.on_thales && fromJSON('[\"self-hosted\",\"macOS\",\"ARM64\",\"" + HOST_ALIAS + "\"]') || 'macos-15' }}"
 
 
 def personal(line):
-    return any(pattern.search(RUNNER_LABELS.sub("", line)) for pattern in PATTERNS)
+    return any(pattern.search(line.replace(THALES_RUNNER, "")) for pattern in PATTERNS)
 
 
 def historical(name):
@@ -95,11 +96,10 @@ class PortablePathsTests(unittest.TestCase):
                       'tools/thales-build.sh', 'https://wizard.example.ts.net']:
             self.assertFalse(any(p.search(value) for p in PATTERNS), value)
 
-    def test_runner_label_list_is_not_a_host(self):
-        label = "runs-on: ${{ inputs.x && fromJSON('[\"self-hosted\",\"macOS\",\"ARM64\",\"" + HOST_ALIAS + "\"]') || 'macos-15' }}"
-        self.assertFalse(personal(label))
-        self.assertTrue(personal(label + " ssh " + HOST_ALIAS + " true"))
-        self.assertTrue(personal("['" + HOST_ALIAS + "']"))
+    def test_only_the_sprint_runner_expression_is_allowed(self):
+        self.assertFalse(personal("    runs-on: " + THALES_RUNNER))
+        self.assertTrue(personal("    runs-on: " + THALES_RUNNER + " # ssh " + HOST_ALIAS + " true"))
+        self.assertTrue(personal("runs-on: ${{ fromJSON('[\"self-hosted\",\"" + HOST_ALIAS + "\"]') }}"))
 
     def test_receipt_allowlist_not_active_code(self):
         self.assertTrue(historical("docs/evidence/run/probe.sh"))
