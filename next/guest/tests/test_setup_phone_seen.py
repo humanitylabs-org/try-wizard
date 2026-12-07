@@ -44,7 +44,7 @@ class MacSeesThePhone(base.PhoneOnTheWizardsOwnTailscale):
         self.set_status(**RUNNING, Peer=self.peers(300))   # a handshake's worth, not a page
         view = self.get()
         self.assertEqual(view["step"], "serving")
-        self.assertNotIn("phoneSeen", json.loads((self.dir / "setup.json").read_text() or "{}")
+        self.assertNotIn("phoneOpened", json.loads((self.dir / "setup.json").read_text() or "{}")
                          if (self.dir / "setup.json").exists() else {})
 
     def test_the_phone_opening_wizard_moves_the_mac_on_and_is_remembered(self):
