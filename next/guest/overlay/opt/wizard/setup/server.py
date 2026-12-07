@@ -84,6 +84,13 @@ CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 CLAUDE_REDIRECT_URI = "https://platform.claude.com/oauth/code/callback"
 CLAUDE_SCOPE = "user:inference"
 
+# One onboarding on two devices (try-wizard#342). While setup isn't done this page is also on the Wizard's own
+# private address at SETUP_PATH (Tailscale Serve, the owner's tailnet login only), and Wizard UX on the owner's phone
+# opens it instead of starting a Welcome of its own. Marker in /api/state so Wizard UX knows it is this page.
+SETUP_KIND = "wizard-mac-setup/1"
+SETUP_PATH = "/wizard-setup"
+SETUP_STEPS = {"1", "2", "3", "bring", "4", "5"}
+
 _state_lock = threading.Lock()
 _codex: dict[str, Any] = {"status": "idle"}
 _codex_lock = threading.RLock()
@@ -170,6 +177,14 @@ def public_state() -> dict[str, Any]:
         "firstSessionId": state.get("firstSessionId"),
         "uxOrigin": PUBLIC_UX_ORIGIN,
         "bring": state.get("bring"),
+        # One onboarding on two devices (try-wizard#342): the step the owner is on, which device moved it there, and
+        # whether the owner's phone has opened this Wizard. The Mac and the phone both follow these.
+        "setup": SETUP_KIND,
+        "step": state.get("step"),
+        "stepBy": state.get("stepBy"),
+        "stepAt": state.get("stepAt"),
+        "verifyReply": state.get("verifyReply") if state.get("verified") else None,
+        "phoneSeen": bool(state.get("phoneSeenAt")),
     }
 
 
@@ -253,6 +268,47 @@ def write_shell_settings(name: str) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(settings, indent=1) + "\n")
     tmp.replace(path)
+
+
+async def apply_shell_name(name: str) -> None:
+    """Give the Agent Service the Wizard's name, where every device's Wizard UX reads it (try-wizard#342).
+
+    The 0.4.0 disk runs the Service as the `wizard-shell` app, which reads its settings.json file. Today's boxes run it
+    as the `wizard-agent-service` app, which keeps that file in its own data folder, so the file write never reached
+    it and a paired phone asked for a name again: there the name goes through the Service's own settings API, as
+    Wizard UX's Name your Wizard does (GET, then PUT the whole agent block back with the new name). Raises when the
+    name did not get there."""
+    if app_dir("wizard-shell") is not None:
+        await asyncio.to_thread(write_shell_settings, name)
+        return
+    status, current = await shell("GET", "/wizard/v1/settings", timeout=10)
+    if status != 200 or not isinstance(current, dict):
+        raise RuntimeError(f"the Agent Service settings answered {status}")
+    settings: Any = current.get("settings")
+    agent: Any = settings.get("agent") if isinstance(settings, dict) else None
+    agent = agent if isinstance(agent, dict) else {}
+    status, saved = await shell("PUT", "/wizard/v1/settings", {"agent": {**agent, "name": name}}, timeout=15,
+                                headers={"Origin": PUBLIC_UX_ORIGIN})
+    got = ((saved.get("settings") or {}).get("agent") or {}).get("name") if isinstance(saved, dict) else None
+    if status >= 300 or got not in (None, name):
+        raise RuntimeError(f"the Agent Service did not take the name ({status})")
+
+
+async def mark_service_setup_seen() -> bool:
+    """Tell the Agent Service the first run is done (POST /wizard/v1/setup/seen, what Wizard UX's Welcome posts when it
+    ends), so no device starts a Welcome of its own: Mac setup is this Wizard's onboarding (try-wizard#342). Sent once
+    the brain has answered and again at finish; best effort, idempotent on the Service's side."""
+    if load_state().get("serviceSeen"):
+        return True
+    try:
+        status, _ = await shell("POST", "/wizard/v1/setup/seen", {}, timeout=10, headers={"Origin": PUBLIC_UX_ORIGIN})
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+        return False
+    if status < 300:
+        save_state(serviceSeen=True)
+        return True
+    print(f"setup: the Agent Service answered {status} to setup/seen", flush=True)
+    return False
 
 
 async def restart_hermes() -> None:
@@ -751,6 +807,7 @@ async def first_chat_via_service(state: dict[str, Any], private: dict[str, Any])
     if not reply or _REFUSED.search(reply) and re.search(r"Provider said:", reply, re.IGNORECASE):
         return wake_up_failure(state, reply, None if reply else "no reply in time")
     save_state(verified=True, verifyReply=reply)
+    await mark_service_setup_seen()   # the brain answered: no device starts its own Welcome (#342)
     return web.json_response({"reply": reply, **public_state()})
 
 
@@ -1011,7 +1068,9 @@ async def post_voice_retry(_: web.Request) -> web.Response:
 async def same_origin_mutations(request: web.Request, handler):
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         origin = request.headers.get("Origin")
-        if ((origin is not None and origin != f"{request.scheme}://{request.host}")
+        # Over the tailnet (try-wizard#342) Serve ends https and passes plain http on: the page's own origin is https.
+        own = {f"{request.scheme}://{request.host}"} | ({f"https://{request.host}"} if via_serve(request) else set())
+        if ((origin is not None and origin not in own)
                 or request.headers.get("Sec-Fetch-Site") == "cross-site"):
             return json_error("Cross-origin mutations are not allowed.", 403)
     return await handler(request)
@@ -1029,6 +1088,182 @@ async def json_api_errors(request: web.Request, handler):
             raise
         log_failure(f"{request.method} {request.path}")
         return json_error(storage_problem(error) or "Something went wrong on your Wizard. Try again.", 500)
+
+
+# ── one onboarding on two devices (try-wizard#342) ─────────────────────────
+# Mac setup is this Wizard's one onboarding, and its state is here (setup.json): name, brain, the step the owner is
+# on, done. The owner's phone gets the same page on the Wizard's own private address: while setup isn't done this
+# server publishes itself on the shell's Tailscale Serve port at SETUP_PATH (the same way `wam links` publishes the
+# Store's paths; Serve strips the path before it reaches here), and Wizard UX on the phone opens it instead of a
+# Welcome of its own. Either device moves the step on (POST /api/step) and the other follows by polling /api/state.
+# Over Serve only the owner's own tailnet login gets in, and only the onboarding itself (SERVE_ROUTES), never the
+# Mac-only parts (bring, the Hermes import, backups). The route comes off once setup is done.
+SERVE_ROUTES = (("GET", "/"), ("GET", "/healthz"), ("GET", "/api/state"), ("POST", "/api/step"),
+                ("POST", "/api/name"), ("POST", "/api/portrait"), ("GET", "/api/portrait"), ("POST", "/api/brain"),
+                ("POST", "/api/brain/private"), ("POST", "/api/brain/chatgpt/start"), ("GET", "/api/brain/chatgpt"),
+                ("POST", "/api/brain/chatgpt/open"), ("POST", "/api/brain/chatgpt/cancel"),
+                ("POST", "/api/brain/claude/start"), ("POST", "/api/brain/claude/open"), ("POST", "/api/brain/claude"),
+                ("POST", "/api/verify"), ("POST", "/api/finish"), ("GET", "/api/phone"), ("GET", "/api/voice/status"))
+SERVE_ROUTE_EVERY_S = float(os.environ.get("WIZARD_SETUP_ROUTE_EVERY_S", "20"))
+_finish_lock = asyncio.Lock()
+_owner: dict[str, Any] = {"login": None, "at": -float("inf")}
+
+
+def via_serve(request: web.Request) -> bool:
+    """True for a request that came over the tailnet (Tailscale Serve), not from the Mac's own window.
+
+    The Mac reaches this server on its loopback bridge (127.0.0.1:48030, no proxy headers). Serve always adds
+    X-Forwarded-For and keeps the tailnet Host; it also adds Tailscale-User-Login for a tailnet user. Only those
+    headers count: the Mac window must never be mistaken for the phone (and refused) because of its Host."""
+    return bool(request.headers.get("X-Forwarded-For") or request.headers.get("Tailscale-User-Login"))
+
+
+def owner_login() -> str | None:
+    """The tailnet login this Wizard's own Tailscale is signed in as (the owner), cached for 30 s."""
+    now = time.monotonic()
+    if now - _owner["at"] < 30:
+        return _owner["login"]
+    login = None
+    st = _box_tailscale_json("status")
+    if st and st.get("BackendState") == "Running":
+        uid = (st.get("Self") or {}).get("UserID")
+        user = (st.get("User") or {}).get(str(uid)) if uid is not None else None
+        login = str((user or {}).get("LoginName") or "").strip().lower() or None
+    _owner.update(login=login, at=now)
+    return login
+
+
+def done_target(state: dict[str, Any], request: web.Request | None = None) -> str:
+    """Where a device lands once setup is done: its first chat (or the private agent's Chats). The Mac opens the
+    Wizard on its own window address; the phone stays on the Wizard's private address it came in on."""
+    base = UX_PATH if request is not None and via_serve(request) else f"{PUBLIC_UX_ORIGIN}{UX_PATH}"
+    private = private_brain(state)
+    if private:
+        return f"{base}?agent={private['agent']}"
+    session_id = state.get("firstSessionId")
+    return f"{base}?session={session_id}" if session_id else base
+
+
+def note_phone(request: web.Request) -> None:
+    """The owner's phone opened this page over the tailnet: that is the phone step done (the Mac moves on by itself)."""
+    if via_serve(request) and not load_state().get("phoneSeenAt"):
+        save_state(phoneSeenAt=time.time())
+
+
+@web.middleware
+async def serve_owner_only(request: web.Request, handler):
+    """Over the tailnet: the onboarding only, for the owner only, only until setup is done."""
+    if not via_serve(request):
+        return await handler(request)
+    if (request.method, request.path) not in SERVE_ROUTES and not request.path.startswith("/static/"):
+        return json_error("Not found.", 404)
+    who = str(request.headers.get("Tailscale-User-Login") or "").strip().lower()
+    owner = await asyncio.to_thread(owner_login)
+    if not who or not owner or who != owner:
+        return json_error("Only this Wizard's owner can open its setup.", 403)
+    if request.path.startswith("/api/") or request.path == "/":
+        note_phone(request)
+    return await handler(request)
+
+
+async def post_step(request: web.Request) -> web.Response:
+    """The step this device just showed, so the other device follows (try-wizard#342). `by` names the page."""
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    step = str(body.get("step")) if isinstance(body, dict) else ""
+    by = str(body.get("by") or "")[:40] if isinstance(body, dict) else ""
+    if step not in SETUP_STEPS:
+        return json_error("Unknown step.")
+    if not load_state().get("done"):
+        save_state(step=step, stepBy=by, stepAt=time.time())
+    return web.json_response(public_state())
+
+
+def serve_setup_route(on: bool) -> bool | None:
+    """Publish (on) or take off this page at SETUP_PATH on the shell's Serve port. None: no Serve to use here."""
+    st = _box_tailscale_json("status")
+    if not st or st.get("BackendState") != "Running":
+        return None
+    host = str((st.get("Self") or {}).get("DNSName") or "").rstrip(".")
+    port = _shell_port()
+    serve = _box_tailscale_json("serve", "status")
+    if not host or not _served_origin(serve, host, port):
+        return None   # the shell isn't on the tailnet yet (`wam links`): nothing to sit next to
+    handlers = (((serve or {}).get("Web") or {}).get(f"{host}:{port}") or {}).get("Handlers") or {}
+    mine = [p for p in handlers if p.rstrip("/") == SETUP_PATH] if isinstance(handlers, dict) else []
+    if on and not mine:
+        p = _run_quiet(_as_root([TAILSCALE, "serve", "--bg", f"--https={port}", f"--set-path={SETUP_PATH}",
+                                 f"http://127.0.0.1:{PORT}"]), 60)
+        return bool(p is not None and p.returncode == 0)
+    if not on and mine:
+        p = _run_quiet(_as_root([TAILSCALE, "serve", f"--https={port}", f"--set-path={SETUP_PATH}", "off"]), 60)
+        return bool(p is not None and p.returncode == 0)
+    return on
+
+
+async def finish_cleanup() -> None:
+    """Setup is done: no device starts a Welcome of its own, and the setup page leaves the private address."""
+    await mark_service_setup_seen()
+    try:
+        await asyncio.to_thread(serve_setup_route, False)
+    except Exception:
+        log_failure("Taking the setup page off the private address")
+
+
+async def settle_done_setup() -> bool:
+    """A Wizard whose Mac setup finished before this version (try-wizard#342): its Agent Service never heard setup was
+    seen and, on today's boxes, never got the name, so a phone paired now would start its own Welcome at Name your
+    Wizard. Tell it both, once; a name changed since in Wizard is kept. False: the Service didn't answer, try later."""
+    await finish_cleanup()
+    state = load_state()
+    if not state.get("serviceSeen"):
+        return False
+    if not state.get("name") or state.get("nameSynced"):
+        return True
+    try:
+        status, current = await shell("GET", "/wizard/v1/settings", timeout=10)
+        if status != 200 or not isinstance(current, dict):
+            return False
+        settings: Any = current.get("settings")
+        agent: Any = settings.get("agent") if isinstance(settings, dict) else None
+        now = str(agent.get("name") or "").strip() if isinstance(agent, dict) else ""
+        if not now or now.lower() == "wizard":
+            await apply_shell_name(state["name"])
+        save_state(nameSynced=True)
+        return True
+    except Exception:
+        log_failure("Giving the Agent Service the Wizard's name")
+        return False
+
+
+async def keep_setup_route(_: web.Application) -> None:
+    """While setup runs, keep the page on the private address (Tailscale may be signed in at any step); after it, off."""
+    while True:
+        await asyncio.sleep(SERVE_ROUTE_EVERY_S)
+        try:
+            done = bool(load_state().get("done"))
+            if done and await settle_done_setup():
+                return
+            if done:
+                continue
+            await asyncio.to_thread(serve_setup_route, True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log_failure("Publishing the setup page on the private address")
+
+
+async def start_route_keeper(app: web.Application) -> None:
+    if os.environ.get("WIZARD_SETUP_SERVE_ROUTE", "1") != "0":
+        app["route_keeper"] = asyncio.create_task(keep_setup_route(app))
+
+
+async def stop_route_keeper(app: web.Application) -> None:
+    task = app.get("route_keeper")
+    if task:
+        task.cancel()
 
 
 # ── HTTP ───────────────────────────────────────────────────────────────────
@@ -1057,6 +1292,8 @@ def storage_problem(error: BaseException) -> str | None:
 
 async def index(request: web.Request) -> web.StreamResponse:
     state = load_state()
+    if state.get("done") and via_serve(request):
+        raise web.HTTPFound(done_target(state, request))   # the phone, after setup (try-wizard#342)
     if state.get("done") and request.query.get("setup") != "1":
         session_id = state.get("firstSessionId")
         target = f"{PUBLIC_UX_ORIGIN}{UX_PATH}"
@@ -1076,8 +1313,11 @@ async def healthz(_: web.Request) -> web.Response:
     return web.Response(text="ok", headers={"Access-Control-Allow-Origin": "*"})
 
 
-async def get_state(_: web.Request) -> web.Response:
-    return web.json_response({**public_state(), "privateFirst": await private_first(),
+async def get_state(request: web.Request) -> web.Response:
+    state = load_state()
+    # The device asking: the phone (over the tailnet) or the Mac; when setup is done, where this device lands (#342).
+    extra = {"viaPhone": via_serve(request), "target": done_target(state, request) if state.get("done") else None}
+    return web.json_response({**public_state(), **extra, "privateFirst": await private_first(),
                               "bringOffered": await bring_offered()})
 
 
@@ -1168,7 +1408,7 @@ async def post_name(request: web.Request) -> web.Response:
         status = 507 if error.errno in (errno.ENOSPC, errno.EDQUOT) else 500
         return json_error(storage_problem(error) or "Your Wizard could not save the name. Try again.", status)
     try:  # best effort like SOUL.md below: the name is saved, finish applies the shell settings again
-        await asyncio.to_thread(write_shell_settings, name)
+        await apply_shell_name(name)
     except Exception:
         log_failure("Writing the shell settings")
         try:
@@ -1296,7 +1536,9 @@ async def post_codex_open(request: web.Request) -> web.Response:
         with _codex_lock:
             if not attempt or _codex.get("attempt") != attempt or _codex.get("status") != "waiting":
                 return json_error("This sign-in attempt is no longer waiting.", 409)
-        return web.json_response({"opened": await asyncio.to_thread(open_on_mac, CODEX_DEVICE_URL), "attempt": attempt})
+        # On the phone (try-wizard#342) the page shows the link to tap; opening it on the Mac would help nobody.
+        opened = False if via_serve(request) else await asyncio.to_thread(open_on_mac, CODEX_DEVICE_URL)
+        return web.json_response({"opened": opened, "attempt": attempt})
 
 
 async def post_codex_cancel(request: web.Request) -> web.Response:
@@ -1366,7 +1608,9 @@ async def post_claude_open(request: web.Request) -> web.Response:
     attempt = _attempt_id((await request.json()).get("attempt"))
     if not attempt or _claude.get("attempt") != attempt:
         return json_error("This sign-in is no longer current. Sign in with Claude again.", 409)
-    return web.json_response({"opened": await asyncio.to_thread(open_on_mac, _claude["url"]), "attempt": attempt})
+    # On the phone (try-wizard#342) the page shows the link to tap; opening it on the Mac would help nobody.
+    opened = False if via_serve(request) else await asyncio.to_thread(open_on_mac, _claude["url"])
+    return web.json_response({"opened": opened, "attempt": attempt})
 
 
 async def post_claude(request: web.Request) -> web.Response:
@@ -1680,6 +1924,7 @@ async def post_verify(_: web.Request) -> web.Response:
     if not ok:
         return wake_up_failure(state, text, detail)
     save_state(verified=True, verifyReply=text)
+    await mark_service_setup_seen()   # the brain answered: no device starts its own Welcome (#342)
     return web.json_response({"reply": text, **public_state()})
 
 
@@ -1775,6 +2020,7 @@ async def try_other_chatgpt_models(state: dict[str, Any], name: str, said: str) 
         if ok:
             brain["model"] = model
             save_state(brain=brain, verified=True, verifyReply=text)
+            await mark_service_setup_seen()   # the brain answered: no device starts its own Welcome (#342)
             return web.json_response({"reply": text, **public_state()})
         said = _provider_said(text or (str(detail) if detail else "")) or said
         refused.add(family(model))
@@ -1791,9 +2037,24 @@ FIRST_TASK = (
 )
 
 
-async def post_finish(_: web.Request) -> web.Response:
-    """Open the first chat the way Wizard UX does (through the Agent Service) and start its first run."""
-    state = load_state()
+async def post_finish(request: web.Request) -> web.Response:
+    """Open the first chat the way Wizard UX does (through the Agent Service) and start its first run.
+
+    One onboarding on two devices (try-wizard#342): the Mac and the phone may both press Start chatting. The first
+    chat is made once, under a lock; a later or second Finish gets that same chat, at its own device's address."""
+    async with _finish_lock:
+        state = load_state()
+        if state.get("done"):
+            await finish_cleanup()
+            return web.json_response({"target": done_target(state, request), **public_state()})
+        answer = await _post_finish(state)
+        if answer.status < 300:
+            await finish_cleanup()
+            return web.json_response({"target": done_target(load_state(), request), **public_state()})
+        return answer
+
+
+async def _post_finish(state: dict[str, Any]) -> web.Response:
     name = state.get("name") or "Wizard"
     if not state.get("verified"):
         return json_error("Your Wizard's brain hasn't answered yet. Go back and connect a brain that works.", 409)
@@ -1805,7 +2066,7 @@ async def post_finish(_: web.Request) -> web.Response:
             pass
     if state.get("shellSettingsPending"):
         try:
-            await asyncio.to_thread(write_shell_settings, name)
+            await apply_shell_name(name)
             save_state(shellSettingsPending=False)
         except Exception:
             log_failure("Writing the shell settings at finish")
@@ -2151,7 +2412,11 @@ def _box_phone_status(start: bool) -> dict[str, Any] | None:
             return payload
         origin = _served_origin(_box_tailscale_json("serve", "status"), host, _shell_port())
         if origin:
-            payload.update(step="serving", wizard_url=origin + "/")
+            # A phone that has talked to this Wizard over the tailnet has opened it (try-wizard#342: the Mac's phone
+            # step used to wait for ever here). A phone that only joined the tailnet has sent this Wizard nothing.
+            talked = any(isinstance(p, dict) and str(p.get("OS") or "").lower() in PHONE_OSES and p.get("Online") is True
+                         and int(p.get("RxBytes") or 0) > 0 for p in (st.get("Peer") or {}).values())
+            payload.update(step="phone_seen" if talked else "serving", wizard_url=origin + "/")
         else:
             _box_links_kick()   # signed in and HTTPS on: the shell is being published ("Setting up the secure address")
             payload["step"] = "https"
@@ -2171,9 +2436,16 @@ async def _phone_status() -> tuple[int, Any]:
     return (200, box) if box is not None else (status, payload)
 
 
+def phone_seen_here(view: dict[str, Any]) -> dict[str, Any]:
+    """The owner's phone opened the setup page over the tailnet (try-wizard#342): that is the phone step done."""
+    if view.get("step") not in (None, "unavailable", "phone_seen") and load_state().get("phoneSeenAt"):
+        view["step"] = "phone_seen"
+    return view
+
+
 async def get_phone(_: web.Request) -> web.Response:
     (status, payload), apps = await asyncio.gather(_phone_status(), phone_apps())
-    return web.json_response({**_phone_view(status, payload), **apps})
+    return web.json_response({**phone_seen_here(_phone_view(status, payload)), **apps})
 
 
 async def post_phone_start(_: web.Request) -> web.Response:
@@ -2188,7 +2460,7 @@ async def post_phone_start(_: web.Request) -> web.Response:
     else:
         box = await asyncio.to_thread(box_phone_status, True)
         status, payload = (200, box) if box is not None else (status, payload)
-    return web.json_response({**_phone_view(status, payload), **await phone_apps()})
+    return web.json_response({**phone_seen_here(_phone_view(status, payload)), **await phone_apps()})
 
 
 async def post_phone_open(request: web.Request) -> web.Response:
@@ -2486,13 +2758,17 @@ async def brand_app_mark(request: web.Request) -> web.StreamResponse:
 
 
 def build_app() -> web.Application:
-    app = web.Application(client_max_size=8 * 1024 * 1024, middlewares=[json_api_errors, same_origin_mutations])
+    app = web.Application(client_max_size=8 * 1024 * 1024,
+                          middlewares=[json_api_errors, serve_owner_only, same_origin_mutations])
+    app.on_startup.append(start_route_keeper)
+    app.on_cleanup.append(stop_route_keeper)
     app.add_routes([
         web.get("/api/voice/status", get_voice_status),
         web.post("/api/voice/retry", post_voice_retry),
         web.get("/", index),
         web.get("/healthz", healthz),
         web.get("/api/state", get_state),
+        web.post("/api/step", post_step),
         web.post("/api/name", post_name),
         web.post("/api/portrait", post_portrait),
         web.get("/api/portrait", get_portrait),
