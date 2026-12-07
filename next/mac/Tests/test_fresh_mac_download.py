@@ -30,7 +30,9 @@ class FreshMacDownload(unittest.TestCase):
         self.assertNotIn('didReceive data', installer)
         install = body('    func install() {')
         self.assertIn('WizardOSDownload(items:', install)
-        self.assertIn('self.unpack(files)', install)
+        # try-wizard#328: checked parts go to the unpack while the next part downloads, through files only.
+        self.assertIn('dl.onPartReady = { _, file in parts.add(file) }', install)
+        self.assertIn('self.unpack(parts, total: archiveBytes, picked: nil)', install)
         self.assertNotIn('startTar', install)
         # The kept download needs room too.
         self.assertIn('checkFreeSpace(install: feed.totalInstallBytes + archiveBytes)', install)
