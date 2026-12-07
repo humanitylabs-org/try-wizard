@@ -30,7 +30,7 @@ class SplitReleaseRefusesDenseRootfs(unittest.TestCase):
         (self.dir / 'boot/vmlinux').write_bytes(b'k' * 4096)
         (self.dir / 'boot/initrd').write_bytes(b'i' * 4096)
 
-    def pack(self, rootfs_written_zeros, install_bytes):
+    def pack(self, rootfs_written_zeros, install_bytes, **extra):
         img = self.dir / 'rootfs.img'
         with open(img, 'wb') as f:
             f.write(os.urandom(MIB))
@@ -38,7 +38,7 @@ class SplitReleaseRefusesDenseRootfs(unittest.TestCase):
                 f.write(bytes(31 * MIB))            # zerofree's output: zeros that are still allocated
             else:
                 f.truncate(32 * MIB)                 # free space as holes
-        (self.dir / 'manifest.json').write_text(json.dumps({'rootfs': 'rootfs.img', 'installBytes': install_bytes}))
+        (self.dir / 'manifest.json').write_text(json.dumps({'rootfs': 'rootfs.img', 'installBytes': install_bytes, **extra}))
         archive = self.dir / 'wizard-os-9.9.9.tar.xz'
         subprocess.run(['tar', '-C', str(self.dir), *tar_sparse_flags(), '-cJf', str(archive),
                         'manifest.json', 'boot', 'rootfs.img'], check=True)
@@ -64,6 +64,17 @@ class SplitReleaseRefusesDenseRootfs(unittest.TestCase):
         feed = json.loads((self.dir / 'out/latest.json').read_text())
         self.assertEqual(feed['minAppBuild'], 354)
         self.assertEqual(feed['url'], '9.9.9/wizard-os-9.9.9.tar.xz')
+
+    def test_the_feed_says_which_wizardos_the_disk_carries(self):
+        # try-wizard#338: a disk is rebuilt every night; its feed names the WizardOS release and the commit it came from.
+        r = self.split(self.pack(rootfs_written_zeros=False, install_bytes=MIB + 8192, sourceCommit='abc123',
+                                 provision={'wizardos_release': '0.3.656'}))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        feed = json.loads((self.dir / 'out/latest.json').read_text())
+        self.assertEqual((feed['wizardosRelease'], feed['sourceCommit']), ('0.3.656', 'abc123'))
+        r = self.split(self.pack(rootfs_written_zeros=False, install_bytes=MIB + 8192))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('wizardosRelease', json.loads((self.dir / 'out/latest.json').read_text()))
 
     def test_full_disk_install_bytes_is_refused(self):
         # What the 0.4.0 feed shipped: installBytes = rootfs size + boot files.

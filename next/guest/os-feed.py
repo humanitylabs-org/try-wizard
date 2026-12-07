@@ -7,6 +7,12 @@
       each one back through the public domain and checks its SHA-256, then writes <channel>/latest.json last.
       Refuses a version that is not above the public os/latest.json.
 
+  os-feed.py plan --event <github event> [--schedule <cron>] --nightly <cron> [--version <x.y.z|next>]
+      Which disk this run builds (try-wizard#338), written as version=<x.y.z or empty> to GITHUB_OUTPUT. The nightly
+      schedule and a manual `next` take the next free version: one above os/ and os-beta/latest.json, skipping any
+      version already published on os/, os-beta/ or os-dryrun/. A typed version must be 0.6.0+ and unpublished.
+      Any other run (the 6-hourly train) builds nothing.
+
   os-feed.py promote --public-build <build of the live mac/appcast.xml>
       The release train for the disk, like mac/: takes os-beta/latest.json when its version is above os/latest.json and
       the public Mac app already accepts it (the feed's minAppBuild <= --public-build; older apps refuse a disk newer
@@ -255,9 +261,74 @@ def promote(public_build: int, tmp: Path) -> bool:
     return True
 
 
+def published(version: str) -> list:
+    """The channels that already hold disk <version> (any archive part or the single-file archive)."""
+    held = []
+    for channel in ("os",) + CHANNELS:
+        for name in (f"wizard-os-{version}.tar.xz.part00", f"wizard-os-{version}.tar.xz"):
+            r = subprocess.run(["curl", "-sS", "-o", "/dev/null", "-I", "-w", "%{http_code}",
+                                f"{DOWNLOADS}/{channel}/{version}/{name}?v={os.environ.get('GITHUB_RUN_ID', 'local')}"],
+                               capture_output=True, text=True)
+            code = r.stdout.strip()
+            if code == "200":
+                held.append(channel)
+                break
+            if code not in ("404", "403"):
+                raise Refused(f"could not tell whether {channel}/{version}/ is published (HTTP {code or 'none'})")
+    return held
+
+
+def next_version(tmp: Path) -> str:
+    """One above the public and the tester disk (never below 0.6.0), skipping any version already used on os/,
+    os-beta/ or os-dryrun/ (dry runs try any number, so they never set the next one)."""
+    top = (0, 6, 0)
+    for channel in ("os", "os-beta"):
+        feed, _ = fetch_json(f"{channel}/latest.json", tmp)
+        try:
+            top = max(top, version_tuple((feed or {}).get("version", "0.0.0")))
+        except Refused:
+            pass
+    major, minor, patch = top
+    for _ in range(100):
+        patch += 1
+        version = f"{major}.{minor}.{patch}"
+        if not published(version):
+            return version
+    raise Refused(f"no free disk version above {'.'.join(map(str, top))}")
+
+
+def plan(event: str, schedule: str, nightly: str, wanted: str, tmp: Path) -> str:
+    """Which disk this run builds ('' = only the release train).
+
+    try-wizard#338: a new Mac should get a disk built from last night's WizardOS, so the nightly schedule builds one by
+    itself with the next free version. A manual run builds the version typed in, or the next free one for `next`.
+    The other schedule (every 6 hours) only runs the train."""
+    wanted = "".join((wanted or "").split())
+    if event == "workflow_dispatch" and wanted and wanted != "next":
+        if version_tuple(wanted) < (0, 6, 0):
+            raise Refused("disk versions start at 0.6.0 (the app treats 0.3.0 and 0.4.0 as the October disks)")
+        held = published(wanted)
+        if held:
+            raise Refused(f"{held[0]}/{wanted}/ is already published: pick a new version (or type next)")
+        say(f"Building WizardOS disk {wanted} for Mac (typed in).")
+        return wanted
+    if (event == "workflow_dispatch" and wanted == "next") or (event == "schedule" and schedule == nightly):
+        version = next_version(tmp)
+        say(f"Building WizardOS disk {version} for Mac from today's WizardOS "
+            f"({'nightly' if event == 'schedule' else 'next free version'}).")
+        return version
+    say("No disk to build in this run: only the release train.")
+    return ""
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    n = sub.add_parser("plan")
+    n.add_argument("--event", required=True)
+    n.add_argument("--schedule", default="")
+    n.add_argument("--nightly", required=True, help="the cron line of the nightly build")
+    n.add_argument("--version", default="")
     p = sub.add_parser("publish")
     p.add_argument("feed_dir", type=Path)
     p.add_argument("--channel", default="os-beta")
@@ -266,7 +337,13 @@ def main() -> int:
     a = ap.parse_args()
     with tempfile.TemporaryDirectory() as d:
         try:
-            if a.cmd == "publish":
+            if a.cmd == "plan":
+                version = plan(a.event, a.schedule, a.nightly, a.version, Path(d))
+                out = os.environ.get("GITHUB_OUTPUT")
+                if out:
+                    with open(out, "a") as f:
+                        f.write(f"version={version}\n")
+            elif a.cmd == "publish":
                 publish(a.feed_dir, a.channel, Path(d))
             else:
                 promoted = promote(a.public_build, Path(d))

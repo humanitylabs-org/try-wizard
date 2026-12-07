@@ -200,6 +200,65 @@ class OSFeed(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn('nothing to promote', r.stdout)
 
+    # try-wizard#338: the nightly run builds a disk by itself, with the next free version.
+    NIGHTLY = '23 1 * * *'
+
+    def plan(self, event, schedule='', version=''):
+        out = self.dir / 'output'
+        out.unlink(missing_ok=True)
+        r = self.run_feed('plan', '--event', event, '--schedule', schedule, '--nightly', self.NIGHTLY,
+                          '--version', version)
+        lines = out.read_text().splitlines() if out.exists() else []
+        return r, next((l.split('=', 1)[1] for l in lines if l.startswith('version=')), None)
+
+    def put(self, key, data=b'x'):
+        (self.bucket / key).parent.mkdir(parents=True, exist_ok=True)
+        (self.bucket / key).write_bytes(data)
+
+    def test_the_nightly_run_builds_the_next_free_version(self):
+        # Today: os/ and os-beta/ serve 0.6.0; a dry run once used 0.6.90, and 0.6.1 was already used for a dry run.
+        for ch in ('os', 'os-beta'):
+            self.put(f'{ch}/latest.json', json.dumps({'version': '0.6.0'}).encode())
+            self.put(f'{ch}/0.6.0/wizard-os-0.6.0.tar.xz.part00')
+        self.put('os-dryrun/latest.json', json.dumps({'version': '0.6.90'}).encode())
+        self.put('os-dryrun/0.6.1/wizard-os-0.6.1.tar.xz.part00')
+        r, v = self.plan('schedule', self.NIGHTLY)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(v, '0.6.2')
+        self.assertIn('nightly', r.stdout)
+        # A manual `next` does the same; the tester disk being ahead of os/ counts too.
+        self.put('os-beta/latest.json', json.dumps({'version': '0.6.4'}).encode())
+        r, v = self.plan('workflow_dispatch', version='next')
+        self.assertEqual((r.returncode, v), (0, '0.6.5'), r.stderr)
+
+    def test_the_first_nightly_disk_when_nothing_above_0_4_is_published(self):
+        r, v = self.plan('schedule', self.NIGHTLY)
+        self.assertEqual((r.returncode, v), (0, '0.6.1'), r.stderr)
+
+    def test_the_six_hourly_schedule_and_an_empty_manual_run_only_run_the_train(self):
+        for event, schedule in (('schedule', '17 */6 * * *'), ('workflow_dispatch', '')):
+            r, v = self.plan(event, schedule)
+            self.assertEqual((r.returncode, v), (0, ''), r.stderr)
+            self.assertIn('only the release train', r.stdout)
+
+    def test_a_typed_version_is_checked(self):
+        self.put('os-beta/0.6.0/wizard-os-0.6.0.tar.xz.part00')
+        r, v = self.plan('workflow_dispatch', version=' 0.7.0 ')
+        self.assertEqual((r.returncode, v), (0, '0.7.0'), r.stderr)
+        for typed, why in (('0.6.0', 'already published'), ('0.4.1', 'start at 0.6.0'), ('0.6', 'not a disk version'),
+                           ('$(id)', 'not a disk version')):
+            r, v = self.plan('workflow_dispatch', version=typed)
+            self.assertEqual(r.returncode, 1, typed)
+            self.assertIn(why, r.stderr)
+            self.assertIsNone(v)
+
+    def test_an_unreadable_downloads_site_builds_nothing(self):
+        r = subprocess.run(['python3', str(FEED), 'plan', '--event', 'schedule', '--schedule', self.NIGHTLY,
+                            '--nightly', self.NIGHTLY], env={**self.env, 'DOWNLOADS': 'http://127.0.0.1:9'},
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn('version=', (self.dir / 'output').read_text() if (self.dir / 'output').exists() else '')
+
     def test_split_release_writes_min_app_build(self):
         if not shutil.which('xz'):
             self.skipTest('needs xz')
@@ -225,6 +284,20 @@ class Workflow(unittest.TestCase):
         # ${X-default}: an empty value must stay empty (follow the release), only an unset one takes the old pins.
         self.assertIn('WAM_COMMIT=${WAM_COMMIT-', build)
         self.assertIn('WAM_IMAGE=${WAM_IMAGE-', build)
+
+    def test_a_disk_is_built_every_night_without_a_person(self):
+        # try-wizard#338: the nightly cron, the NIGHTLY the plan job compares it with, and the build following the plan.
+        text = WORKFLOW.read_text()
+        crons = [l.split(':', 1)[1].strip().strip("'") for l in text.splitlines() if l.strip().startswith('- cron:')]
+        nightly = next(l for l in text.splitlines() if l.strip().startswith('NIGHTLY:')).split(':', 1)[1].strip()
+        self.assertIn(nightly.strip("'"), crons)
+        self.assertIn('17 */6 * * *', crons)
+        self.assertIn('os-feed.py plan --event "$EVENT" --schedule "${SCHEDULE:-}" --nightly "$NIGHTLY"', text)
+        self.assertIn('SCHEDULE: ${{ github.event.schedule }}', text)
+        build = text.split('\n  build:\n', 1)[1].split('\n  publish:\n', 1)[0]
+        self.assertIn('needs: plan', build)
+        self.assertIn("needs.plan.outputs.version != ''", build)
+        self.assertNotIn("github.event_name == 'workflow_dispatch'", build)
 
     def test_promotion_is_held_by_release_blockers_and_never_for_dry_runs(self):
         text = WORKFLOW.read_text()
