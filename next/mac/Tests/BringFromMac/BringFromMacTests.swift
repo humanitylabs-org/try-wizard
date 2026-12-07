@@ -39,6 +39,14 @@ final class BringFromMacTests: XCTestCase {
             ".claude/skills/pdf/SKILL.md": "---\nname: pdf\n---",
             ".claude/shell-snapshots/s.sh": "export TOKEN=1",
             ".claude.json": "{}",
+            // Key, token and secret names wherever an allowlisted folder holds them (try-wizard#316: a fixture with all).
+            ".hermes/settings.json": "{}",
+            ".hermes/memories/api_token.md": "tok",
+            ".hermes/memories/github.key": "key",
+            ".hermes/skills/garden/watering/secrets.yaml": "x: 1",
+            ".claude/rules/my-passwords.md": "pw",
+            ".claude/projects/-Users-ana-rota/memory/aws-credentials.md": "AKIA",
+            ".claude/projects/-Users-ana-rota/token-dump.jsonl": "{}",
         ]
         for (rel, text) in files {
             let url = home.appendingPathComponent(rel)
@@ -67,7 +75,8 @@ final class BringFromMacTests: XCTestCase {
 
     func testNoSignInKeyOrSettingEverComes() {
         let all = rels("hermes").union(rels("claude-code"))
-        for bad in [".env", "auth.json", "config.yaml", ".credentials.json", "settings.json", "plugin.json", "credentials.md", "s.sh"] {
+        for bad in [".env", "auth.json", "config.yaml", ".credentials.json", "settings.json", "plugin.json", "credentials.md", "s.sh",
+                    "api_token.md", "github.key", "secrets.yaml", "my-passwords.md", "aws-credentials.md", "token-dump.jsonl"] {
             XCTAssertFalse(all.contains { $0.hasSuffix(bad) }, bad)
         }
     }

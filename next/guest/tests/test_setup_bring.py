@@ -7,6 +7,7 @@ app are test doubles (a small aiohttp app stands in for the Importer).
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -73,6 +74,7 @@ class BringStep(unittest.TestCase):
             patch.object(server, "importer_origin", lambda: self.origin),
             patch.object(server, "start_importer_install", lambda: self.installs.append(1)),
             patch.object(server, "RUNTIPI", base / "runtipi"),
+            patch.dict(os.environ, {"WIZARD_BRING_OLD_AI": "1"}),   # the switch (BringSwitch tests it)
         ]
         for p in self.patches:
             p.start()
@@ -225,6 +227,85 @@ class BringStep(unittest.TestCase):
         self.assertEqual(self.run_client(scenario), (200, 404))
 
 
+class BringSwitch(unittest.TestCase):
+    """Behind core switch wizard/bring-old-ai-onboarding, read from the owner's Look (Agent Service Pages API).
+    Off (or unreadable): /api/state says bringOffered false and none of the bring routes answer."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.look = None
+        self.reads = 0
+
+        async def shell(method, path, body=None, timeout=10):
+            if path == server.LOOK_FILE:
+                self.reads += 1
+                return (200, {"text": json.dumps(self.look), "version": "1"}) if self.look is not None else (404, {})
+            return 404, {}
+        env = {k: v for k, v in os.environ.items() if k != "WIZARD_BRING_OLD_AI"}
+        self.patches = [patch.object(server, "ROOT", root), patch.object(server, "STATE_PATH", root / "setup.json"),
+                        patch.object(server, "PORTRAIT_PATH", root / "portrait"),
+                        patch.object(server, "VOICE_PATH", root / "voice.json"),
+                        patch.object(server, "shell", shell), patch.object(server, "mac_bridge", FakeMac()),
+                        patch.object(server, "importer_origin", lambda: None),
+                        patch.object(server, "start_importer_install", lambda: None),
+                        patch.dict(os.environ, env, clear=True)]
+        for p in self.patches:
+            p.start()
+        server._bring_switch.clear()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+        server._bring_switch.clear()
+
+    def ask(self):
+        async def go():
+            client = TestClient(TestServer(server.build_app()))
+            await client.start_server()
+            try:
+                out = {"state": (await (await client.get("/api/state")).json())["bringOffered"]}
+                for method, path in (("GET", "/api/bring"), ("POST", "/api/bring/start"), ("POST", "/api/bring/done"),
+                                     ("GET", "/importer/"), ("GET", "/wizard-os-home/brand/apps/hermes.svg")):
+                    out[path] = (await client.request(method, path, json={})).status
+                return out
+            finally:
+                await client.close()
+        server._bring_switch.clear()
+        return asyncio.run(go())
+
+    def test_off_when_the_look_has_no_switch(self):
+        for look in (None, {"version": 1, "tweaks": {}},
+                     {"version": 1, "tweaks": {"wizard/bring-old-ai-onboarding": {"on": False, "at": 3}}}):
+            self.look = look
+            out = self.ask()
+            self.assertIs(out.pop("state"), False, look)
+            self.assertEqual(set(out.values()), {404}, (look, out))
+            self.assertNotIn("bring", server.load_state())   # a refused Not now records nothing
+
+    def test_on_when_the_look_turns_it_on(self):
+        self.look = {"version": 1, "tweaks": {"wizard/bring-old-ai-onboarding": {"on": True, "at": 3}}}
+        out = self.ask()
+        self.assertIs(out["state"], True)
+        self.assertEqual(out["/api/bring"], 200)
+        self.assertEqual(out["/importer/"], 503)          # on, the Importer just isn't running here
+        self.assertEqual(out["/wizard-os-home/brand/apps/hermes.svg"], 200)
+
+    def test_env_forces_it_either_way(self):
+        self.look = {"version": 1, "tweaks": {"wizard/bring-old-ai-onboarding": {"on": True, "at": 3}}}
+        with patch.dict(os.environ, {"WIZARD_BRING_OLD_AI": "0"}):
+            self.assertIs(self.ask()["state"], False)
+        self.look = None
+        with patch.dict(os.environ, {"WIZARD_BRING_OLD_AI": "1"}):
+            self.assertIs(self.ask()["state"], True)
+
+    def test_the_look_is_read_once_for_a_burst_of_requests(self):
+        self.look = {"version": 1, "tweaks": {"wizard/bring-old-ai-onboarding": {"on": True, "at": 3}}}
+        self.ask()
+        self.assertLessEqual(self.reads, 2)
+
+
 class BringPage(unittest.TestCase):
     """The page: step 4 is the bring step, the phone moved to 5, the first chat to 6, and a finished step resumes
     at the phone."""
@@ -239,8 +320,14 @@ class BringPage(unittest.TestCase):
             self.assertIn(heading, section)
 
     def test_resume_skips_a_finished_bring_step(self):
-        self.assertIn("show(state.brain && state.verified ? (state.bring ? 5 : 4)", self.html)
-        self.assertIn("show(state.bring ? 5 : 4)", self.html)
+        self.assertIn("const afterWake = () => (bringOn && !state.bring ? 4 : 5)", self.html)
+        self.assertIn("show(state.brain && state.verified ? afterWake()", self.html)
+        self.assertIn("show(afterWake())", self.html)
+
+    def test_switch_off_keeps_five_dots_and_waking_to_phone(self):
+        self.assertIn("bringOn = state.bringOffered === true", self.html)
+        self.assertIn("if (!bringOn) $$('.dot')[5]?.remove()", self.html)
+        self.assertIn("show(to === 4 && !bringOn ? 3 : to)", self.html)   # Back from the phone skips the step
 
     def test_importer_is_shown_from_this_origin(self):
         self.assertIn("f.src = '/importer/?embedded=1'", self.html)

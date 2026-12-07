@@ -315,7 +315,9 @@ async function api(path, opts = {}) {
 
 function show(step) {
   $$('section').forEach((s) => s.classList.toggle('hidden', s.dataset.step !== String(step)))
-  $$('.dot').forEach((d, i) => d.classList.toggle('on', i < step))
+  // Step 4 (Bring) exists only with its switch on: without it the dots stay five and Phone is the fourth.
+  const lit = bringOn || step < 4 ? step : step - 1
+  $$('.dot').forEach((d, i) => d.classList.toggle('on', i < lit))
   if (step === 3) verify()
   if (step === 4) bringEnter(); else bringLeave()
   if (step === 5) phoneEnter(); else phoneLeave()
@@ -615,7 +617,7 @@ async function verify() {
     $('#next3').onclick = () => verify()
   }
 }
-$('#next3').addEventListener('click', () => { if (!$('#next3').onclick) show(state.bring ? 5 : 4) })
+$('#next3').addEventListener('click', () => { if (!$('#next3').onclick) show(afterWake()) })
 
 // "until 3:47 PM" (today) or "until Tue 9 Dec, 3:47 PM", in the Mac's own time; '' when the provider didn't say.
 function untilWords(iso) {
@@ -673,6 +675,10 @@ function brainRefused(message, brain) {
 // 4. Bring what your old AI knows (optional). The Mac says what it has (Hermes, Claude Code); the owner ticks, the Mac
 // packs an allowlisted zip of each into Files › Inbox, and the Importer app's own screen takes over inside this card
 // (served here through /importer/, so it is this page's origin). Not now / Continue go on to the phone.
+// Behind the core switch wizard/bring-old-ai-onboarding (the server reads it from the Look: state.bringOffered).
+let bringOn = false
+// After Waking: this step until it was done or skipped, then the phone.
+const afterWake = () => (bringOn && !state.bring ? 4 : 5)
 const BRING_MARK = { hermes: '/wizard-os-home/brand/apps/hermes.svg', 'claude-code': '/wizard-os-home/brand/apps/claude.svg' }
 let bring = { found: [], ticked: new Set(), phase: 'intro', timer: null, seen: false, queue: [], started: new Set(), more: false, openAt: null, misses: 0 }
 // Every place the Importer can bring from (its own list), one tap each: it opens straight at that place's steps.
@@ -913,7 +919,12 @@ $('#next4').addEventListener('click', async () => {
 })
 
 // On the phone step, Back first closes the component's "connect another device" flow, like Back in Settings.
-$$('[data-back]').forEach((b) => b.addEventListener('click', () => { if (b.dataset.back === '4' && phone.back?.()) return; stopCodex(); show(Number(b.dataset.back)) }))
+$$('[data-back]').forEach((b) => b.addEventListener('click', () => {
+  if (b.dataset.back === '4' && phone.back?.()) return
+  stopCodex()
+  const to = Number(b.dataset.back)
+  show(to === 4 && !bringOn ? 3 : to)
+}))
 
 ;(async () => {
   try { state = await api('/api/state') } catch {}
@@ -922,7 +933,9 @@ $$('[data-back]').forEach((b) => b.addEventListener('click', () => { if (b.datas
   applyPrivateFirst()
   if (state.name) { $('#name').value = state.name; $('#next1').disabled = false; setName(state.name) }
   if (state.hasPortrait) $('#portrait').innerHTML = '<img src="/api/portrait" alt="">'
-  show(state.brain && state.verified ? (state.bring ? 5 : 4) : state.brain ? 3 : state.name ? 2 : 1)
+  bringOn = state.bringOffered === true
+  if (!bringOn) $$('.dot')[5]?.remove()
+  show(state.brain && state.verified ? afterWake() : state.brain ? 3 : state.name ? 2 : 1)
 })()
 </script>
 </body>

@@ -571,7 +571,8 @@ async def connect_private_agent(body: Any) -> web.Response:
                               "Try again.", 502)
     save_state(brain={"kind": "private", "provider": "tinfoil", "model": model, "agent": agent["id"],
                       "label": "Tinfoil (private)"}, verified=False)
-    return web.json_response({**public_state(), "privateFirst": await private_first()})
+    return web.json_response({**public_state(), "privateFirst": await private_first(),
+                              "bringOffered": await bring_offered()})
 
 
 # ── Tinfoil on a box with the private-first route (try-wizard#303) ──────────
@@ -1076,7 +1077,8 @@ async def healthz(_: web.Request) -> web.Response:
 
 
 async def get_state(_: web.Request) -> web.Response:
-    return web.json_response({**public_state(), "privateFirst": await private_first()})
+    return web.json_response({**public_state(), "privateFirst": await private_first(),
+                              "bringOffered": await bring_offered()})
 
 
 async def post_private_first(request: web.Request) -> web.Response:
@@ -1089,7 +1091,8 @@ async def post_private_first(request: web.Request) -> web.Response:
     state = load_state()
     if isinstance(body, dict) and body.get("ask") is True and not state.get("done") and private_first_forced() is not False:
         save_state(privateFirst=True)
-    return web.json_response({**public_state(), "privateFirst": await private_first()})
+    return web.json_response({**public_state(), "privateFirst": await private_first(),
+                              "bringOffered": await bring_offered()})
 
 
 async def post_brain_private(request: web.Request) -> web.Response:
@@ -1144,7 +1147,8 @@ async def post_brain_private(request: web.Request) -> web.Response:
     save_state(privateFirst=True, verified=False, brain={
         "kind": "private", "provider": "tinfoil", "model": TINFOIL_MODEL, "agent": agent,
         "label": "Tinfoil (private)", "via": VIA_PRIVATE_FIRST})
-    return web.json_response({**public_state(), "privateFirst": await private_first()})
+    return web.json_response({**public_state(), "privateFirst": await private_first(),
+                              "bringOffered": await bring_offered()})
 
 
 async def post_name(request: web.Request) -> web.Response:
@@ -2193,6 +2197,48 @@ BRAND_APPS = STATIC / "vendor" / "brand-apps"
 _importer_install: dict[str, Any] = {"state": "idle"}
 _bring_found: dict[str, Any] = {}
 
+# The step ships behind the core switch `wizard/bring-old-ai-onboarding` (off by default; the same switch as the
+# Linux Welcome's step, wizard-ux#2510), read from the owner's Look like the private-first switch. Off: setup goes
+# Waking → Phone as before and none of the routes below answer. Env WIZARD_BRING_OLD_AI=1/0 forces it (tests).
+BRING_SWITCH = "wizard/bring-old-ai-onboarding"
+BRING_SWITCH_TTL = 5.0
+_bring_switch: dict[str, Any] = {}
+
+
+def bring_switch_in(text: Any) -> bool:
+    """Whether a Look file's text has the bring switch on (anything unreadable = off)."""
+    try:
+        look = json.loads(text) if isinstance(text, str) else None
+    except ValueError:
+        return False
+    tweaks = look.get("tweaks") if isinstance(look, dict) else None
+    choice = tweaks.get(BRING_SWITCH) if isinstance(tweaks, dict) else None
+    return isinstance(choice, dict) and choice.get("on") is True
+
+
+async def bring_offered() -> bool:
+    forced = os.environ.get("WIZARD_BRING_OLD_AI", "")
+    if forced in ("0", "1"):
+        return forced == "1"
+    if time.time() - _bring_switch.get("at", 0) < BRING_SWITCH_TTL:
+        return bool(_bring_switch.get("on"))
+    try:
+        status, found = await shell("GET", LOOK_FILE, timeout=8)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+        status, found = 0, None
+    on = status == 200 and isinstance(found, dict) and bring_switch_in(found.get("text"))
+    _bring_switch.update(on=on, at=time.time())
+    return on
+
+
+def bring_switched(handler):
+    """Every bring route answers 404 while the switch is off, as if it weren't there."""
+    async def guarded(request: web.Request) -> web.StreamResponse:
+        if not await bring_offered():
+            raise web.HTTPNotFound()
+        return await handler(request)
+    return guarded
+
 
 def mac_bridge(command: str, timeout: float = 8) -> dict[str, Any] | None:
     """One `bring-*` command to the Mac Host; None when the Mac app is older or the bridge is down."""
@@ -2438,11 +2484,11 @@ def build_app() -> web.Application:
         web.post("/api/agent-import", post_agent_import),
         web.post("/api/agent-import/undo", post_agent_import_undo),
         web.get("/api/agent-import", get_agent_import),
-        web.get("/api/bring", get_bring),
-        web.post("/api/bring/start", post_bring_start),
-        web.post("/api/bring/done", post_bring_done),
-        web.route("*", "/importer/{tail:.*}", importer_proxy),
-        web.get("/wizard-os-home/brand/apps/{name}", brand_app_mark),
+        web.get("/api/bring", bring_switched(get_bring)),
+        web.post("/api/bring/start", bring_switched(post_bring_start)),
+        web.post("/api/bring/done", bring_switched(post_bring_done)),
+        web.route("*", "/importer/{tail:.*}", bring_switched(importer_proxy)),
+        web.get("/wizard-os-home/brand/apps/{name}", bring_switched(brand_app_mark)),
         web.static("/static", STATIC),
     ])
     # Import by file so source-loaded contract tests and the systemd entrypoint use

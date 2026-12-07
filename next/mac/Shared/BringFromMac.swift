@@ -124,7 +124,8 @@ enum WizardBringFromMac {
             // another harness must never become active by themselves. They come along once Claude Code imports as
             // History too.
         }
-        return out
+        // Last gate for every source: no file whose name looks like a key, secret, token or password ever comes.
+        return out.filter { !looksSecret(URL(fileURLWithPath: $0.rel).lastPathComponent) }
     }
 
     /// What this Mac has, for the setup step's "Found on this Mac" rows. Counts only; nothing is read beyond names,
