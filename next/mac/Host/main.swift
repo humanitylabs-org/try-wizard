@@ -199,6 +199,17 @@ final class ColdBootstrapSerial {
     }
 }
 
+// MARK: - Bring from this Mac (Mac setup's "Bring what your old AI knows")
+
+/// The Host's one packing job. The work folder is in Wizard's own data folder; the zips go to the owner's shared
+/// files folder (Inbox), which the VM mounts, so the Importer app finds them. No shared folder: nothing is offered.
+enum WizardBringFromMacHost {
+    static let job = WizardBringJob(
+        home: FileManager.default.homeDirectoryForCurrentUser,
+        work: WizardShared.supportDir.appendingPathComponent("bring-from-mac", isDirectory: true),
+        inbox: { WizardShared.activeSharedFolder?.appendingPathComponent("Inbox", isDirectory: true) })
+}
+
 // MARK: - WizardOS virtual machine
 
 final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDelegate {
@@ -498,14 +509,24 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
             var buf = [UInt8](repeating: 0, count: 2100)
             let n = buf.withUnsafeMutableBytes { read(fd, $0.baseAddress, 2100) }
             var reply = "unavailable\n"
-            if n > 0, let line = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               line.hasPrefix("open-url "), let url = URL(string: String(line.dropFirst(9))),
+            let line = n > 0 ? String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            if let line, line.hasPrefix("open-url "), let url = URL(string: String(line.dropFirst(9))),
                url.scheme == "https", url.host != nil {
                 _ = DispatchQueue.main.sync { NSWorkspace.shared.open(url) }
                 reply = "opened\n"
                 log("opened link from WizardOS: \(url.host ?? "")")
+            } else if let line, line.hasPrefix("bring-") {
+                // Mac setup's "Bring what your old AI knows" (BringFromMac.swift): counts and allowlisted zips only.
+                reply = WizardBringFromMacHost.job.reply(line) + "\n"
+                if !line.hasPrefix("bring-status") { log("bring from Mac: \(line.prefix(40))") }
             }
-            _ = reply.withCString { write(fd, $0, strlen($0)) }
+            let bytes = Array(reply.utf8)
+            var sent = 0
+            while sent < bytes.count {
+                let w = bytes[sent...].withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+                if w <= 0 { break }
+                sent += w
+            }
             DispatchQueue.main.async {
                 connection.close()
                 self.heldConnections.removeAll { $0 === connection }
