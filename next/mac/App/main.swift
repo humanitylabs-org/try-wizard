@@ -82,11 +82,12 @@ final class OSInstaller: NSObject {
 
     /// "WizardOS will use about 6.4 GB on this Mac: 1.1 GB to download now, then 1.3 GB for voice in the background."
     static func sizeNote(_ f: Feed) -> String {
-        var s = "\(WizardOSName.text) will use about \(gb(f.totalInstallBytes)) on this Mac"
-        if let b = f.bytes { s += ": \(gb(b)) to download now" }
+        // Short (try-wizard#327): what it takes on disk, what downloads now, what follows later.
+        var s = "Uses about \(gb(f.totalInstallBytes))"
+        if let b = f.bytes { s += ", \(gb(b)) to download" }
         let extra = (f.background ?? []).filter { ($0.bytes ?? 0) > 0 }
         if !extra.isEmpty {
-            s += ", then " + extra.map { "\(gb($0.bytes ?? 0)) for \($0.label)" }.joined(separator: " and ") + " in the background"
+            s += ", then " + extra.map { "\(gb($0.bytes ?? 0)) for \($0.label)" }.joined(separator: " and ") + " later"
         }
         return s + "."
     }
@@ -1419,7 +1420,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     func showChooser() {
         clearLocalVoice()
         showOverlay("Where should Wizard live?",
-                    "Wizard is your own AI with its own computer. Run it on this Mac, or connect to a Wizard you already have on another computer.",
+                    "Run it on this Mac, or connect to a Wizard on another computer.",
                     spinning: false,
                     actions: [("On this Mac", #selector(chooseThisMac)),
                               ("On another computer…", #selector(chooseRemote))])
@@ -1461,9 +1462,8 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         let home = WizardShared.defaultFilesFolder
         let title = "Choose your shared folder"
         showOverlay(title,
-                    "Documents, images, audio, videos and transcripts you or your Wizard save here. "
-                    + "Open this shared folder in Finder, or add files for your Wizard to use.\n\n"
-                    + "Folder: \((home.path as NSString).abbreviatingWithTildeInPath)" + (sizeNote.map { "\n\n" + $0 } ?? ""),
+                    "Documents, images, audio, videos and transcripts you or your Wizard save.\n\n"
+                    + "Folder: \((home.path as NSString).abbreviatingWithTildeInPath)" + (sizeNote.map { "\n" + $0 } ?? ""),
                     spinning: false,
                     actions: [("Use This Folder", #selector(useDefaultFilesFolder)),
                               ("Choose Folder…", #selector(chooseFilesFolder)),
@@ -1539,7 +1539,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
 
 
     func installOnThisMac() {
-        showOverlay("Setting up Wizard on this Mac", "Downloading \(WizardOSName.text), a small Linux computer just for your Wizard. This happens once.", progress: nil)
+        showOverlay("Setting up Wizard on this Mac", "Downloading \(WizardOSName.text). This happens once.", progress: nil)
         installer.onProgress = { [weak self] msg, p in
             self?.showOverlay("Setting up Wizard on this Mac", msg, progress: p)
         }
@@ -1641,7 +1641,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             }
             if elapsed > 0.6 && !shown {
                 shown = true
-                self.showOverlay("Waking up your Wizard…", "Starting \(WizardOSName.text) on this Mac. If macOS asks whether Wizard may access a folder, click Allow.")
+                self.showOverlay("Waking up your Wizard…", "Starting \(WizardOSName.text). If macOS asks about a folder, click Allow.")
             }
         }, done: { [weak self] ok in
             guard let self, !failed, Store.active?.kind == .thisMac, self.voiceConnectionGeneration == generation else { return }

@@ -64,7 +64,7 @@ import Darwin
         guard waited < 900 else { finish("WizardOS did not start within 15 minutes; restoring the stopped disk"); return }
         if waited > 3 && !waitingNoticeShown {
             waitingNoticeShown = true
-            onProgress("Waiting for macOS to start Wizard's computer. If it asks whether Wizard may access a folder, click Allow.")
+            onProgress("Starting Wizard's computer. If macOS asks about a folder, click Allow.")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.waitColdBoot(since: start) }
     }
