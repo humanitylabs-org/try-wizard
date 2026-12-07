@@ -1,0 +1,24 @@
+[Unit]
+Description=Wizard apps trust the Wizard's addresses: every installed app with a host allow-list gets the tailnet name after a Tailscale sign-in (try-wizard#325)
+ConditionKernelCommandLine=!wizard.provision=1
+ConditionPathExists=/var/lib/wizard/provisioned
+Wants=docker.service
+After=docker.service wizard-firstboot.service
+# Started at boot and by wizard-app-trust.path on every App Manager publish (several writes per Store install): never
+# let systemd's start limit (5 in 10 s) fail the path unit.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=wizard
+Group=wizard
+Environment=HOME=/home/wizard
+# Adds what is missing (only adds) and restarts only an app whose running copy lacks it; a second run changes nothing.
+ExecStart=/opt/wizard/bin/wizard-apps trust-hosts
+# Runtipi or the App Manager not answering yet (early boot): try again.
+Restart=on-failure
+RestartSec=60
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

@@ -32,6 +32,9 @@ ZRAM = 'etc/systemd/system/wizard-zram.service'
 # Messenger on a new Mac (try-wizard#308): enabled only. It runs at the next boot (the update ends with a VM restart)
 # and installs nothing on a Mac whose setup is already done.
 MESSENGER = 'etc/systemd/system/wizard-messenger.service'
+# Apps installed before the Tailscale sign-in get the tailnet name after it (try-wizard#325): enabled only; the boot
+# at the end of the update runs it once, and the path unit on every App Manager publish after that.
+APP_TRUST = ('etc/systemd/system/wizard-app-trust.service', 'etc/systemd/system/wizard-app-trust.path')
 # Re-copies Serve's paths into the window when the App Manager writes links.json/apps.json (a just-installed app).
 LOCAL_ROUTES_PATH = 'etc/systemd/system/wizard-local-routes.path'
 WINDOW_DOOR = ('opt/wizard/local-proxy.conf', 'opt/wizard/local-proxy-owner.inc', 'opt/wizard/bin/wizard-local-routes')
@@ -181,6 +184,9 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
             run(['systemctl', 'enable', 'wizard-zram.service'], check=True, stdout=subprocess.DEVNULL)
         if MESSENGER in targets:
             run(['systemctl', 'enable', 'wizard-messenger.service'], check=True, stdout=subprocess.DEVNULL)
+        for unit in APP_TRUST:
+            if unit in targets:
+                run(['systemctl', 'enable', unit.rsplit('/', 1)[1]], check=True, stdout=subprocess.DEVNULL)
     if NET_MSS in targets:
         # Before anything else goes out: Start free right after this update needs it, not only the next boot.
         run(['systemctl', 'restart', 'wizard-net-mss.service'], check=True)
