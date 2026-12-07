@@ -1,0 +1,43 @@
+# TEMPORARY probe for try-wizard#319 (removed before merge): runs the real app on a GitHub Mac and reads the
+# window-button variables the page gets, for origin/main and this branch.
+name: probe-319
+on:
+  push:
+    branches: ['builder/319-*']
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash --noprofile --norc {0}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Sparkle
+        run: |
+          set -e
+          curl -fsSL -o "$RUNNER_TEMP/sparkle.tar.xz" https://github.com/sparkle-project/Sparkle/releases/download/2.10.0/Sparkle-2.10.0.tar.xz
+          echo "c2bf58aa8387266ac179357b1415d6f2635f044da8be41042af32425dae6da0c  $RUNNER_TEMP/sparkle.tar.xz" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/sparkle" && tar -xJf "$RUNNER_TEMP/sparkle.tar.xz" -C "$RUNNER_TEMP/sparkle"
+      - name: Build main and branch
+        run: |
+          set -e
+          export SPARKLE_DIR="$RUNNER_TEMP/sparkle" SPARKLE_PUBLIC_KEY=$(tr -d '[:space:]' < next/mac/release/sparkle-public-key.txt)
+          export SPARKLE_FEED=http://127.0.0.1:9/appcast.xml DMG=0 BUILD=999
+          git worktree add "$RUNNER_TEMP/main" origin/main
+          mkdir -p "$RUNNER_TEMP/apps/main" "$RUNNER_TEMP/apps/branch"
+          (cd "$RUNNER_TEMP/main" && next/mac/build.sh >/dev/null) && ditto "$RUNNER_TEMP/main/next/mac/dist/Wizard.app" "$RUNNER_TEMP/apps/main/WizardOS.app"
+          next/mac/build.sh >/dev/null && ditto next/mac/dist/Wizard.app "$RUNNER_TEMP/apps/branch/WizardOS.app"
+          xcrun swiftc -O next/mac/tools/update-qa-notify.swift -o "$RUNNER_TEMP/notify"
+      - name: Probe
+        run: |
+          set +e
+          python3 .github/workflows/probe-319.py "$RUNNER_TEMP" "$RUNNER_TEMP/out"
+          echo "exit=$?"
+          cat "$RUNNER_TEMP/out/summary.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-319
+          path: ${{ runner.temp }}/out
