@@ -89,7 +89,7 @@ enum WizardAppUpdateStatus {
     static func object(installedVersion: String, installedBuild: String, phase: String,
                        latest: (version: String, build: String)?, progress: Double?, checkedAt: Date?,
                        waitingFor: String?, manualURL: String?, error: String?, channel: String? = nil,
-                       urgent: Bool = false) -> [String: Any] {
+                       notice: [String: Any]? = nil, urgent: Bool = false) -> [String: Any] {
         func value(_ v: Any?) -> Any { v ?? NSNull() }
         let showsLatest = latest.map { !$0.build.isEmpty } == true && ["downloading", "verifying", "ready", "installing", "manual"].contains(phase)
         var object: [String: Any] = [
@@ -105,6 +105,9 @@ enum WizardAppUpdateStatus {
             "channel": value(channel),
         ]
         if urgent && showsLatest && phase != "manual" { object["urgent"] = true }
+        // What the window's bar says now (text, its button, Later), so a page that shows notifications can say exactly
+        // the same. Absent while the bar is quiet, so the object is otherwise exactly what it was before.
+        if let notice { object["notice"] = notice }
         return object
     }
 }
