@@ -214,6 +214,21 @@ class TwoDevices(unittest.TestCase):
         self.assertIn(False, self.routes, "the setup page leaves the private address")
         self.assertEqual((code, location), (302, f"/wizard-os-home/?session={sid}"))
 
+    def test_a_mac_set_up_before_this_version_stops_a_later_phone_from_starting_a_welcome(self):
+        server.save_state(name="Merlin", brain={"kind": "apikey"}, verified=True, done=True, firstSessionId="wizard_1")
+
+        async def steps(_c):
+            return await server.settle_done_setup()
+        self.assertTrue(self.run_with(steps))
+        self.assertEqual(self.service.seen, 1)
+        self.assertEqual(self.service.settings["agent"]["name"], "Merlin")
+        self.assertEqual(self.routes, [False])
+        # Renamed in Wizard since: kept.
+        server.save_state(nameSynced=False, serviceSeen=False)
+        self.service.settings = {"agent": {"name": "Morgana"}}
+        self.assertTrue(self.run_with(steps))
+        self.assertEqual(self.service.settings["agent"]["name"], "Morgana")
+
 
 class SetupRouteAndPhonePeers(unittest.TestCase):
     """The Wizard's own Tailscale (today's boxes, try-wizard#268 path): publishing the page, and a phone that talked."""
