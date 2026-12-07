@@ -890,10 +890,10 @@ enum WizardTitleBarDoubleClick {
     }
 }
 
-/// How much room the window buttons take at the top left, told to the page (issue #19).
-/// Wizard UX reserves `--wz-titlebar-left` before the desktop bar's content (96px when unset). The native value
-/// follows page zoom (CSS px shrink and grow with it) and is 0 in full screen, where the buttons are hidden.
-/// Behind the same off-by-default `TitleBarDoubleClick` switch as the title-bar double-click.
+/// How much room the window buttons take at the top left, told to the page (issue #19, try-wizard#319).
+/// Wizard UX reserves `--wz-titlebar-left` (where the buttons end, plus `gap`) and `--wz-titlebar-top` (how far down
+/// they reach, plus the same gap). Both are page (CSS) px, so they follow page zoom, and both are 0 in full screen,
+/// where the buttons are hidden. Always on for Wizard pages: the double-click keeps its own `TitleBarDoubleClick` switch.
 enum WizardTitleBarInset {
     static let gap: CGFloat = 12
     static func cssLeft(buttonsMaxX: CGFloat, pageZoom: CGFloat, fullScreen: Bool) -> Int {
@@ -901,8 +901,17 @@ enum WizardTitleBarInset {
         let zoom = pageZoom > 0 ? pageZoom : 1
         return Int(((buttonsMaxX + gap) / zoom).rounded(.up))
     }
-    static func script(left: Int) -> String {
-        "document.documentElement.style.setProperty('--wz-titlebar-left','\(left)px')"
+    /// `buttonsMinY` is the buttons' lowest edge in window coordinates (origin bottom left), so the distance from the
+    /// window's top edge is `windowHeight - buttonsMinY`.
+    static func cssTop(buttonsMinY: CGFloat, windowHeight: CGFloat, pageZoom: CGFloat, fullScreen: Bool) -> Int {
+        let reach = windowHeight - buttonsMinY
+        if fullScreen || windowHeight <= 0 || reach <= 0 { return 0 }
+        let zoom = pageZoom > 0 ? pageZoom : 1
+        return Int(((reach + gap) / zoom).rounded(.up))
+    }
+    static func script(left: Int, top: Int) -> String {
+        "document.documentElement.style.setProperty('--wz-titlebar-left','\(left)px');" +
+        "document.documentElement.style.setProperty('--wz-titlebar-top','\(top)px')"
     }
 }
 
@@ -2013,14 +2022,18 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         guard let origin = NativeOrigin(url), !origin.isInstalledApp else { return false }
         return selectedControlOrigins.contains(origin)
     }
-    /// Tells Wizard UX where the window buttons end (see WizardTitleBarInset). Off unless TitleBarDoubleClick is on.
+    /// Tells Wizard UX where the window buttons are (see WizardTitleBarInset), on every Wizard page (try-wizard#319).
     func publishTitleBarInset() {
-        guard WizardTitleBarDoubleClick.isOn, isTrustedDocument, let window else { return }
+        guard isTrustedDocument, let window else { return }
         let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap { window.standardWindowButton($0) }
-        let maxX = buttons.filter { !$0.isHidden }.map { $0.convert($0.bounds, to: nil).maxX }.max() ?? 0
-        let left = WizardTitleBarInset.cssLeft(buttonsMaxX: maxX, pageZoom: web.pageZoom,
-                                               fullScreen: window.styleMask.contains(.fullScreen))
-        web.evaluateJavaScript(WizardTitleBarInset.script(left: left))
+            .filter { !$0.isHidden }
+        let frames = buttons.map { $0.convert($0.bounds, to: nil) }
+        let fullScreen = window.styleMask.contains(.fullScreen)
+        let left = WizardTitleBarInset.cssLeft(buttonsMaxX: frames.map(\.maxX).max() ?? 0, pageZoom: web.pageZoom,
+                                               fullScreen: fullScreen)
+        let top = WizardTitleBarInset.cssTop(buttonsMinY: frames.map(\.minY).min() ?? window.frame.height,
+                                             windowHeight: window.frame.height, pageZoom: web.pageZoom, fullScreen: fullScreen)
+        web.evaluateJavaScript(WizardTitleBarInset.script(left: left, top: top))
     }
     /// The page's title-bar report (CSS px, see WizardDragRegions); only the top header may move the window.
     func updateDragRegions(_ params: [String: Any]) {
