@@ -275,9 +275,15 @@ class BringSwitch(unittest.TestCase):
         server._bring_switch.clear()
         return asyncio.run(go())
 
-    def test_off_when_the_look_has_no_switch(self):
-        for look in (None, {"version": 1, "tweaks": {}},
-                     {"version": 1, "tweaks": {"wizard/bring-old-ai-onboarding": {"on": False, "at": 3}}}):
+    def test_on_by_default_when_the_look_has_no_switch(self):
+        for look in (None, {"version": 1, "tweaks": {}}):
+            self.look = look
+            out = self.ask()
+            self.assertIs(out["state"], True, look)
+            self.assertEqual(out["/api/bring"], 200, look)
+
+    def test_off_when_the_look_turns_it_off(self):
+        for look in ({"version": 1, "tweaks": {"wizard/bring-old-ai-onboarding": {"on": False, "at": 3}}},):
             self.look = look
             out = self.ask()
             self.assertIs(out.pop("state"), False, look)

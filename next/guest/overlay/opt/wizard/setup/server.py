@@ -2227,7 +2227,7 @@ BRAND_APPS = STATIC / "vendor" / "brand-apps"
 _importer_install: dict[str, Any] = {"state": "idle"}
 _bring_found: dict[str, Any] = {}
 
-# The step ships behind the core switch `wizard/bring-old-ai-onboarding` (off by default; the same switch as the
+# The step ships behind the core switch `wizard/bring-old-ai-onboarding` (on by default since 7 Dec 2026; the same switch as the
 # Linux Welcome's step, wizard-ux#2510), read from the owner's Look like the private-first switch. Off: setup goes
 # Waking → Phone as before and none of the routes below answer. Env WIZARD_BRING_OLD_AI=1/0 forces it (tests).
 BRING_SWITCH = "wizard/bring-old-ai-onboarding"
@@ -2243,7 +2243,10 @@ def bring_switch_in(text: Any) -> bool:
         return False
     tweaks = look.get("tweaks") if isinstance(look, dict) else None
     choice = tweaks.get(BRING_SWITCH) if isinstance(tweaks, dict) else None
-    return isinstance(choice, dict) and choice.get("on") is True
+    # On by default (James approved, 7 Dec 2026): only an explicit off turns the step off.
+    if not isinstance(look, dict):
+        return False
+    return not (isinstance(choice, dict) and choice.get("on") is False)
 
 
 async def bring_offered() -> bool:
@@ -2256,7 +2259,7 @@ async def bring_offered() -> bool:
         status, found = await shell("GET", LOOK_FILE, timeout=8)
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
         status, found = 0, None
-    on = status == 200 and isinstance(found, dict) and bring_switch_in(found.get("text"))
+    on = status == 404 or (status == 200 and isinstance(found, dict) and bring_switch_in(found.get("text")))
     _bring_switch.update(on=on, at=time.time())
     return on
 
