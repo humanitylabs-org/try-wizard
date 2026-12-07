@@ -211,8 +211,24 @@ class TwoDevices(unittest.TestCase):
         self.assertTrue(later["done"])
         self.assertEqual(later["target"], mac["target"], "a Mac page still open follows into the same chat")
         self.assertGreaterEqual(self.service.seen, 1, "the Agent Service hears setup is seen: no Welcome anywhere")
-        self.assertIn(False, self.routes, "the setup page leaves the private address")
+        self.assertNotIn(False, self.routes, "the page stays on the private address until the other device followed")
         self.assertEqual((code, location), (302, f"/wizard-os-home/?session={sid}"))
+
+    def test_the_page_leaves_the_private_address_only_after_the_other_device_had_time_to_follow(self):
+        import time
+        server.save_state(name="Merlin", brain={"kind": "apikey"}, verified=True, done=True, firstSessionId="wizard_1",
+                          finishedAt=time.time(), serviceSeen=True, nameSynced=True)
+
+        async def keeper(_c):
+            with patch.object(server, "SERVE_ROUTE_EVERY_S", 0.01), patch.object(server, "SERVE_ROUTE_LINGER_S", 0.3):
+                task = asyncio.ensure_future(server.keep_setup_route(None))
+                await asyncio.sleep(0.15)
+                early = list(self.routes)
+                await asyncio.wait_for(task, 3)
+                return early
+        early = self.run_with(keeper)
+        self.assertEqual(early, [], "still there right after Finish")
+        self.assertEqual(self.routes, [False], "off once the linger time is over")
 
     def test_a_mac_set_up_before_this_version_stops_a_later_phone_from_starting_a_welcome(self):
         server.save_state(name="Merlin", brain={"kind": "apikey"}, verified=True, done=True, firstSessionId="wizard_1")
@@ -295,6 +311,9 @@ esac
         self.status["Peer"] = {"k": {"HostName": "pixel", "OS": "android", "Online": True, "RxBytes": 0}}
         self.write()
         self.assertEqual(server.box_phone_status()["step"], "serving", "a phone that only joined the tailnet")
+        self.status["Peer"]["k"]["RxBytes"] = 444   # tunnel handshakes and keepalives
+        self.write()
+        self.assertEqual(server.box_phone_status()["step"], "serving")
         self.status["Peer"]["k"]["RxBytes"] = 48211
         self.write()
         self.assertEqual(server.box_phone_status()["step"], "phone_seen")

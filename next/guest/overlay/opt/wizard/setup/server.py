@@ -1105,6 +1105,9 @@ SERVE_ROUTES = (("GET", "/"), ("GET", "/healthz"), ("GET", "/api/state"), ("POST
                 ("POST", "/api/brain/claude/start"), ("POST", "/api/brain/claude/open"), ("POST", "/api/brain/claude"),
                 ("POST", "/api/verify"), ("POST", "/api/finish"), ("GET", "/api/phone"), ("GET", "/api/voice/status"))
 SERVE_ROUTE_EVERY_S = float(os.environ.get("WIZARD_SETUP_ROUTE_EVERY_S", "20"))
+# After setup is done the page stays on the private address this long, so the other device (polling every 2 s, or its
+# own Finish still in flight) learns it is done and follows into the Wizard; then it comes off.
+SERVE_ROUTE_LINGER_S = float(os.environ.get("WIZARD_SETUP_ROUTE_LINGER_S", "120"))
 _finish_lock = asyncio.Lock()
 _owner: dict[str, Any] = {"login": None, "at": -float("inf")}
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
@@ -1205,9 +1208,12 @@ def serve_setup_route(on: bool) -> bool | None:
     return on
 
 
-async def finish_cleanup() -> None:
-    """Setup is done: no device starts a Welcome of its own, and the setup page leaves the private address."""
+async def finish_cleanup(route_off: bool = False) -> None:
+    """Setup is done: no device starts a Welcome of its own. The setup page leaves the private address only once the
+    other device had time to follow (route_off, from the keeper after SERVE_ROUTE_LINGER_S)."""
     await mark_service_setup_seen()
+    if not route_off:
+        return
     try:
         await asyncio.to_thread(serve_setup_route, False)
     except Exception:
@@ -1217,8 +1223,9 @@ async def finish_cleanup() -> None:
 async def settle_done_setup() -> bool:
     """A Wizard whose Mac setup finished before this version (try-wizard#342): its Agent Service never heard setup was
     seen and, on today's boxes, never got the name, so a phone paired now would start its own Welcome at Name your
-    Wizard. Tell it both, once; a name changed since in Wizard is kept. False: the Service didn't answer, try later."""
-    await finish_cleanup()
+    Wizard. Tell it both, once; a name changed since in Wizard is kept. False: the Service didn't answer, try later.
+    Also takes the setup page off the private address (the keeper calls this once the linger time is over)."""
+    await finish_cleanup(route_off=True)
     state = load_state()
     if not state.get("serviceSeen"):
         return False
@@ -1245,7 +1252,11 @@ async def keep_setup_route(_: web.Application) -> None:
     while True:
         await asyncio.sleep(SERVE_ROUTE_EVERY_S)
         try:
-            done = bool(load_state().get("done"))
+            state = load_state()
+            done = bool(state.get("done"))
+            if done and time.time() - float(state.get("finishedAt") or 0) < SERVE_ROUTE_LINGER_S:
+                await mark_service_setup_seen()
+                continue
             if done and await settle_done_setup():
                 return
             if done:
@@ -2253,6 +2264,7 @@ SHELL_PORT_CMD = os.environ.get("WIZARD_SHELL_PORT_CMD", "/opt/wizard/bin/wizard
 TAILSCALE_ADMIN_DNS = "https://login.tailscale.com/admin/dns"
 TAILSCALE_INSTALL = "https://tailscale.com/download"
 PHONE_OSES = {"android", "ios"}
+PHONE_OPENED_BYTES = 8192   # what a phone sent this Wizard before it counts as having opened it (try-wizard#342)
 BOX_UP_WAIT_S = 1800        # how long one `tailscale up` waits for the owner's sign-in (as os.sh does)
 BOX_LINKS_EVERY_S = 60.0    # `wam links` (publishes the shell on the tailnet) at most this often
 _box: dict[str, Any] = {"up": None, "up_at": 0.0, "up_error": None, "links": None, "links_at": 0.0}
@@ -2384,10 +2396,11 @@ def _box_phone_status(start: bool) -> dict[str, Any] | None:
             return payload
         origin = _served_origin(_box_tailscale_json("serve", "status"), host, _shell_port())
         if origin:
-            # A phone that has talked to this Wizard over the tailnet has opened it (try-wizard#342: the Mac's phone
-            # step used to wait for ever here). A phone that only joined the tailnet has sent this Wizard nothing.
+            # A phone that has loaded Wizard from this Wizard over the tailnet has opened it (try-wizard#342: the Mac's
+            # phone step used to wait for ever here). Only a page load's worth of traffic counts: tunnel handshakes and
+            # keepalives are a few hundred bytes. The surer sign is the phone opening setup itself (phoneSeenAt).
             talked = any(isinstance(p, dict) and str(p.get("OS") or "").lower() in PHONE_OSES and p.get("Online") is True
-                         and int(p.get("RxBytes") or 0) > 0 for p in (st.get("Peer") or {}).values())
+                         and int(p.get("RxBytes") or 0) >= PHONE_OPENED_BYTES for p in (st.get("Peer") or {}).values())
             payload.update(step="phone_seen" if talked else "serving", wizard_url=origin + "/")
         else:
             _box_links_kick()   # signed in and HTTPS on: the shell is being published ("Setting up the secure address")

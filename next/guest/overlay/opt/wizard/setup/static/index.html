@@ -1,6 +1,8 @@
 <!doctype html>
 <html lang="en">
 <head>
+<!-- Under /wizard-setup on the private address the page needs its trailing slash: its assets are relative (try-wizard#342). -->
+<script>if (location.pathname === '/wizard-setup') location.replace('/wizard-setup/' + location.search)</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Wizard</title>
@@ -1026,7 +1028,7 @@ $$('[data-back]').forEach((b) => b.addEventListener('click', () => {
 
 // Follow the other device (try-wizard#342): every FOLLOW_MS this page reads the Wizard's setup and goes to the step the
 // other device moved to; once setup is done (on either device) it lands in the first chat.
-const FOLLOW_MS = 2000
+const FOLLOW_MS = 2000, SETUP_KIND = 'wizard-mac-setup/1'
 let viaPhone = false, startedDone = false, following = false
 function reachable(step) {
   if (step === 'bring' || step === 4 || step === 5) return !!(state.brain && state.verified)
@@ -1039,6 +1041,8 @@ async function follow() {
   following = true
   try {
     const s = await api('/api/state')
+    // On the phone, the setup having left the private address means it is done: into the Wizard.
+    if (viaPhone && s.setup !== SETUP_KIND) { location.replace('/wizard-os-home/'); return }
     if (s.done && !startedDone && s.target) { location.replace(s.target); return }
     if (s.name && s.name !== state.name) { setName(s.name); if (document.activeElement !== $('#name')) $('#name').value = s.name }
     state = { ...state, ...s }
@@ -1051,7 +1055,7 @@ async function follow() {
         else show(step, { follow: true })
       }
     }
-  } catch {} finally { following = false }
+  } catch (err) { if (viaPhone && err.status === 404) location.replace('/wizard-os-home/') } finally { following = false }
 }
 </script>
 </body>
