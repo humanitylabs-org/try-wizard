@@ -15,6 +15,8 @@
  *   open(url, kind)    opens a Tailscale page outside Wizard; resolves true/false when the host knows, else null.
  *                      Default: an ordinary target=_blank anchor (the shell's frame guard hands it to the browser).
  *   layout             'desktop' shows QR codes; 'phone' shows the address to open instead.
+ *   brief              true: one short line per state, the longer words under a small "More" (Mac setup's phone
+ *                      step, try-wizard#327). Default false: the full wording Settings and the Setup app show.
  *   active()           whether the component is on screen; it polls only then (and only while the page is visible).
  *   onChange(pc)       after every status change, for the host's own summary (a Continue button, a list).
  *   qrScript           URL of vendor/qrcode.js, loaded on first QR when window.qrcode isn't there yet.
@@ -193,6 +195,8 @@
     const spin = text => `<div class="pc-wait"><span class="pc-spin" aria-hidden="true"></span><span>${text}</span></div>`;
     const btn = (act, label, cls = 'primary', extra = '') => `<button type="button" class="pc-btn wz-button ${cls}" data-pc="${act}" ${extra}>${label}</button>`;
     const note = (html, cls = '') => `<p class="pc-note ${cls}">${html}</p>`;
+    // Brief hosts (try-wizard#327): the longer words stay, folded under a small "More".
+    const more = inner => inner ? `<details class="pc-more"><summary>More</summary>${inner}</details>` : '';
     const shown = origin => { try { return new URL(origin).host; } catch (e) { return origin; } };
     const copyRow = (text, label, shownText = text) => `<div class="pc-copy"><span class="pc-copy-t" title="${esc(text)}">${esc(shownText)}</span><button type="button" class="pc-btn wz-button quiet small" data-pc="copy" data-text="${esc(text)}" aria-label="${esc(label)}">Copy</button></div>`;
     function manual(url) {
@@ -208,6 +212,11 @@
       const get = note(`Your device needs Tailscale too, signed in to the same account. <a href="${esc(v.install)}" target="_blank" rel="noopener noreferrer" data-pc="out">Get Tailscale</a>`, 'small');
       const payload = connectPayload(v.origin);
       if (!payload) return spin('Getting your Wizard’s address…');
+      if (o.brief && o.layout !== 'phone') {
+        return `<div class="pc-pair"><div class="pc-qr" data-qr="${esc(payload)}" role="img" aria-label="QR code to connect your device to ${esc(shown(v.origin))}"><canvas></canvas></div>`
+          + `<div class="pc-side">${note(phone ? `Scan with the Wizard app on <b>${esc(phone.name)}</b>.` : 'Scan with the Wizard app.')}${wait}</div></div>`
+          + copyRow(v.origin, 'Copy your Wizard’s address', shown(v.origin)) + more(note(tell) + get);
+      }
       if (o.layout === 'phone') {
         return note('On the device you want to connect, open the Wizard app and enter this address, or open it in the browser.')
           + copyRow(v.origin, 'Copy your Wizard’s address', shown(v.origin))
@@ -224,7 +233,7 @@
       const v = S.view, url = v?.origin || '', install = v?.install || 'https://tailscale.com/download';
       return `<div data-pc-flow><div class="pc-flow-head">${btn('flow-close', '‹', 'quiet', 'aria-label="Back to devices"')}<h4>Connect another device</h4></div>
         <div class="wz-card pc-flow-step"><h5>✓ 1 · Wizard is on your network</h5><p class="pc-note">Use the same Tailscale account on the device you’re adding.</p></div>
-        <div class="wz-card pc-flow-step" data-pc-step="2"><h5>${S.step2Done ? '✓' : '2 ·'} Get Tailscale on your other device</h5>
+        <div class="wz-card pc-flow-step" data-pc-step="2"><h5${S.step2Done ? ' class="pc-step-complete"' : ''}>${S.step2Done ? '<span class="pc-check" aria-hidden="true">✓</span>' : '2 ·'} Get Tailscale on your other device</h5>
           ${S.step2Done ? note('Tailscale is on your other device.') + btn('step2-again', 'Show again', 'quiet') :
           note('Install it and sign in with the same Tailscale account. Scan with your device’s camera.') + qr(install, 'QR code to get Tailscale') + copyRow(install, 'Copy the Tailscale download address') + `<div class="pc-act">${btn('step2-done', 'Done', 'secondary')}</div>`}</div>
         <div class="wz-card pc-flow-step" data-pc-step="3"><h5>3 · Connect your other device to Wizard</h5>
@@ -237,10 +246,14 @@
       const v = S.view;
       if (S.status === 'denied') return note('Only Wizard’s owner can connect a device.');
       if (S.status === 'missing' || v?.step === 'unavailable') {
+        if (o.brief) return `<div class="pc-wall">${note('Not on this Wizard yet. An update brings it.')}</div>`;
         return `<div class="pc-wall">${note('Device access isn’t available on this Wizard yet. It comes with a Wizard update; there’s nothing you need to do now.')}</div>`;
       }
       if (!v) return S.status === 'neterr' ? note('Can’t check right now.') + `<div class="pc-act">${btn('retry', 'Try again', 'secondary')}</div>` : spin('Checking…');
       // The last answer is too old to show as current (e.g. "connected" on a device that was just removed).
+      if (lost() && o.brief) return `<div class="pc-banner" role="status">Can’t reach your Wizard right now.</div>`
+        + `<div class="pc-act">${btn('retry', 'Try again', 'secondary')}</div>`
+        + more(note('So this can’t show whether a device is connected. On a device, check that Tailscale is on and signed in to the same account as your Wizard, and that the computer running your Wizard is on.'));
       if (lost()) return `<div class="pc-banner" role="status">Can’t reach your Wizard from this device right now.</div>`
         + note('So this can’t show whether a device is connected. On a device, check that Tailscale is on and signed in to the same account as your Wizard, and that the computer running your Wizard is on.')
         + `<div class="pc-act">${btn('retry', 'Try again', 'secondary')}</div>`;
@@ -249,15 +262,35 @@
       const err = S.opErr || (v.error ? errText(v.error) : '');
       const errLine = err ? `<p class="pc-note err" role="alert">${esc(err)}</p>` : '';
       if (S.starting) return h + spin('Starting Tailscale…');
+      if (v.step === 'off' && o.brief) {
+        return h + errLine + `<div class="pc-act">${btn('start', err ? 'Try again' : 'Connect a device')}</div>`
+          + more(note('Your Wizard joins <b>Tailscale</b>, a free private network, as its own device. Sign in to the same Tailscale account on your device, and it can reach Wizard from anywhere. Nothing is opened to the internet.'));
+      }
       if (v.step === 'off') {
         return h + note('Your Wizard joins <b>Tailscale</b>, a free private network, as its own device. Sign in to the same Tailscale account on your device, and it can reach Wizard from anywhere. Nothing is opened to the internet.')
           + errLine + `<div class="pc-act">${btn('start', err ? 'Try again' : 'Connect a device')}</div>`;
+      }
+      if (v.step === 'signin' && o.brief) {
+        const again = S.opened[v.signin];
+        // The link stays in view as a copy row (no words); a browser that didn't open says so above it.
+        return h + note(`Sign in to Tailscale, then approve <b>${esc(v.device)}</b>.`)
+          + errLine + `<div class="pc-act">${v.signin ? btn('open', again ? 'Open again' : 'Sign in to Tailscale', again ? 'secondary' : 'primary', 'data-kind="signin"') : btn('start', 'Open the sign-in page')}${spin('Waiting…')}</div>`
+          + (v.signin ? (S.openFailed ? manual(v.signin) : copyRow(v.signin, 'Copy the Tailscale link')) : '')
+          + more(note(`That’s your Wizard joining your private network as the new device <b>${esc(v.device)}</b>; it’s separate from any Tailscale app on this computer. Nothing opened? Copy the link above into your browser.`));
       }
       if (v.step === 'signin') {
         const again = S.opened[v.signin];
         return h + note(`Sign in to Tailscale in your browser, then approve the new device <b>${esc(v.device)}</b>. That’s your Wizard joining your private network; it’s separate from any Tailscale app on this computer.`)
           + errLine + `<div class="pc-act">${v.signin ? btn('open', again ? 'Open again' : 'Sign in to Tailscale', again ? 'secondary' : 'primary', 'data-kind="signin"') : btn('start', 'Open the sign-in page')}${spin('Waiting for approval…')}</div>`
           + (v.signin ? manual(v.signin) : '');
+      }
+      if (v.step === 'https' && o.brief) {
+        const again = S.opened[v.https];
+        return h + note('Turn on HTTPS in Tailscale.')
+          + errLine + (v.https ? `<div class="pc-act">${btn('open', again ? 'Open again' : 'Turn on HTTPS', again ? 'secondary' : 'primary', 'data-kind="https"')}${spin('Waiting…')}</div>`
+            + (S.openFailed ? manual(v.https) : copyRow(v.https, 'Copy the Tailscale link'))
+            + more(note('Your Tailscale network needs HTTPS certificates turned on, so your device gets a secure address. Nothing opened? Copy the link above into your browser.'))
+            : `<div class="pc-act">${spin('Setting up the secure address…')}</div>`);
       }
       if (v.step === 'https') {
         const again = S.opened[v.https];
@@ -269,7 +302,7 @@
       // phone_seen
       const phone = v.phones.find(p => isPhone(p)) || v.phones[0];
       return h + `<div class="pc-ok"><span class="pc-check" aria-hidden="true">✓</span><span>${esc(phone ? phone.name : 'Your device')} is connected</span></div>`
-        + note('Open the Wizard app on your device any time.') + errLine
+        + (o.brief ? '' : note('Open the Wizard app on your device any time.')) + errLine
         + `<div class="pc-act">${btn('again', 'Connect another device', 'secondary')}</div>`
 ;
     }

@@ -5,11 +5,11 @@
     "phone-connect.css": "web/core/phone-connect.css",
     "controls.css": "web/kit/controls.css"
   },
-  "commit": "7e6b3819bcf847d7c5fc246788671f5fcf2094d9",
+  "commit": "3c5ac5d0f73d782b2e019d15d7d337e79b2b51b3",
   "sha256": {
-    "phone-connect.js": "26c87a3776d6e2fd5d487384f1f8d53bdd4d98ec1de4b7446d5651034b51d24a",
-    "phone-connect.css": "62277997e2161309c1209100e5688dedbcf2feb6edce46d012ecdfae7c4923a4",
-    "controls.css": "f2ce63afd0992e8cd4eded3759c1e4455eca730dfff347bf88275480f91a1f7b"
+    "phone-connect.js": "110b64c95046c07b4cca05d9f1f24c077c792411454fdbbfd2b22af5c01e6532",
+    "phone-connect.css": "d580094f2cac0f63f08f295202145c1228be6de3df866603c949109d4d396ccc",
+    "controls.css": "dd3f01c7c9f02f19a5d9f342c7a33b11ada5e029c8c54f9d7d34f81eada2caa9"
   },
   "note": "Vendored by next/guest/tools/sync-phone-connect.sh. Do not edit; change wizard-ux and re-sync."
 }
