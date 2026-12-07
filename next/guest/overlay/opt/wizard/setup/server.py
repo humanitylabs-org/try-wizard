@@ -1212,15 +1212,43 @@ async def finish_cleanup() -> None:
         log_failure("Taking the setup page off the private address")
 
 
+async def settle_done_setup() -> bool:
+    """A Wizard whose Mac setup finished before this version (try-wizard#342): its Agent Service never heard setup was
+    seen and, on today's boxes, never got the name, so a phone paired now would start its own Welcome at Name your
+    Wizard. Tell it both, once; a name changed since in Wizard is kept. False: the Service didn't answer, try later."""
+    await finish_cleanup()
+    state = load_state()
+    if not state.get("serviceSeen"):
+        return False
+    if not state.get("name") or state.get("nameSynced"):
+        return True
+    try:
+        status, current = await shell("GET", "/wizard/v1/settings", timeout=10)
+        if status != 200 or not isinstance(current, dict):
+            return False
+        settings: Any = current.get("settings")
+        agent: Any = settings.get("agent") if isinstance(settings, dict) else None
+        now = str(agent.get("name") or "").strip() if isinstance(agent, dict) else ""
+        if not now or now.lower() == "wizard":
+            await apply_shell_name(state["name"])
+        save_state(nameSynced=True)
+        return True
+    except Exception:
+        log_failure("Giving the Agent Service the Wizard's name")
+        return False
+
+
 async def keep_setup_route(_: web.Application) -> None:
     """While setup runs, keep the page on the private address (Tailscale may be signed in at any step); after it, off."""
     while True:
         await asyncio.sleep(SERVE_ROUTE_EVERY_S)
         try:
             done = bool(load_state().get("done"))
-            await asyncio.to_thread(serve_setup_route, not done)
-            if done:
+            if done and await settle_done_setup():
                 return
+            if done:
+                continue
+            await asyncio.to_thread(serve_setup_route, True)
         except asyncio.CancelledError:
             raise
         except Exception:

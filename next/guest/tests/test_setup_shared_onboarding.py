@@ -149,6 +149,15 @@ class SharedOnboarding(unittest.TestCase):
         self.assertEqual(status, 302)
         self.assertEqual(location, f"{server.UX_PATH}?session=wizard_1_abc")
 
+    def test_a_mac_set_up_before_this_version_is_settled_for_a_later_phone(self):
+        server.save_state(name="Merlin", verified=True, done=True, firstSessionId="wizard_1_abc")
+        self.assertTrue(asyncio.run(server.settle_done_setup()))
+        self.assertIn(("POST", "/wizard/v1/setup/seen", {}), self.calls)
+        self.assertEqual(self.service_name, "Merlin")
+        self.service_name = "Renamed"
+        self.assertTrue(asyncio.run(server.settle_done_setup()))
+        self.assertEqual(self.service_name, "Renamed", "a name changed later in Wizard is kept")
+
     def test_page_follows_the_other_device(self):
         page = PAGE.read_text()
         self.assertIn("setInterval(follow, FOLLOW_MS)", page)
