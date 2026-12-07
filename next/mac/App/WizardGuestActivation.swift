@@ -26,7 +26,7 @@ import Darwin
             journal["phase"] = "guest-activating"
             try WizardUpdate.write(journal, WizardUpdate.journal)
             guard WizardShared.guestUpdatePayload != nil else { throw WizardUpdate.error("Guest payload validation failed") }
-            onProgress("Starting local software activation; your disk, accounts and chats stay in place…")
+            onProgress("Updating Wizard. Your data stays as it is…")
             // Capture the boot boundary before launching: a fast Host may already
             // have written its first output by the time ensureRunning returns.
             let bootStart = Date()
@@ -80,7 +80,7 @@ import Darwin
         finish("Interrupted local software activation")
     }
     private func migrate() {
-        onProgress("Activating verified local Wizard software…")
+        onProgress("Updating Wizard…")
         do {
             let nonce = UUID().uuidString
             try WizardUpdate.write(["nonce": nonce, "pid": getpid(), "peer": WizardRelease.peer, "expires": Date().timeIntervalSince1970 + 1000, "appPath": Bundle.main.bundleURL.standardizedFileURL.path], WizardUpdate.dir.appendingPathComponent("guest-command.json"))
@@ -111,7 +111,7 @@ import Darwin
     static let stopWindow: TimeInterval = 360
     static let busyRetry: TimeInterval = 5
     private func finish(_ error: String?) {
-        onProgress(error == nil ? "Software activated; restarting without maintenance access…" : "Activation failed; stopping safely to restore the prior disk…")
+        onProgress(error == nil ? "Updated. Restarting Wizard…" : "Activation failed; stopping safely to restore the prior disk…")
         if !HostControl.isRunning { completeStopped(error); return }
         requestStop(error, until: Date().addingTimeInterval(Self.stopWindow))
     }
@@ -168,7 +168,7 @@ import Darwin
             try WizardUpdate.write(journal, WizardUpdate.journal)
         } catch { return false }
         NSLog("Wizard: guest update activated in place (%@); waiting for an ordinary guest", reason)
-        onProgress("Software activated; starting Wizard normally…")
+        onProgress("Updated. Starting Wizard…")
         try? FileManager.default.removeItem(at: WizardUpdate.request)
         HostControl.ensureRunning()
         HostControl.send("start")

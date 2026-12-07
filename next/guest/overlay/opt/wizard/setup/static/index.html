@@ -27,11 +27,15 @@
   .dot { width: 26px; height: 4px; border-radius: 4px; background: var(--line); transition: background .3s; }
   .dot.on { background: var(--accent); }
   /* A new Mac answers these steps while WizardOS still installs (try-wizard#341): one slim line for the install. */
-  .installline { margin: 0 0 22px; font-size: 12.5px; color: var(--dim); }
+  /* One bar and one short line (the time left) that never wraps or shifts (Miguel, 7 Dec). */
+  .installline { margin: 0 0 22px; font-size: 12.5px; line-height: 16px; height: 25px; color: var(--dim);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
   .installline .bar { height: 3px; border-radius: 3px; background: var(--line); overflow: hidden; margin-bottom: 6px; }
   .installline .bar i { display: block; height: 100%; width: 0; background: var(--accent2); transition: width .8s; }
   h1 { font-size: 28px; font-weight: 650; margin: 0 0 8px; letter-spacing: -.2px; }
   p.lead { color: var(--dim); margin: 0 0 26px; line-height: 1.5; font-size: 15px; }
+  p.lead:empty { display: none; }
+  #h3 + p.lead:empty + .bubble { margin-top: 18px; }
   label { display: block; font-size: 13px; color: var(--dim); margin: 0 0 8px; }
   input[type=text], input[type=password], select {
     width: 100%; padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line);
@@ -187,7 +191,7 @@
 <main class="card">
   <div class="top">
     <img class="logo" src="/static/wizard-mark-white.png" alt="Wizard" width="40" height="48">
-    <div class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i></div>
+    <div class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i></div>
   </div>
   <!-- try-wizard#341: shown only while the Mac app still installs WizardOS and answers this page itself. -->
   <div class="installline hidden" id="installLine" role="status"><div class="bar"><i id="installBar"></i></div><span id="installText"></span></div>
@@ -195,7 +199,7 @@
   <!-- 1. Name -->
   <section data-step="1">
     <h1>Name your Wizard</h1>
-    <p class="lead">Your own AI, on its own computer inside your Mac.</p>
+    <p class="lead">Your own AI, on your Mac.</p>
     <div class="row">
       <div class="portrait" id="portrait" title="Add a portrait (optional)"><span>Add<br>portrait</span></div>
       <div style="flex:1">
@@ -277,7 +281,7 @@
   <section data-step="3" class="hidden">
     <div class="orb busy" id="orb3"></div>
     <h1 class="center" id="h3">Waking <span class="wname">your Wizard</span>…</h1>
-    <p class="lead center" id="l3">Checking that its brain really answers.</p>
+    <p class="lead center" id="l3">Checking that it answers.</p>
     <div class="bubble hidden" id="reply"></div>
     <div class="err center" id="err3"></div>
     <details class="why hidden" id="why3"><summary>Details</summary><p id="why3Text"></p></details>
@@ -288,7 +292,7 @@
        (allowlist only), then the Importer app's own screen, shown here through /importer/. -->
   <section data-step="bring" class="hidden" id="bringStep">
     <h1>Bring what your old AI knows</h1>
-    <p class="lead" id="bringLead">Optional. <span class="wname">Your Wizard</span> keeps what your old AI knew, as history.</p>
+    <p class="lead" id="bringLead">Optional. <span class="wname">Your Wizard</span> starts with what your old AI knew.</p>
     <div id="bringFound" class="hidden">
       <p class="stepno">Found on this Mac</p>
       <div class="choices" id="bringRows"></div>
@@ -344,10 +348,13 @@ let pf = { on: false }
 // A new Mac shows this page from the Mac app while WizardOS still installs (try-wizard#341); the app keeps the answers
 // and hands them to WizardOS's setup once it is ready, then opens this page from WizardOS itself.
 let preboot = false
+let installShown = 0
 window.wizardInstall = (fraction, line) => {
   if (!preboot) return
   $('#installLine').classList.remove('hidden')
-  $('#installBar').style.width = `${Math.round(Math.max(0, Math.min(1, Number(fraction) || 0)) * 1000) / 10}%`
+  // One bar across download, unpack, update and start: it only ever moves forward.
+  installShown = Math.max(installShown, Math.max(0, Math.min(1, Number(fraction) || 0)))
+  $('#installBar').style.width = `${Math.round(installShown * 1000) / 10}%`
   if (line) $('#installText').textContent = line
 }
 
@@ -491,7 +498,7 @@ async function connectClaude() {
 
 // ChatGPT's sign-in runs inside WizardOS: while it installs, the choice is kept and the sign-in starts once it is ready.
 function chatgptLater() {
-  $('#codexNote').textContent = 'You sign in as soon as WizardOS is ready.'
+  $('#codexNote').textContent = 'You sign in once setup finishes.'
   $('#codexCode').classList.add('hidden'); $('#codexHelp').classList.add('hidden'); $('#codexReopen').classList.add('hidden')
   $('#next2').textContent = 'Connect'; $('#next2').disabled = false
 }
@@ -633,7 +640,7 @@ async function verify() {
   if (preboot) { waitForWizardOS(); return }
   $('#orb3').className = 'orb busy'; $('#reply').classList.add('hidden'); $('#err3').textContent = ''
   $('#why3').classList.add('hidden'); $('#why3').open = false; $('#back3').classList.remove('hidden')
-  $('#h3').innerHTML = `Waking ${state.name || 'your Wizard'}…`; $('#l3').textContent = 'Checking that its brain really answers.'
+  $('#h3').innerHTML = `Waking ${state.name || 'your Wizard'}…`; $('#l3').textContent = 'Checking that it answers.'
   $('#next3').textContent = 'Continue'; $('#next3').onclick = null; $('#next3').disabled = true
   // A ChatGPT plan without the default model makes setup try the next ones, a restart each (about a minute).
   const slow = setTimeout(() => { $('#l3').textContent = 'Still checking. This can take a minute.' }, 15000)
@@ -641,7 +648,7 @@ async function verify() {
     const data = await api('/api/verify', { method: 'POST' }).finally(() => clearTimeout(slow))
     $('#orb3').className = 'orb ok'
     $('#h3').textContent = `${state.name || 'Your Wizard'} is awake`
-    $('#l3').textContent = 'Its first words:'
+    $('#l3').textContent = ''   // the reply speaks for itself
     $('#reply').textContent = data.reply; $('#reply').classList.remove('hidden')
     $('#next3').disabled = false
   } catch (err) {
@@ -694,7 +701,7 @@ function waitForWizardOS() {
   $('#orb3').className = 'orb busy'; $('#reply').classList.add('hidden'); $('#err3').textContent = ''
   $('#why3').classList.add('hidden'); $('#back3').classList.remove('hidden')
   $('#h3').textContent = `Getting ${state.name || 'your Wizard'} ready…`
-  $('#l3').textContent = 'Almost done. WizardOS is still starting on this Mac.'
+  $('#l3').textContent = ''   // the bar above already says how long (Miguel, 7 Dec)
   $('#next3').textContent = 'Continue'; $('#next3').onclick = null; $('#next3').disabled = true
 }
 
@@ -865,7 +872,7 @@ async function bringStart(ids) {
       if (waitingForFiles && !packedAt) packedAt = Date.now()
       if (waitingForFiles && Date.now() - packedAt > 60000) throw new Error('Wizard can\u2019t see your Mac\u2019s Wizard folder right now, so it can\u2019t read what was copied. Quit WizardOS and open it again, then try again.')
       if (!packing && !waitingForFiles && b.importer?.installed) { bring.queue = (b.pack?.ready || []).filter((p) => !bring.started.has(p)); break }
-      $('#bringWaitText').textContent = packing ? $('#bringWaitText').textContent : 'Getting the Importer ready… This takes a minute the first time.'
+      $('#bringWaitText').textContent = packing ? $('#bringWaitText').textContent : 'Getting ready… about a minute.'
       await new Promise((r) => setTimeout(r, 2000))
       // A slow answer from a busy Wizard is not a failure: only a few in a row are.
       try { b = await api('/api/bring'); bring.misses = 0 } catch (err) { if (++bring.misses > 5) throw err }
@@ -974,7 +981,7 @@ function showApk(app) {
   const url = app && typeof app.url === 'string' && app.url.startsWith('https://') ? app.url : ''
   $('#appAndroid').classList.toggle('off', !url)
   $('#apkBox').classList.toggle('hidden', !url)
-  $('#appAndroidNote').textContent = !url ? 'Coming soon' : app.version ? `WizardOS ${app.version} · scan to download` : 'Scan to download'
+  $('#appAndroidNote').textContent = !url ? 'Coming soon' : 'Scan to download'
   if (!url || url === apkUrl || typeof window.qrcode !== 'function') return
   apkUrl = url
   const q = window.qrcode(0, 'M'); q.addData(url); q.make()
@@ -1023,8 +1030,10 @@ $$('[data-back]').forEach((b) => b.addEventListener('click', () => {
   if (state.name) { $('#name').value = state.name; $('#next1').disabled = false; setName(state.name) }
   if (state.hasPortrait) $('#portrait').innerHTML = '<img src="/api/portrait" alt="">'
   bringOn = state.bringOffered === true
-  if (bringOn) $('.dots').append(Object.assign(document.createElement('i'), { className: 'dot' }))   // six steps
   preboot = state.preboot === true
+  // Six dots from the first screen (the Bring step is on by default); only a box with it switched off drops one, so
+  // the count never grows mid-setup (Miguel, 7 Dec).
+  if (!bringOn && !preboot) $('.dots .dot:last-child').remove()
   if (preboot) window.wizardInstall(state.install?.fraction, state.install?.line)
   // Answers given while WizardOS installed: ChatGPT signs in now, or a brain WizardOS refused is asked again, with why.
   const asked = new URLSearchParams(location.search)

@@ -178,7 +178,7 @@ public final class WizardEarlySetup {
         }
     }
 
-    static let notYet = "That works once WizardOS has started on this Mac."
+    static let notYet = "That works once setup finishes."
 
     private func choose(_ b: Brain) { brain = b; claude = nil }
 

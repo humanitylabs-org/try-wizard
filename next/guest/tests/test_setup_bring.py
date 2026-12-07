@@ -320,9 +320,9 @@ class BringPage(unittest.TestCase):
         self.html = INDEX.read_text()
 
     def test_steps_in_order(self):
-        # Switch off, the page is today's: five dots, Phone is step 4, the first chat 5. The Bring step is its own
-        # section between Waking and Phone, and adds the sixth dot only when the switch is on.
-        self.assertEqual(self.html.count('<i class="dot"></i>'), 5)
+        # Six dots from the first screen (the Bring step is on by default), so the count never changes mid-setup;
+        # Phone is step 4, the first chat 5. The Bring step is its own section between Waking and Phone.
+        self.assertEqual(self.html.count('<i class="dot"></i>'), 6)
         for n, heading in (("bring", "Bring what your old AI knows"), ("4", "Use <span"), ("5", "Give it its first job")):
             section = self.html.split(f'<section data-step="{n}"', 1)[1].split("</section>", 1)[0]
             self.assertIn(heading, section)
@@ -336,7 +336,9 @@ class BringPage(unittest.TestCase):
 
     def test_switch_off_keeps_five_dots_and_waking_to_phone(self):
         self.assertIn("bringOn = state.bringOffered === true", self.html)
-        self.assertIn("if (bringOn) $('.dots').append(", self.html)
+        # Switch off: one dot goes before the first step shows (never added later).
+        self.assertIn("if (!bringOn && !preboot) $('.dots .dot:last-child').remove()", self.html)
+        self.assertNotIn("$('.dots').append(", self.html)
         self.assertIn("const lit = step === 'bring' ? 4 : bringOn && step >= 4 ? step + 1 : step", self.html)
         # Back from the phone goes to Waking, or to the Bring step when it is on.
         self.assertIn("dataset.step === '4' && bringOn ? 'bring' : Number(b.dataset.back)", self.html)
