@@ -20,15 +20,20 @@ name: WizardOS disk for Mac
 #              accepts it (build >= the feed's minAppBuild; older apps refuse a disk newer than 0.4.0) and no
 #              release-blocker issue is open in the org. The replaced feed is kept as os/rollback/latest-before-<v>.json.
 #
-# Start a disk: Actions > WizardOS disk for Mac > Run workflow on main, with a new version (0.6.0 or higher, never
-# reused). Promotion needs no person.
+# Every night (try-wizard#338, Miguel 7 Dec: a new Mac's first update should have next to nothing to do) the plan job
+# picks the next free disk version by itself and the run builds, boot-tests, publishes and promotes a disk from that
+# day's WizardOS; nobody starts it. By hand: Actions > WizardOS disk for Mac > Run workflow on main, with `next` or a
+# new version (0.6.0 or higher, never reused). Promotion needs no person.
 on:
   schedule:
+    # The release train only.
     - cron: '17 */6 * * *'
+    # The nightly disk (NIGHTLY below must be this same line): done (about 3 h) before the European morning.
+    - cron: '23 1 * * *'
   workflow_dispatch:
     inputs:
       version:
-        description: 'New disk version to build and publish to os-beta/ (0.6.0 or higher, never reused). Empty: only run the release train.'
+        description: 'Disk to build and publish to os-beta/: next (the next free version) or a new version (0.6.0 or higher, never reused). Empty: only run the release train.'
         required: false
         default: ''
         type: string
@@ -51,11 +56,37 @@ env:
   MIN_APP_BUILD: '354'
   # The colima profile build-image.sh starts (its default); the build job stops it on every outcome.
   COLIMA_PROFILE: wb
+  # The nightly disk's cron line (on.schedule above): only this schedule builds a disk.
+  NIGHTLY: '23 1 * * *'
 
 jobs:
+  plan:
+    name: Which disk does this run build?
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Pick the version (nightly and `next`) or check the one typed in
+        id: plan
+        env:
+          # Never interpolated into a script: read as variables and checked by os-feed.py.
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          WANTED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 next/guest/os-feed.py plan --event "$EVENT" --schedule "${SCHEDULE:-}" --nightly "$NIGHTLY" \
+            --version "${WANTED:-}"
+
   build:
     name: Build the disk (self-hosted Apple Silicon, no secrets)
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.version != ''
+    needs: plan
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.version != ''
     runs-on: [self-hosted, macOS, ARM64, thales, try-wizard]
     timeout-minutes: 330
     outputs:
@@ -64,18 +95,11 @@ jobs:
       - name: Check the version
         id: version
         env:
-          # Never interpolated into a script: read as a variable and checked.
-          VERSION: ${{ inputs.version }}
+          # Picked and checked by the plan job; checked again here, never interpolated into a script.
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          VERSION=$(printf '%s' "$VERSION" | tr -d '[:space:]')
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must look like 0.6.0"; exit 1; }
-          python3 -c 'import sys; v = tuple(map(int, sys.argv[1].split("."))); sys.exit(0 if v >= (0, 6, 0) else 1)' "$VERSION" || {
-            echo "::error::disk versions start at 0.6.0 (the app treats 0.3.0 and 0.4.0 as the October disks)"; exit 1; }
-          for p in os os-beta os-dryrun; do
-            code=$(curl -s -o /dev/null -I -w '%{http_code}' "$DOWNLOADS/$p/$VERSION/wizard-os-$VERSION.tar.xz.part00?v=$GITHUB_RUN_ID")
-            [[ "$code" != 200 ]] || { echo "::error::$p/$VERSION/ is already published: pick a new version"; exit 1; }
-          done
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Check out

@@ -50,7 +50,9 @@ let package = Package(
         .target(name: "WizardLocalVoiceBar", path: "Shared", exclude: ["Shared.swift"], sources: ["LocalVoiceBar.swift"]),
         .testTarget(name: "WizardLocalVoiceBarTests", dependencies: ["WizardLocalVoiceBar"], path: "Tests/LocalVoiceBar"),
         .target(name: "WizardFirstInstallProgress", path: "Shared", exclude: ["Shared.swift"], sources: ["FirstInstallProgress.swift"]),
-        .testTarget(name: "WizardFirstInstallProgressTests", dependencies: ["WizardFirstInstallProgress"], path: "Tests/FirstInstallProgress")
+        .testTarget(name: "WizardFirstInstallProgressTests", dependencies: ["WizardFirstInstallProgress"], path: "Tests/FirstInstallProgress"),
+        .target(name: "WizardEarlySetup", path: "Shared", exclude: ["Shared.swift"], sources: ["EarlySetup.swift"]),
+        .testTarget(name: "WizardEarlySetupTests", dependencies: ["WizardEarlySetup"], path: "Tests/EarlySetup")
     ],
     swiftLanguageModes: [.v5]
 )
