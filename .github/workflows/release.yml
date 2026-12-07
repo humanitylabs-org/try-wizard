@@ -52,6 +52,10 @@ on:
         description: 'Dry run: publish to mac-dryrun/ only (untick for a real release)'
         type: boolean
         default: true
+      on_thales:
+        description: 'Sprint mode (Miguel): build and sign on the self-hosted Mac (Thales) and skip the hosted launch tests'
+        type: boolean
+        default: false
       skip_upgrade_test:
         description: 'Sprint mode (Miguel): skip the upgrade test; fresh-install launch tests still gate publish'
         type: boolean
@@ -87,7 +91,7 @@ jobs:
     name: Build next/mac (macos-15, no secrets)
     # A dmg_url run tests a published DMG only: no build, so sign, upgrade-test, publish and tag are skipped too.
     if: inputs.dmg_url == '' || inputs.dmg_url == null
-    runs-on: macos-15
+    runs-on: ${{ inputs.on_thales && fromJSON('["self-hosted","macOS","ARM64","thales"]') || 'macos-15' }}
     timeout-minutes: 45
     outputs:
       mode: ${{ steps.settings.outputs.mode }}
@@ -264,7 +268,7 @@ jobs:
     name: Sign the appcast (mac-sign)
     needs: build
     if: needs.build.outputs.mode == 'release' || needs.build.outputs.mode == 'dry-run'
-    runs-on: macos-15
+    runs-on: ${{ inputs.on_thales && fromJSON('["self-hosted","macOS","ARM64","thales"]') || 'macos-15' }}
     environment: mac-sign
     timeout-minutes: 20
     outputs:
@@ -438,7 +442,7 @@ jobs:
     needs: build
     # Every run that built something, pull requests included, and a dmg_url run (build skipped on purpose).
     if: >-
-      !cancelled() && (needs.build.result == 'success'
+      !cancelled() && !inputs.on_thales && (needs.build.result == 'success'
       || (github.event_name == 'workflow_dispatch' && inputs.dmg_url != '' && needs.build.result == 'skipped'))
     # try-wizard#250: also on the newest macOS image GitHub offers (xcode-27 runs macOS 27); publish needs every leg.
     strategy:
@@ -497,7 +501,7 @@ jobs:
       !cancelled() && needs.build.result == 'success' && needs.sign.result == 'success'
       && needs.sign.outputs.signed == 'true'
       && (needs.upgrade-test.result == 'success' || (inputs.skip_upgrade_test && needs.upgrade-test.result == 'skipped'))
-      && needs.launch-test.result == 'success'
+      && (needs.launch-test.result == 'success' || (inputs.on_thales && needs.launch-test.result == 'skipped'))
     runs-on: ubuntu-latest
     environment: mac-publish
     timeout-minutes: 30
