@@ -255,6 +255,30 @@ def write_shell_settings(name: str) -> None:
     tmp.replace(path)
 
 
+async def apply_shell_name(name: str) -> None:
+    """Give the Agent Service the Wizard's name, where every device's Wizard UX reads it (try-wizard#342).
+
+    The 0.4.0 disk runs the Service as the `wizard-shell` app, which reads its settings.json file. Today's boxes run it
+    as the `wizard-agent-service` app, which keeps that file in its own data folder, so the file write never reached it
+    and a phone paired during setup opened at "Name your Wizard". There the name goes through the Service's own settings
+    API, as Wizard UX's Name your Wizard does (GET, then PUT the agent block back with the new name). Raises when the
+    name did not get there."""
+    if app_dir("wizard-shell") is not None:
+        await asyncio.to_thread(write_shell_settings, name)
+        return
+    status, current = await shell("GET", "/wizard/v1/settings", timeout=6)
+    if status != 200 or not isinstance(current, dict):
+        raise RuntimeError(f"the Agent Service settings answered {status}")
+    settings: Any = current.get("settings")
+    agent: Any = settings.get("agent") if isinstance(settings, dict) else None
+    agent = agent if isinstance(agent, dict) else {}
+    status, saved = await shell("PUT", "/wizard/v1/settings", {"agent": {**agent, "name": name}}, timeout=10,
+                                headers={"Origin": PUBLIC_UX_ORIGIN})
+    got = ((saved.get("settings") or {}).get("agent") or {}).get("name") if isinstance(saved, dict) else None
+    if status >= 300 or got not in (None, name):
+        raise RuntimeError(f"the Agent Service did not take the name ({status})")
+
+
 async def restart_hermes() -> None:
     global _stopped_turn
     await asyncio.to_thread(docker, "restart", "-t", "20", engine(), timeout=120)
@@ -1168,7 +1192,7 @@ async def post_name(request: web.Request) -> web.Response:
         status = 507 if error.errno in (errno.ENOSPC, errno.EDQUOT) else 500
         return json_error(storage_problem(error) or "Your Wizard could not save the name. Try again.", status)
     try:  # best effort like SOUL.md below: the name is saved, finish applies the shell settings again
-        await asyncio.to_thread(write_shell_settings, name)
+        await apply_shell_name(name)
     except Exception:
         log_failure("Writing the shell settings")
         try:
@@ -1805,7 +1829,7 @@ async def post_finish(_: web.Request) -> web.Response:
             pass
     if state.get("shellSettingsPending"):
         try:
-            await asyncio.to_thread(write_shell_settings, name)
+            await apply_shell_name(name)
             save_state(shellSettingsPending=False)
         except Exception:
             log_failure("Writing the shell settings at finish")
@@ -2162,6 +2186,97 @@ def _box_phone_status(start: bool) -> dict[str, Any] | None:
     return payload
 
 
+# ── the phone opened this Wizard (try-wizard#342) ──────────────────────────
+# Once `wam links` has published the shell, the Agent Service answers the phone step itself ("serving", managed by the
+# host: its /wizard/v1/setup/phone with the shell's https link from apps.json) and that answer wins above. It says
+# "phone_seen" only when it noticed a phone's visit, which on these boxes it never does (WIZARD_HOST_PHONE_SEEN is off),
+# so the Mac's phone step said "Waiting for your device" for ever. The Wizard's own Tailscale knows: a phone that opened
+# Wizard has been sent the page (TLS, HTML, the shell) by this Wizard. Tailscale handshakes and keepalives are a few
+# hundred bytes, so PHONE_SEEN_TX_BYTES of traffic to a phone means it really opened Wizard. Remembered in setup.json.
+PHONE_SEEN_TX_BYTES = int(os.environ.get("WIZARD_PHONE_SEEN_TX_BYTES", str(32 * 1024)))
+CERT_WARM_TIMEOUT_S = 120.0
+_cert_warm: dict[str, Any] = {"host": None, "at": 0.0, "ok": False, "thread": None}
+
+
+def _phones_from(st: dict | None) -> list[dict[str, Any]]:
+    """The phones (Android, iPhone) on this Wizard's tailnet, with how much this Wizard has sent each."""
+    out = []
+    for p in ((st or {}).get("Peer") or {}).values():
+        if isinstance(p, dict) and str(p.get("OS") or "").lower() in PHONE_OSES:
+            try:
+                sent = int(p.get("TxBytes") or 0)
+            except (TypeError, ValueError):
+                sent = 0
+            out.append({"name": str(p.get("HostName") or p.get("DNSName") or "phone").split(".")[0][:64],
+                        "os": str(p.get("OS") or "")[:32], "online": p.get("Online") is True, "sent": sent})
+    return out
+
+
+def phone_that_opened_wizard() -> dict[str, Any] | None:
+    """The phone this Wizard has sent a page's worth of traffic over the tailnet, or None."""
+    st = _box_tailscale_json("status")
+    if not st or st.get("BackendState") != "Running":
+        return None
+    talked = [p for p in _phones_from(st) if p["sent"] >= PHONE_SEEN_TX_BYTES]
+    return max(talked, key=lambda p: p["sent"]) if talked else None
+
+
+def warm_certificate(host: str) -> None:
+    """Get this Wizard's https certificate once, in the background, as soon as its address is served.
+
+    Tailscale Serve fetches the address's certificate on the first https visit, which takes a while; until now that
+    first visit was the phone's, so the phone app said "Your Wizard isn't answering" for about half a minute right
+    after pairing. `tailscale cert` fills the same cache Serve uses, before the owner scans the code. Both outputs go
+    to stdout, which is thrown away: no key file is written anywhere."""
+    if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", host or ""):
+        return
+    with _box_lock:
+        t = _cert_warm["thread"]
+        if (t is not None and t.is_alive()) or (_cert_warm["host"] == host and
+                                                (_cert_warm["ok"] or time.monotonic() - _cert_warm["at"] < 60)):
+            return
+        _cert_warm.update(host=host, at=time.monotonic(), ok=False)
+
+        def run() -> None:
+            try:
+                p = subprocess.run(_as_root([TAILSCALE, "cert", "--cert-file=-", "--key-file=-", host]),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                   text=True, timeout=CERT_WARM_TIMEOUT_S)
+                _cert_warm["ok"] = p.returncode == 0
+                if p.returncode != 0:
+                    print(f"setup: tailscale cert {host}: {(p.stderr or '').strip()[:200]}", flush=True)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                print(f"setup: tailscale cert {host}: {error}", flush=True)
+            _cert_warm["at"] = time.monotonic()
+
+        _cert_warm["thread"] = threading.Thread(target=run, name="cert-warm", daemon=True)
+        _cert_warm["thread"].start()
+
+
+def phone_seen_here(view: dict[str, Any]) -> dict[str, Any]:
+    """While the step waits for a device: done once a phone opened this Wizard (remembered); warm the address."""
+    if view.get("step") != "serving":
+        return view
+    host = str(view.get("address") or "").split(":")[0].lower()
+    if host and not load_state().get("done"):
+        warm_certificate(host)
+    seen = load_state().get("phoneSeen")
+    if not seen:
+        phone = phone_that_opened_wizard()
+        if phone:
+            seen = {"name": phone["name"], "os": phone["os"], "at": time.time()}
+            try:
+                save_state(phoneSeen=seen)
+            except OSError:
+                log_failure("Remembering the phone")
+    if isinstance(seen, dict):
+        view["step"] = "phone_seen"
+        if not view.get("phones"):
+            view["phones"] = [{"name": str(seen.get("name") or "phone")[:64], "os": str(seen.get("os") or "")[:32],
+                               "online": True}]
+    return view
+
+
 async def _phone_status() -> tuple[int, Any]:
     """The Agent Service's phone setup when it has one, else the Wizard's own Tailscale (try-wizard#268)."""
     status, payload = await _service_phone_status()
@@ -2173,7 +2288,8 @@ async def _phone_status() -> tuple[int, Any]:
 
 async def get_phone(_: web.Request) -> web.Response:
     (status, payload), apps = await asyncio.gather(_phone_status(), phone_apps())
-    return web.json_response({**_phone_view(status, payload), **apps})
+    view = await asyncio.to_thread(phone_seen_here, _phone_view(status, payload))
+    return web.json_response({**view, **apps})
 
 
 async def post_phone_start(_: web.Request) -> web.Response:
@@ -2188,7 +2304,8 @@ async def post_phone_start(_: web.Request) -> web.Response:
     else:
         box = await asyncio.to_thread(box_phone_status, True)
         status, payload = (200, box) if box is not None else (status, payload)
-    return web.json_response({**_phone_view(status, payload), **await phone_apps()})
+    view = await asyncio.to_thread(phone_seen_here, _phone_view(status, payload))
+    return web.json_response({**view, **await phone_apps()})
 
 
 async def post_phone_open(request: web.Request) -> web.Response:

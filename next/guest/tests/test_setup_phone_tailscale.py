@@ -36,6 +36,8 @@ if args[:1] == ["status"]:
     print(json.dumps(s["status"]))
 elif args[:2] == ["serve", "status"]:
     print(json.dumps(s.get("serve") or {}))
+elif args[:1] == ["cert"]:
+    print("CERT AND KEY")
 elif args[:1] == ["up"]:
     s["status"]["AuthURL"] = s.get("next_auth", "")
     state_path.write_text(json.dumps(s))
@@ -122,7 +124,8 @@ class PhoneOnTheWizardsOwnTailscale(unittest.TestCase):
                 step, code = self.service
                 if code != 200:
                     return web.json_response({"error": "not_found"}, status=code)
-                return web.json_response({"step": step, "auth_url": None, "wizard_url": None, "phones": []})
+                return web.json_response({"step": step, "auth_url": None, "phones": [],
+                                          "wizard_url": getattr(self, "service_url", None)})
 
             async def shell_start(_):
                 return web.json_response({"step": "signin", "auth_url": "https://login.tailscale.com/a/service",
