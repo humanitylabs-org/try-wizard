@@ -1085,7 +1085,8 @@ SERVE_ROUTES = (("GET", "/"), ("GET", "/healthz"), ("GET", "/api/state"), ("POST
                 ("POST", "/api/brain/private"), ("POST", "/api/brain/chatgpt/start"), ("GET", "/api/brain/chatgpt"),
                 ("POST", "/api/brain/chatgpt/open"), ("POST", "/api/brain/chatgpt/cancel"),
                 ("POST", "/api/brain/claude/start"), ("POST", "/api/brain/claude/open"), ("POST", "/api/brain/claude"),
-                ("POST", "/api/verify"), ("POST", "/api/finish"), ("GET", "/api/phone"), ("GET", "/api/voice/status"))
+                ("POST", "/api/verify"), ("POST", "/api/finish"), ("GET", "/api/phone"), ("GET", "/api/voice/status"),
+                ("POST", "/api/private-first"))
 SERVE_ROUTE_EVERY_S = float(os.environ.get("WIZARD_SETUP_ROUTE_EVERY_S", "20"))
 # After setup is done the page stays on the private address this long, so the other device (polling every 2 s, or its
 # own Finish still in flight) learns it is done and follows into the Wizard; then it comes off.
@@ -1190,24 +1191,18 @@ def serve_setup_route(on: bool) -> bool | None:
     return on
 
 
-async def finish_cleanup(route_off: bool = False) -> None:
-    """Setup is done. The setup page leaves the private address only once the other device had time to follow
-    (route_off, from the keeper after SERVE_ROUTE_LINGER_S). The Agent Service's first run stays as it is: Wizard UX
-    still offers private AI over the first chat, and a device paired later skips its own Welcome because the Wizard
-    already has that chat (wizard-ux welcome.js, try-wizard#342)."""
-    if not route_off:
-        return
+async def settle_done_setup() -> bool:
+    """After setup, once the other device had time to follow (the keeper calls this after SERVE_ROUTE_LINGER_S): the
+    setup page off the private address and, for a Wizard whose Mac setup finished before this version, the name the
+    Agent Service never got on today's boxes (a phone paired now would ask Name your Wizard). Once; a name changed
+    since in Wizard is kept. False: the Service didn't answer, try later.
+
+    The Agent Service's first run stays as it is: Wizard UX still offers private AI over the first chat, and a device
+    paired later skips its own Welcome because the Wizard already has that chat (wizard-ux welcome.js, #342)."""
     try:
         await asyncio.to_thread(serve_setup_route, False)
     except Exception:
         log_failure("Taking the setup page off the private address")
-
-
-async def settle_done_setup() -> bool:
-    """After setup: the setup page off the private address and, for a Wizard whose Mac setup finished before this
-    version, the name the Agent Service never got on today's boxes (a phone paired now would ask Name your Wizard).
-    Once; a name changed since in Wizard is kept. False: the Service didn't answer, try later."""
-    await finish_cleanup(route_off=True)
     state = load_state()
     if not state.get("name") or state.get("nameSynced"):
         return True
@@ -2035,11 +2030,9 @@ async def post_finish(request: web.Request) -> web.Response:
     async with _finish_lock:
         state = load_state()
         if state.get("done"):
-            await finish_cleanup()
             return web.json_response({"target": done_target(state, request), **public_state()})
         answer = await _post_finish(state)
         if answer.status < 300:
-            await finish_cleanup()
             return web.json_response({"target": done_target(load_state(), request), **public_state()})
         return answer
 

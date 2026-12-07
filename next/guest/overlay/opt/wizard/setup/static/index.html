@@ -371,6 +371,8 @@ let followedAt = 0         // the newest step move (stepAt) this page has shown
 function show(step, opts = {}) {
   // On the phone the phone step is already done (it is this phone): it opens at the next one.
   if (opts.here && viaPhone && step === 4) step = 5
+  // Bring reads this Mac's own files: on the phone the next step is Start chatting (the Mac can still go Back to it).
+  if (viaPhone && step === 'bring') step = 5
   current = step
   $$('section').forEach((s) => s.classList.toggle('hidden', s.dataset.step !== String(step)))
   // The Bring step sits between Waking (3) and Phone (4), only with its switch on: one more dot then.
@@ -1112,7 +1114,9 @@ async function follow() {
     if (s.step && s.stepBy !== ME && (s.stepAt || 0) > followedAt) {
       followedAt = s.stepAt
       if (String(step) !== String(current) && reachable(step)) {
-        if (viaPhone && step === 4) show(5)          // this phone is the device the phone step waits for
+        // The Mac-only Bring step (it reads this Mac's own files) stays on the Mac: the phone keeps its step meanwhile.
+        if (viaPhone && step === 'bring') { /* stay */ }
+        else if (viaPhone && step === 4) show(5, { follow: true })   // this phone is the device the phone step waits for
         else show(step, { follow: true })
       }
     }
