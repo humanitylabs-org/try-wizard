@@ -60,6 +60,9 @@ public final class WizardFirstInstall {
     private var unpackRate = Rate()
     private var checkRate = Rate()
     private var lastFraction = 0.0
+    private var lastAt: Date?
+    private var shownLeft: Double?
+    private var shownAt: Date?
 
     public init(now: Date = Date(), typical: Typical = Typical()) {
         started = now; stageStarted = now; self.typical = typical; began[.download] = now
@@ -137,13 +140,29 @@ public final class WizardFirstInstall {
         return elapsed <= knee ? typicalSeconds - elapsed : fade * exp(-(elapsed - knee) / fade)
     }
 
-    /// 0...1 across the whole wait. Waited time over waited + still to wait: honest, and it keeps moving while the
-    /// clock runs even when a stage reports nothing. Never smaller than what was shown before.
+    /// The time left as shown: follows `remaining` with a ~15 s lag, so one slow chunk or a burst doesn't make the
+    /// text jump from 8 to 16 minutes and back (seen on a real 0.6.0 install).
+    public func shownRemaining(now: Date = Date()) -> Double {
+        let raw = remaining(now: now)
+        guard let prev = shownLeft, let at = shownAt else { shownLeft = raw; shownAt = now; return raw }
+        let dt = max(0, now.timeIntervalSince(at))
+        let predicted = max(0, prev - dt)
+        let next = predicted + (raw - predicted) * min(1, dt / 15)
+        shownLeft = next; shownAt = now
+        return next
+    }
+
+    /// 0...1 across the whole wait: waited time over waited + still to wait. When the estimate grows (a slow disk, a
+    /// stage past its typical time), the bar doesn't stop: it goes on at the pace that reaches the end when the new
+    /// estimate says. It never goes back and never shows done (the setup page replaces it).
     public func fraction(now: Date = Date()) -> Double {
         let waited = max(0, now.timeIntervalSince(started))
-        let left = remaining(now: now)
-        let f = waited + left > 0 ? waited / (waited + left) : 0
-        lastFraction = min(0.99, max(lastFraction, f))
+        let left = shownRemaining(now: now)
+        let byTime = waited + left > 0 ? waited / (waited + left) : 0
+        let dt = lastAt.map { max(0, now.timeIntervalSince($0)) } ?? 0
+        let pace = lastFraction + (0.999 - lastFraction) * min(1, dt / max(left, typical.overrunSeconds))
+        lastFraction = min(0.999, max(lastFraction, byTime, pace))
+        lastAt = now
         return lastFraction
     }
 
@@ -155,7 +174,7 @@ public final class WizardFirstInstall {
     }
 
     /// What the person reads under the stage line.
-    public func timeLeftText(now: Date = Date()) -> String { Self.timeLeft(remaining(now: now)) }
+    public func timeLeftText(now: Date = Date()) -> String { Self.timeLeft(shownRemaining(now: now)) }
 
     /// How long each stage took so far, for the log: ["download": 312, ...] in whole seconds.
     public func durations(now: Date = Date()) -> [String: Int] {

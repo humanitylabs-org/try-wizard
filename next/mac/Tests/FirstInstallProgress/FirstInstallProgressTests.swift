@@ -85,22 +85,23 @@ final class FirstInstallProgressTests: XCTestCase {
             let fed: Int64 = min(3_342_088_464, 3_342_088_464 - 251_658_240 + k * 25_000_000)
             p.unpack(fed, busySeconds: busy, now: at(s)); look(s); s += 1
         }
-        // Check, at 1 GB/s.
+        // Check of a 16.5 GB image on a slow disk, 0.12 GB/s (as measured on a real 0.6.0 unpack): far slower than
+        // the typical speed, so the estimate grows while it runs, and the bar must still move.
         let check0 = s
-        while s < check0 + 13 { p.check(Int64((s - check0) * 1e9), total: 12_260_479_360, now: at(s)); look(s); s += 1 }
-        // The upgrade runs past its typical 240 s, then the start past its 90 s.
+        while s < check0 + 138 { p.check(Int64((s - check0) * 0.12e9), total: 16_500_000_000, now: at(s)); look(s); s += 1 }
+        // The upgrade runs 40 s past its typical 240 s, then the start 20 s past its 90 s.
         p.enter(.upgrade, now: at(s))
         let up0 = s
-        while s < up0 + 300 { look(s); s += 1 }
+        while s < up0 + 280 { look(s); s += 1 }
         p.enter(.start, now: at(s))
         let st0 = s
-        while s < st0 + 120 { look(s); s += 1 }
+        while s < st0 + 110 { look(s); s += 1 }
         XCTAssertLessThan(longestStill, 15, "the bar stood still for \(longestStill) s up to \(stillAt) s")
-        XCTAssertLessThanOrEqual(last, 0.99)
+        XCTAssertLessThan(last, 1)
         XCTAssertEqual(p.timeLeftText(now: at(s)), "Less than a minute left")
         let d = p.durations(now: at(s))
-        XCTAssertEqual(d["upgrade"], 300)
-        XCTAssertEqual(d["start"], 120)
+        XCTAssertEqual(d["upgrade"], 280)
+        XCTAssertEqual(d["start"], 110)
         XCTAssertEqual(d["total"], Int(s))
     }
 
