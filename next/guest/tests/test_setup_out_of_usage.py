@@ -55,7 +55,7 @@ NO_CREDITS = {"object": "hermes.session.chat.completion", "status": "failed", "s
               "message": {"role": "assistant", "content": "Anthropic rejected the request and retrying won't help.\n\n"
                           "Provider said: HTTP 400: Your credit balance is too low to access the Anthropic API."},
               "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}
-# Today: the words leave the date out only for a reset later today (_reset_words).
+# The reset is later today (UTC): server words name only the time then, and a fixed date stopped matching the day after.
 RESET_AT = datetime.now(timezone.utc).strftime("%Y-%m-%dT11:47:14+00:00")
 SPENT = {"provider": "anthropic", "known": True, "out": True, "resetAt": RESET_AT,
          "window": "Current session", "windows": []}

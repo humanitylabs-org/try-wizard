@@ -441,7 +441,8 @@ class PageAndMacSwitch(unittest.TestCase):
         self.swift = (REPO / "next/mac/App/main.swift").read_text()
 
     def test_page_has_a_tinfoil_lead_and_second_agent_note(self):
-        lead = re.search(r'<div class="choices hidden" id="pfChoices">(.*?)</div>\s*<p', self.html, re.S).group(1)
+        lead = re.search(r'<div class="choices hidden" id="pfChoices">(.*?)<p class="note hidden" id="pfNote"', self.html,
+                         re.S).group(1)
         self.assertIn('data-kind="private"', lead)
         self.assertIn("<b>Tinfoil</b>", lead)
         self.assertIn('<span class="tag" id="pfTag">Recommended</span>', lead)
