@@ -14,6 +14,11 @@ from pathlib import Path
 WORKFLOWS = Path(__file__).resolve().parents[1] / '.github/workflows'
 DISK = 'os-image.yml'
 THALES = '[self-hosted, macOS, ARM64, thales, try-wizard]'
+# Sprint mode (Miguel, 7 Dec; try-wizard#355): release.yml's build and sign jobs may run on the self-hosted Mac only
+# through this exact off-by-default Run workflow tick; next/mac/Tests/test_release_workflow.py pins where it appears
+# and that every default run stays on macos-15. Nothing else in release.yml may name a self-hosted runner.
+SPRINT = 'release.yml'
+THALES_RUNNER = """${{ inputs.on_thales && fromJSON('["self-hosted","macOS","ARM64","thales"]') || 'macos-15' }}"""
 
 
 def yaml_text(path):
@@ -41,10 +46,21 @@ class NoSelfHostedRunners(unittest.TestCase):
                         if name != 'build':
                             self.assertNotIn('self-hosted', block, name)
                     continue
+                if path.name == SPRINT:
+                    text = text.replace(f'runs-on: {THALES_RUNNER}', 'runs-on: macos-15')
+                    # The tick's own description names the runner it picks.
+                    text = re.sub(r'(?m)^(      on_thales:\n        description: ).*$', r'\1x', text)
                 self.assertNotIn('self-hosted', text)
                 # A runs-on passed through to a reusable workflow must not name a custom runner label either.
                 for value in re.findall(r'(?m)^\s*runs-on:\s*(.+)$', text):
                     self.assertNotRegex(value, r'forum|thales|try-wizard|ARM64|X64')
+
+    def test_the_sprint_tick_is_the_only_release_exception(self):
+        text = yaml_text(WORKFLOWS / SPRINT)
+        for name, block in jobs(text).items():
+            if THALES_RUNNER in block:
+                self.assertIn(name, ('build', 'sign'))
+                self.assertEqual(block.count('self-hosted'), 1, name)
 
     def test_the_disk_build_is_the_one_main_only_secretless_exception(self):
         text = yaml_text(WORKFLOWS / DISK)

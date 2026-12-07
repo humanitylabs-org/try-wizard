@@ -239,7 +239,40 @@ final class NoticeBarView: NSView {
         if updater.canCheckForUpdates { updater.checkForUpdates() }
     }
     // Later also stops a waiting update from asking again (waitThenRetry): the owner presses Update and restart anew.
-    @objc private func hideNotice() { view.isHidden = true; height.constant = 0; waitToken = UUID(); waitingSince = nil }
+    @objc private func hideNotice() { noticeOn = false; applyNotice(); publishStatus(); waitToken = UUID(); waitingSince = nil }
+
+    // MARK: The notice as a page notification (Jan, 7 Dec 2026)
+    // The trusted Wizard page shows this notice as a macOS-style notification (wizard-ux core/notify.js) once it says
+    // so with `updates.notices`; the native bar then stays hidden. Every page load starts without that claim
+    // (`pageLoadStarted`), so the setup page, an error page or an older shell still get the bar.
+    private(set) var noticeOn = false
+    var pageNotices = false { didSet { if pageNotices != oldValue { applyNotice() } } }
+    private func applyNotice() {
+        let shown = noticeOn && !pageNotices
+        view.isHidden = !shown; height?.constant = shown ? 94 : 0
+    }
+    func pageLoadStarted() { pageNotices = false }
+    /// What the bar would show now, for the page; nil when the bar has nothing to say.
+    var notice: [String: Any]? {
+        guard noticeOn else { return nil }
+        return ["text": message, "state": phase,
+                "button": action.isHidden ? NSNull() : action.title as Any, "buttonEnabled": action.isEnabled && !action.isHidden,
+                "later": !later.isHidden, "laterEnabled": later.isEnabled]
+    }
+    /// The notification's own button: exactly the bar's, with all its guards.
+    func actionFromPage() -> [String: Any] {
+        guard noticeOn, !action.isHidden, action.isEnabled else { return status }
+        updateAndRestart(); return status
+    }
+    func laterFromPage() -> [String: Any] {
+        guard noticeOn, !later.isHidden, later.isEnabled else { return status }
+        laterPressed(); return status
+    }
+    /// The notification's ×: Later when the bar offers it, otherwise the notice goes away until there is news.
+    func dismissFromPage() -> [String: Any] {
+        if noticeOn, !later.isHidden, later.isEnabled { laterPressed() } else if noticeOn, !preparing { hideNotice() }
+        return status
+    }
     @objc private func laterPressed() {
         hideNotice()
         guard ready != nil, let record = readyRecord, record.build == version else { return }
@@ -271,7 +304,7 @@ final class NoticeBarView: NSView {
     }
     private func laterTick() {
         guard ready != nil, !preparing, !installingOnQuit, let record = readyRecord, record.build == version,
-              WizardReadyUpdate.showAgain(record, now: WizardUpdateDeadlines.now, barHidden: view.isHidden) else { return }
+              WizardReadyUpdate.showAgain(record, now: WizardUpdateDeadlines.now, barHidden: !noticeOn) else { return }
         saveReady(WizardReadyUpdate.shown(record))
         show("ready", "Update \(version) available — ready to restart")
     }
@@ -355,7 +388,7 @@ final class NoticeBarView: NSView {
     }
     private func offerBundledGuest(_ text: String = WizardUpdater.finishText) {
         // Keep a failure the owner hasn't read yet (e.g. a fresh-install try), and add the way forward to it.
-        if phase == "failed", !view.isHidden, !message.isEmpty { show("guest-pending", "\(message) \(text).", button: "Finish updating"); return }
+        if phase == "failed", noticeOn, !message.isEmpty { show("guest-pending", "\(message) \(text).", button: "Finish updating"); return }
         show("guest-pending", text, button: "Finish updating")
     }
     /// The bar's Finish updating: never during a recording or an unfinished chat; the Host stops WizardOS only when
@@ -502,8 +535,9 @@ final class NoticeBarView: NSView {
     private func show(_ state: String, _ text: String, retry: Bool = false, button: String? = nil, waiting: String? = nil, quiet: Bool = false) {
         phase = state; message = text; label.stringValue = text; waitingFor = waiting
         // quiet: the state is recorded (ui.json, status) but no banner shows. A fresh Mac's first setup has its own
-        // single progress bar on the setup page; a banner over it only added noise (Miguel, 7 Dec).
-        view.isHidden = quiet; height?.constant = quiet ? 0 : 94
+        // single progress bar on the setup page; a banner over it only added noise (Miguel, 7 Dec). A quiet state is
+        // no notice, so a page that shows notifications (try-wizard#335) gets none either.
+        noticeOn = !quiet; applyNotice()
         action.title = button ?? (retry ? "Retry" : "Update and restart")
         action.isEnabled = button != nil && !preparing || retry || ready != nil && !preparing
         // Offer the button only when it can do something (a ready update, a retry, finishing an update), not greyed
@@ -735,7 +769,7 @@ final class NoticeBarView: NSView {
             installedVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
             installedBuild: installedBuild, phase: pagePhase, latest: latest, progress: progress,
             checkedAt: updater?.lastUpdateCheckDate, waitingFor: waitingFor, manualURL: manual?.url, error: message,
-            urgent: incomingCritical)   // try-wizard#128
+            notice: notice, urgent: incomingCritical)   // try-wizard#128
     }
     private func publishStatus() {
         let current = status
@@ -757,7 +791,7 @@ final class NoticeBarView: NSView {
         manual = record
         try? FileManager.default.createDirectory(at: WizardUpdate.dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try? WizardUpdate.write(record.json, Self.manualFile)
-        if known, !asked, view.isHidden { phase = "manual"; message = WizardAppUpdateStatus.manualText(record.version); publishStatus(); return }
+        if known, !asked, !noticeOn { phase = "manual"; message = WizardAppUpdateStatus.manualText(record.version); publishStatus(); return }
         showManual()
     }
     private func loadManual() {
