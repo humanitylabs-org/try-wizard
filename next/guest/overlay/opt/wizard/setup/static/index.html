@@ -437,11 +437,16 @@ $$('.choice:not([data-app])').forEach((btn) => btn.addEventListener('click', () 
   requestAnimationFrame(() => btn.closest('.brainopt')?.scrollIntoView({ block: 'nearest' }))
 }))
 
+// A 32-hex sign-in attempt ID; getRandomValues works on every origin (the Mac app's own wizard-setup:// page too).
+function newAttempt() {
+  if (crypto.randomUUID) return crypto.randomUUID().replaceAll('-', '')
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
+}
 // Claude (try-wizard#251): the sign-in page opens in the Mac browser; Claude then shows a code to paste back here.
 let claudeAttempt = null
 let claudeStarting = null
 async function startClaude() {
-  const attempt = crypto.randomUUID().replaceAll('-', '')
+  const attempt = newAttempt()
   claudeAttempt = null; claudeStarting = attempt
   $('#claudeCode').value = ''; $('#claudeReopen').classList.add('hidden')
   $('#claudeHelp').textContent = 'Opening Claude\'s sign-in page…'
@@ -521,7 +526,7 @@ function startCodex() {
   return queueCodex(async () => {
     await cancelCodexAttempt()
     if (generation !== codexGeneration) return
-    const attempt = crypto.randomUUID().replaceAll('-', '')
+    const attempt = newAttempt()
     codexAttempt = attempt
     sessionStorage.setItem('wizardCodexAttempt', attempt)
     await api('/api/brain/chatgpt/start', { method: 'POST', body: JSON.stringify({ attempt }) })

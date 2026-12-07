@@ -1701,12 +1701,26 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     }
 
     /// WizardOS is up: its setup gets the answers, then the window opens it (it goes on to waking the Wizard).
+    /// While the owner is still answering on the page the app carries, the hand-over waits for the brain, so setup
+    /// never asks again and a Claude sign-in in progress is not lost (try-wizard#341).
     func openSetupAfterInstall() {
+        if let early = earlySetup, showingEarlySetup, early.brain == nil {
+            NSLog("Wizard: WizardOS is ready; waiting for the owner to finish Name and Connect brain")
+            early.applying = "\(WizardOSName.text) is ready. Connect a brain to go on."
+            pushEarlyInstall()
+            early.onAnswered = { [weak self, weak early] in
+                guard let self, let early, self.earlySetup === early else { return }
+                early.onAnswered = nil
+                DispatchQueue.main.async { self.openSetupAfterInstall() }
+            }
+            return
+        }
         guard let early = earlySetup, early.hasAnswers else {
             earlySetup = nil
             load(WizardPrivateFirstSetup.setupURL)
             return
         }
+        early.onAnswered = nil
         early.applying = "Handing your answers to \(WizardOSName.text)…"
         pushEarlyInstall()
         early.handOver(to: WizardPrivateFirstSetup.setupURL) { [weak self] target in
@@ -2317,7 +2331,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         WizardUpdater.shared.onFreeze = { [weak self] frozen in
             self?.controller.setUpdateFrozen(frozen)
-            self?.controller.web.isHidden = frozen
+            // The setup page the app carries stays up while the fresh install's guest update runs (try-wizard#341).
+            guard let controller = self?.controller else { return }
+            controller.web.isHidden = frozen && !controller.showingEarlySetup
         }
         WizardUpdater.shared.onGuestFinished = { [weak self] in self?.controller.begin() }
         WizardUpdater.shared.onHostHandover = { [weak self] trouble in

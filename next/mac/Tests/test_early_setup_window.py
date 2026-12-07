@@ -66,6 +66,15 @@ class EarlySetupWindow(unittest.TestCase):
     def test_the_install_ends_on_wizardos_setup_not_on_the_apps_page(self):
         self.assertIn("if firstInstall?.stage == .start, Store.active?.kind == .thisMac, !showingEarlySetup { endFirstInstall(reachedSetup: true) }", MAIN)
 
+    def test_wizardos_ready_first_waits_for_the_owners_brain(self):
+        after = body(MAIN, "    func openSetupAfterInstall()")
+        self.assertIn("if let early = earlySetup, showingEarlySetup, early.brain == nil {", after)
+        self.assertIn("early.onAnswered = {", after)
+        self.assertLess(after.index("early.brain == nil"), after.index("early.handOver("))
+
+    def test_the_page_stays_up_through_the_fresh_install_guest_update(self):
+        self.assertIn("controller.web.isHidden = frozen && !controller.showingEarlySetup", MAIN)
+
     def test_a_stopped_request_is_never_answered(self):
         self.assertIn("guard live.remove(id) != nil", PAGE)
 

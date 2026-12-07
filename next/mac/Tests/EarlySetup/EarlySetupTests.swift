@@ -164,6 +164,20 @@ final class EarlySetupTests: XCTestCase {
         XCTAssertEqual(s.landing(URL(string: "http://127.0.0.1:48030/")!).query, "brain=chatgpt")
     }
 
+    func testChoosingABrainTellsTheMacOnce() {
+        let s = make()
+        var told = 0
+        s.onAnswered = { told += 1 }
+        _ = call(s, "POST", "/api/name", ["name": "Merlin"])
+        XCTAssertEqual(told, 0, "a name alone is not a finished answer")
+        let r = call(s, "POST", "/api/brain", ["kind": "apikey", "provider": "anthropic", "key": "short"])
+        XCTAssertEqual(r.0, 400); XCTAssertEqual(told, 0, "a refused key is not an answer")
+        _ = call(s, "POST", "/api/brain", ["kind": "apikey", "provider": "anthropic", "key": String(repeating: "k", count: 40)])
+        XCTAssertEqual(told, 1)
+        _ = call(s, "POST", "/api/brain/chatgpt/later", [:])
+        XCTAssertEqual(told, 2)
+    }
+
     func testBundledPageIsFoundOnlyWhenTheAppCarriesIt() {
         let res = page.deletingLastPathComponent().deletingLastPathComponent()
         XCTAssertNil(WizardEarlySetup.bundledPage(resources: res))

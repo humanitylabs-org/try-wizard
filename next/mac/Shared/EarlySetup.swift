@@ -74,6 +74,8 @@ public final class WizardEarlySetup {
     public var install: (fraction: Double, line: String) = (0, "")
     /// Set while the Mac hands the answers to WizardOS (the page says so instead of the install line).
     public var applying: String?
+    /// Called once the owner has chosen a brain (the Mac hands the answers over then if WizardOS is already up).
+    public var onAnswered: (() -> Void)?
     private var claude: (attempt: String, verifier: String, state: String, url: URL)?
     private var claudeBusy = false
 
@@ -144,16 +146,16 @@ public final class WizardEarlySetup {
             guard json["kind"] as? String == "apikey" else { reply(.error("Unknown brain.")); return }
             guard provider == "anthropic" || provider == "openrouter" else { reply(.error("Choose Anthropic or OpenRouter.")); return }
             guard key.count >= 20, !key.contains(where: \.isWhitespace) else { reply(.error("That key doesn't look right. Paste the whole key.")); return }
-            choose(.apikey(provider: provider, key: key)); reply(.json(state()))
+            choose(.apikey(provider: provider, key: key)); reply(.json(state())); onAnswered?()
         case "/api/brain/private":
             let key = (json["key"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !key.isEmpty else { reply(.error("Paste your Tinfoil API key. You make one at dash.tinfoil.sh, under API Keys.")); return }
             guard (20...512).contains(key.count), key.unicodeScalars.allSatisfy({ (0x21...0x7e).contains($0.value) }) else {
                 reply(.error("That key doesn't look right. Paste the whole Tinfoil API key.")); return
             }
-            choose(.tinfoil(key: key)); reply(.json(state()))
+            choose(.tinfoil(key: key)); reply(.json(state())); onAnswered?()
         case "/api/brain/chatgpt/later":
-            choose(.chatgpt); reply(.json(state()))
+            choose(.chatgpt); reply(.json(state())); onAnswered?()
         case "/api/brain/chatgpt/cancel":
             reply(.json(["status": "idle", "attempt": json["attempt"] ?? NSNull()]))
         case "/api/brain/claude/start":
@@ -203,6 +205,7 @@ public final class WizardEarlySetup {
                 self.claude = nil   // a code works once
                 self.brain = .claude(token: token)
                 reply(.json(self.state()))
+                self.onAnswered?()
             case .failure(let error):
                 // A refused code can't be used again: the page starts a fresh sign-in on 409.
                 if error.refused { self.claude = nil }
