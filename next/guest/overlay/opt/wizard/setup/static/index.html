@@ -820,7 +820,8 @@ function bringNext() {
     if (typeof imp.openGuide === 'function') imp.openGuide(id)
     return
   }
-  if (imp.S.view !== 'home' || !bring.queue.length) return
+  // The same goes for what was ticked: it starts fresh even when the Importer reopened at an earlier preview.
+  if (!['home', 'preview', 'guide', 'error'].includes(imp.S.view) || !bring.queue.length) return
   const path = bring.queue.shift(); bring.started.add(path)
   const f = (imp.S.sources.files || []).find((x) => x.path === path || String(x.path).endsWith('/' + path))
   if (f && f.kind) { imp.S.selfPath = null; imp.S.dest = ''; imp.startScan({ path: f.path }, f.kind) }
