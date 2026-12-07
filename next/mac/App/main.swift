@@ -64,6 +64,8 @@ final class OSInstaller: NSObject {
     /// The finished download (try-wizard#177): removed once WizardOS is in place, kept for Try Again otherwise.
     private var download: WizardOSDownload?
     private var downloadFolder: URL?
+    /// The one bar across the whole first install (try-wizard#328): the window owns it, the installer feeds it.
+    var progress: WizardFirstInstall?
 
     /// A feed names one archive, or the same archive split into ordered parts (each small enough for Cloudflare to
     /// cache at its edge). `sha256` is always the hash of the whole archive; each part also carries its own hash.
@@ -144,29 +146,65 @@ final class OSInstaller: NSObject {
         } catch { onDone?(error); return }
         busy = true
         downloadFolder = nil
-        unpack(files)
+        let total = files.reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        progress?.sizes(archive: total, install: 11 << 30, part: total)
+        progress?.skipDownload()
+        let parts = PartQueue()
+        files.forEach(parts.add); parts.close(nil)
+        _ = unpack(parts, total: total, picked: first)
     }
 
-    /// Stream the archive's files, in order, into tar; then check the manifest and move the OS into place.
-    private func unpack(_ files: [URL]) {
-        guard let first = files.first else { busy = false; onDone?(Self.error("Nothing to unpack.")); return }
-        do { try startTar() } catch { busy = false; onDone?(error); return }
+    /// The archive's files in order, as they become ready: a download hands on each part once it is checked, so tar
+    /// unpacks it while the next part downloads (try-wizard#328). Before, the unpack only began at 100 %.
+    final class PartQueue {
+        private let c = NSCondition()
+        private var files: [URL] = []
+        private var closed = false
+        private var failure: Error?
+        func add(_ file: URL) { c.lock(); files.append(file); c.broadcast(); c.unlock() }
+        /// No more files: the list is complete (nil) or the download failed (its error).
+        func close(_ error: Error?) { c.lock(); closed = true; failure = error; c.broadcast(); c.unlock() }
+        /// Blocks until file `i` is ready (.file), every file has come (.end), or the download failed (.failed).
+        enum Next { case file(URL), end, failed(Error) }
+        func wait(_ i: Int) -> Next {
+            c.lock(); defer { c.unlock() }
+            while i >= files.count && !closed { c.wait() }
+            if let failure { return .failed(failure) }
+            return i < files.count ? .file(files[i]) : .end
+        }
+    }
+
+    /// Stream the archive's files, in order and as each becomes ready, into tar; then check the manifest and move the OS
+    /// into place. `picked`: the file the person chose (macOS may hold its read for a permission answer). False when
+    /// tar couldn't start (onDone has the reason).
+    private func unpack(_ parts: PartQueue, total: Int64, picked first: URL?) -> Bool {
+        do { try startTar() } catch { busy = false; onDone?(error); return false }
         // The read state decides whether the permission notice may show: only while still waiting to open the file.
         enum ReadState { case waiting, reading, finished }
         let lock = NSLock(); var state = ReadState.waiting
         func set(_ s: ReadState) { lock.lock(); state = s; lock.unlock() }
         DispatchQueue.global(qos: .userInitiated).async {
-            let where_ = Self.locationKind(first)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.permissionWait) { [self] in
-                lock.lock(); let st = state; lock.unlock()
-                guard st == .waiting else { return }
-                self.onProgress?(Self.permissionMessage(volume: where_.name, kind: where_.kind), nil)
+            if let first {
+                let where_ = Self.locationKind(first)
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.permissionWait) { [self] in
+                    lock.lock(); let st = state; lock.unlock()
+                    guard st == .waiting else { return }
+                    self.onProgress?(Self.permissionMessage(volume: where_.name, kind: where_.kind), nil)
+                }
             }
             var failure: Error?
+            var tarStopped = false   // tar refused input: completeTar reports tar's own error
             var done: Int64 = 0
-            let total = files.reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+            var busySeconds = 0.0    // time tar spent taking bytes, not waiting for the next part
             var last = Date.distantPast
-            for file in files where failure == nil {
+            var index = 0
+            reading: while failure == nil, !tarStopped {
+                let file: URL
+                switch parts.wait(index) {
+                case .end: break reading
+                case .failed(let error): failure = error; break reading
+                case .file(let ready): file = ready; index += 1
+                }
                 let h: FileHandle
                 do { h = try FileHandle(forReadingFrom: file) }   // blocks here while macOS asks for drive access
                 catch {
@@ -179,19 +217,26 @@ final class OSInstaller: NSObject {
                     while true {
                         // FileHandle bridges autoreleased NSData. Drain per chunk,
                         // not at the end of a multi-GB background install.
+                        let began = Date()
                         let count: Int = try autoreleasepool {
                             guard let chunk = try h.read(upToCount: 8 << 20), !chunk.isEmpty else { return 0 }
                             do { try self.tarIn?.write(contentsOf: chunk) }
-                            catch { return 0 } // completeTar reports tar's error
+                            catch { tarStopped = true; return 0 }
                             return chunk.count
                         }
+                        busySeconds += Date().timeIntervalSince(began)
                         if count == 0 { break }
                         done += Int64(count)
                         if total > 0, Date().timeIntervalSince(last) > 0.25 {
                             last = Date()
-                            let frac = Double(done) / Double(total), mb = Double(done) / 1_048_576, all = Double(total) / 1_048_576
+                            let fed = done, busy = busySeconds
+                            let mb = Double(done) / 1_048_576, all = Double(total) / 1_048_576
                             DispatchQueue.main.async {
-                                self.onProgress?(String(format: "Unpacking \(WizardOSName.text)… %.0f of %.0f MB", mb, all), frac)
+                                self.progress?.unpack(fed, busySeconds: busy)
+                                // While parts still download, the download's line speaks for both.
+                                guard self.download == nil else { return }
+                                self.onProgress?(String(format: "Unpacking \(WizardOSName.text)… %.0f of %.0f MB", mb, all),
+                                                 min(1, Double(fed) / Double(total)))
                             }
                         }
                     }
@@ -202,6 +247,7 @@ final class OSInstaller: NSObject {
             set(.finished)
             self.completeTar(error: failure)
         }
+        return true
     }
 
     /// Selected files must be one archive, or the ordered parts of one archive (name.part00, name.part01, … with no
@@ -277,6 +323,8 @@ final class OSInstaller: NSObject {
                 for old in (try? FileManager.default.contentsOfDirectory(at: Self.downloads, includingPropertiesForKeys: nil)) ?? []
                 where old.lastPathComponent != folder.lastPathComponent { try? FileManager.default.removeItem(at: old) }
                 self.onProgress?("Downloading \(WizardOSName.text) \(feed.version)… \(Self.sizeNote(feed))", 0)
+                self.progress?.sizes(archive: archiveBytes, install: feed.installBytes ?? (11 << 30),
+                                     part: items.compactMap(\.bytes).max() ?? archiveBytes)
                 let dl = WizardOSDownload(items: items, folder: folder, wholeSHA256: feed.sha256, name: WizardOSName.text)
                 var last = Date.distantPast
                 dl.onProgress = { received, total in
@@ -286,7 +334,8 @@ final class OSInstaller: NSObject {
                     let mb = Double(received) / 1_048_576, totalMB = Double(all) / 1_048_576
                     DispatchQueue.main.async {
                         guard self.download === dl else { return }
-                        self.onProgress?(String(format: "Downloading \(WizardOSName.text) %@… %.0f of %.0f MB", feed.version, mb, totalMB),
+                        self.progress?.download(received)
+                        self.onProgress?(String(format: "Downloading and unpacking \(WizardOSName.text) %@… %.0f of %.0f MB", feed.version, mb, totalMB),
                                          all > 0 ? min(1, Double(received) / Double(all)) : nil)
                     }
                 }
@@ -296,19 +345,26 @@ final class OSInstaller: NSObject {
                         self.onProgress?("The download was interrupted (\(why)). Trying again, attempt \(attempt) of \(dl.attempts)…", nil)
                     }
                 }
+                // Each checked part goes to tar while the next downloads (try-wizard#328). The network only ever writes
+                // files (try-wizard#177): a slow unpack waits on its own thread, never on the download.
+                let parts = PartQueue()
+                dl.onPartReady = { _, file in parts.add(file) }
                 dl.onDone = { result in
                     DispatchQueue.main.async {
+                        guard self.download === dl else { return }   // cancelled after the unpack failed
                         self.download = nil
                         switch result {
                         case .failure(let error):
-                            self.busy = false; self.onDone?(error)
-                        case .success(let files):
-                            self.downloadFolder = folder
+                            parts.close(error)   // the unpack stops and reports this reason
+                        case .success:
+                            self.progress?.downloadFinished()
                             self.onProgress?("Unpacking \(WizardOSName.text) \(feed.version)…", nil)
-                            self.unpack(files)
+                            parts.close(nil)
                         }
                     }
                 }
+                self.downloadFolder = folder
+                guard self.unpack(parts, total: archiveBytes, picked: nil) else { return }
                 self.download = dl
                 dl.start()
             }
@@ -352,12 +408,26 @@ final class OSInstaller: NSObject {
         if result == nil && p.terminationStatus != 0 { result = Self.error("Unpacking \(WizardOSName.text) failed: \(tarText.suffix(200))") }
         if let result {
             try? FileManager.default.removeItem(at: Self.staging)
-            DispatchQueue.main.async { self.busy = false; self.onDone?(result) }
+            DispatchQueue.main.async {
+                // The unpack failed while parts still download: the rest isn't needed (checked parts stay for Try Again).
+                self.download?.cancel(); self.download = nil
+                self.busy = false; self.onDone?(result)
+            }
             return
         }
-        DispatchQueue.main.async { self.onProgress?("Setting up \(WizardOSName.text) on this Mac…", nil) }
+        DispatchQueue.main.async { self.onProgress?("Checking \(WizardOSName.text)…", nil) }
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = Result { try Self.finish(Self.staging) }
+            var last = Date.distantPast
+            let r = Result { try Self.finish(Self.staging) { done, total in
+                // The check reads every unpacked byte (15+ GB): it shows how far it is instead of a bare spinner.
+                guard Date().timeIntervalSince(last) > 0.25 else { return }
+                last = Date()
+                DispatchQueue.main.async {
+                    self.progress?.check(done, total: total)
+                    self.onProgress?(String(format: "Checking \(WizardOSName.text)… %.1f of %.1f GB", Double(done) / 1e9, Double(total) / 1e9),
+                                     total > 0 ? Double(done) / Double(total) : nil)
+                }
+            } }
             DispatchQueue.main.async {
                 // WizardOS is in place: its download is no longer needed. After a failure it stays for Try Again.
                 if case .success = r, let folder = self.downloadFolder { try? FileManager.default.removeItem(at: folder) }
@@ -381,18 +451,20 @@ final class OSInstaller: NSObject {
     }
 
     /// Streaming SHA-256 (CryptoKit): about 5x faster than shasum on multi-GB disk images.
-    static func sha256(of url: URL) throws -> String {
+    static func sha256(of url: URL, read: ((Int64) -> Void)? = nil) throws -> String {
         let h = try FileHandle(forReadingFrom: url); defer { try? h.close() }
         var hasher = SHA256()
+        var bytes: Int64 = 0
         while try autoreleasepool(invoking: {
             guard let chunk = try h.read(upToCount: 8 << 20), !chunk.isEmpty else { return false }
             hasher.update(data: chunk)
+            bytes += Int64(chunk.count); read?(bytes)
             return true
         }) {}
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    static func verifyManifest(in dir: URL) throws {
+    static func verifyManifest(in dir: URL, progress: ((Int64, Int64) -> Void)? = nil) throws {
         let bad = error("This file isn't a valid \(WizardOSName.text) image. Download it again from the release page.")
         guard let data = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")),
               let m = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -403,10 +475,14 @@ final class OSInstaller: NSObject {
                 || (WizardShared.diskVersion(imageVersion, atLeast: [0, 6, 0])
                     && m["stack"] as? String == WizardShared.runtipiStack),
               let files = m["files"] as? [String: String], !files.isEmpty else { throw bad }
+        let size = { (rel: String) in Int64((try? dir.appendingPathComponent(rel).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        let total = files.keys.reduce(Int64(0)) { $0 + size($1) }
+        var checked: Int64 = 0
         for (rel, want) in files {
             guard !rel.contains(".."), FileManager.default.fileExists(atPath: dir.appendingPathComponent(rel).path) else { throw bad }
-            let got = try sha256(of: dir.appendingPathComponent(rel))
+            let got = try sha256(of: dir.appendingPathComponent(rel)) { progress?(checked + $0, total) }
             guard got == want.lowercased() else { throw bad }
+            checked += size(rel)
         }
     }
 
@@ -418,10 +494,10 @@ final class OSInstaller: NSObject {
     }
 
     /// Check the unpacked image, then move it into place (keeping an existing Wizard's disk).
-    static func finish(_ staging: URL) throws {
+    static func finish(_ staging: URL, progress: ((Int64, Int64) -> Void)? = nil) throws {
         let fm = FileManager.default
         let dest = WizardShared.osDir
-        try verifyManifest(in: staging)
+        try verifyManifest(in: staging, progress: progress)
         let rootfs = staging.appendingPathComponent("rootfs.img")
         let disk = staging.appendingPathComponent("disk.img")
         try fm.moveItem(at: rootfs, to: disk)
@@ -1538,13 +1614,68 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     }
 
 
+    // MARK: One bar for the whole first install (try-wizard#328)
+
+    /// From Install (or a picked file) until the first setup page: download, unpack, check, first upgrade and start
+    /// all fill the same bar under one title, with the time left. Before, each step drew its own bar from 0 or a bare
+    /// spinner, so after "Downloading 100 %" the person waited again with no idea how long.
+    private(set) var firstInstall: WizardFirstInstall?
+    private var firstInstallTimer: Timer?
+    private var firstInstallLine = ""
+    static let firstInstallTitle = "Setting up Wizard on this Mac"
+
+    func beginFirstInstall() {
+        endFirstInstall(reachedSetup: false)
+        let p = WizardFirstInstall()
+        firstInstall = p; installer.progress = p
+    }
+
+    /// Shows the bar; `line` says what happens now (kept until the next one). The time left updates every second.
+    func showFirstInstall(_ line: String? = nil) {
+        guard let p = firstInstall else { return }
+        if let line { firstInstallLine = line }
+        showOverlay(Self.firstInstallTitle, firstInstallLine + "\n\n" + p.timeLeftText(), progress: p.fraction())
+        if firstInstallTimer == nil {
+            firstInstallTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tickFirstInstall() }
+        }
+    }
+
+    private func tickFirstInstall() {
+        // Only while the bar is what the window shows: an error or another screen stays as it is.
+        guard let p = firstInstall, !overlay.isHidden, title.stringValue == Self.firstInstallTitle, !progress.isHidden else { return }
+        subtitle.stringValue = firstInstallLine + "\n\n" + p.timeLeftText()
+        progress.isIndeterminate = false; progress.doubleValue = p.fraction() * 100
+    }
+
+    /// The setup page is up (reachedSetup) or the install stopped. A finished install logs how long each stage took,
+    /// so the wait can be measured on real Macs (logs/first-install.json).
+    func endFirstInstall(reachedSetup: Bool) {
+        firstInstallTimer?.invalidate(); firstInstallTimer = nil
+        guard let p = firstInstall else { return }
+        firstInstall = nil; installer.progress = nil; firstInstallLine = ""
+        guard reachedSetup else { return }
+        let took = p.durations()
+        NSLog("Wizard: first install reached setup in %d s (%@)", took["total"] ?? 0,
+              took.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value) s" }.joined(separator: ", "))
+        let record: [String: Any] = ["seconds": took, "archiveBytes": p.archiveBytes, "version": installer.feedVersion ?? "",
+                                     "finishedAt": ISO8601DateFormatter().string(from: Date())]
+        if let data = try? JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys]) {
+            try? FileManager.default.createDirectory(at: WizardShared.logsDir, withIntermediateDirectories: true)
+            try? data.write(to: WizardShared.logsDir.appendingPathComponent("first-install.json"))
+        }
+    }
+
     func installOnThisMac() {
-        showOverlay("Setting up Wizard on this Mac", "Downloading \(WizardOSName.text). This happens once.", progress: nil)
-        installer.onProgress = { [weak self] msg, p in
-            self?.showOverlay("Setting up Wizard on this Mac", msg, progress: p)
+        beginFirstInstall()
+        showFirstInstall("Downloading \(WizardOSName.text). This happens once.")
+        installer.onProgress = { [weak self] msg, _ in
+            guard let self else { return }
+            if self.firstInstall != nil { self.showFirstInstall(msg) }
+            else { self.showOverlay(Self.firstInstallTitle, msg, progress: nil) }
         }
         installer.onDone = { [weak self] err in
             guard let self else { return }
+            if err != nil { self.endFirstInstall(reachedSetup: false) }
             if let err {
                 // Always say why (try-wizard#177: a failed download used to land on a bare "Get WizardOS" screen).
                 NSLog("Wizard: WizardOS install failed: %@", err.localizedDescription)
@@ -1561,7 +1692,9 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                     WizardZoom.resetForFreshInstall(self.web)
                     self.publishTitleBarInset()
                 }
+                self.firstInstall?.enter(.upgrade)
                 if WizardUpdater.shared.admitFreshGuestUpdate() { return }
+                self.firstInstall?.enter(.start)
                 HostControl.send("start")
                 self.connectLocal()
             }
@@ -1607,7 +1740,8 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             if UserDefaults.standard.bool(forKey: "QAHooks") {
                 try? panel.urls.map(\.path).joined(separator: "\n").write(toFile: "/tmp/wizard-mvp-qa-picker.txt", atomically: true, encoding: .utf8)
             }
-            self.showOverlay("Setting up Wizard on this Mac", "Checking \(panel.urls.count == 1 ? panel.urls[0].lastPathComponent : "\(panel.urls.count) files")…", progress: nil)
+            self.beginFirstInstall()
+            self.showFirstInstall("Checking \(panel.urls.count == 1 ? panel.urls[0].lastPathComponent : "\(panel.urls.count) files")…")
             self.installer.install(from: panel.urls)
         }
     }
@@ -1628,6 +1762,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             guard let self, !failed, Store.active?.kind == .thisMac, self.voiceConnectionGeneration == generation else { return }
             if let error = Self.hostStartError(since: started) {
                 failed = true
+                self.endFirstInstall(reachedSetup: false)
                 if Self.isFolderBlocked(error) { self.showFolderBlocked(); return }
                 if WizardLoopback.isTaken(error) {
                     // Another macOS user's Wizard holds this Mac's Wizard ports: never show theirs (try-wizard#234).
@@ -1641,7 +1776,9 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             }
             if elapsed > 0.6 && !shown {
                 shown = true
-                self.showOverlay("Waking up your Wizard…", "Starting \(WizardOSName.text). If macOS asks about a folder, click Allow.")
+                let line = "Starting \(WizardOSName.text). If macOS asks about a folder, click Allow."
+                if let p = self.firstInstall { p.enter(.start); self.showFirstInstall(line) }
+                else { self.showOverlay("Waking up your Wizard…", line) }
             }
         }, done: { [weak self] ok in
             guard let self, !failed, Store.active?.kind == .thisMac, self.voiceConnectionGeneration == generation else { return }
@@ -1649,6 +1786,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                 NSLog("Wizard: local back end ready after %.2fs", Date().timeIntervalSince(started))
                 self.load(WizardPrivateFirstSetup.setupURL)
             } else {
+                self.endFirstInstall(reachedSetup: false)
                 self.showOverlay("\(WizardOSName.text) didn't start", "Open the Wizard menu-bar icon → Show Logs, or try again.", spinning: false,
                                  actions: [("Try again", #selector(self.retry)), ("Back", #selector(self.backToChooser))])
             }
@@ -1700,6 +1838,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         loadedAt = Date()
         localRetries = 0
         overlay.isHidden = true
+        if firstInstall?.stage == .start, Store.active?.kind == .thisMac { endFirstInstall(reachedSetup: true) }   // try-wizard#328
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -2141,7 +2280,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         WizardUpdater.shared.onActivationStatus = { [weak self] text, failed in
             guard let controller = self?.controller else { return }
-            guard failed else { controller.showOverlay("Upgrading your Wizard", text, spinning: true); return }
+            guard failed else {
+                // A first install keeps its one bar through the upgrade (try-wizard#328).
+                if let p = controller.firstInstall { p.enter(.upgrade); controller.showFirstInstall(text) }
+                else { controller.showOverlay("Upgrading your Wizard", text, spinning: true) }
+                return
+            }
+            controller.endFirstInstall(reachedSetup: false)
             if WizardWindowController.isFolderBlocked(text) { controller.showFolderBlocked(); return }
             let hostLog = (WizardShared.logsDir.appendingPathComponent("host.log").path as NSString).abbreviatingWithTildeInPath
             controller.showOverlay("The upgrade didn't finish",

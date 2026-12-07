@@ -48,7 +48,9 @@ let package = Package(
         .target(name: "WizardResetPlan", path: "Shared", exclude: ["Shared.swift"], sources: ["ResetPlan.swift"]),
         .testTarget(name: "WizardResetPlanTests", dependencies: ["WizardResetPlan"], path: "Tests/ResetPlan"),
         .target(name: "WizardLocalVoiceBar", path: "Shared", exclude: ["Shared.swift"], sources: ["LocalVoiceBar.swift"]),
-        .testTarget(name: "WizardLocalVoiceBarTests", dependencies: ["WizardLocalVoiceBar"], path: "Tests/LocalVoiceBar")
+        .testTarget(name: "WizardLocalVoiceBarTests", dependencies: ["WizardLocalVoiceBar"], path: "Tests/LocalVoiceBar"),
+        .target(name: "WizardFirstInstallProgress", path: "Shared", exclude: ["Shared.swift"], sources: ["FirstInstallProgress.swift"]),
+        .testTarget(name: "WizardFirstInstallProgressTests", dependencies: ["WizardFirstInstallProgress"], path: "Tests/FirstInstallProgress")
     ],
     swiftLanguageModes: [.v5]
 )

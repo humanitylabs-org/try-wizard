@@ -147,4 +147,68 @@ final class OSDownloadTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: files[0]), parts[0])
         guard case .failure = run(one, whole: hex(parts[1])) else { return XCTFail("wrong archive accepted") }
     }
+
+    /// try-wizard#328: each checked part is handed on before the next one is fetched, so it can be unpacked while the
+    /// rest downloads; kept parts are handed on too.
+    func testEachPartIsHandedOnAsSoonAsItIsCheckedAndInOrder() throws {
+        var events: [String] = []
+        let lock = NSLock()
+        PartsProtocol.answer = { [parts] req in
+            let i = Int(req.url!.lastPathComponent.suffix(2))!
+            lock.lock(); events.append("fetch \(i)"); lock.unlock()
+            return .success((200, parts[i]))
+        }
+        let dl = WizardOSDownload(items: items(), folder: folder, wholeSHA256: hex(parts.reduce(Data(), +)))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PartsProtocol.self]
+        dl.configuration = config
+        var handed: [URL] = []
+        dl.onPartReady = { i, url in
+            lock.lock(); events.append("ready \(i)"); lock.unlock()
+            XCTAssertEqual(try? Data(contentsOf: url), self.parts[i], "a part is complete when it is handed on")
+            handed.append(url)
+        }
+        let done = expectation(description: "download finished")
+        var result: Result<[URL], Error>?
+        dl.onDone = { result = $0; done.fulfill() }
+        dl.start()
+        wait(for: [done], timeout: 20)
+        XCTAssertEqual(events, ["fetch 0", "ready 0", "fetch 1", "ready 1", "fetch 2", "ready 2"])
+        XCTAssertEqual(handed, try result!.get())
+
+        // A second try reuses the kept parts and still hands every one on.
+        events = []
+        let again = WizardOSDownload(items: items(), folder: folder, wholeSHA256: hex(parts.reduce(Data(), +)))
+        again.configuration = config
+        var kept: [Int] = []
+        again.onPartReady = { i, _ in kept.append(i) }
+        let done2 = expectation(description: "second download finished")
+        again.onDone = { _ in done2.fulfill() }
+        again.start()
+        wait(for: [done2], timeout: 20)
+        XCTAssertEqual(kept, [0, 1, 2])
+        XCTAssertEqual(events, [], "kept parts are not fetched again")
+    }
+
+    /// try-wizard#328: when the unpack fails, the installer stops the download; nothing reports back afterwards.
+    func testCancelStopsWithoutReporting() {
+        let started = expectation(description: "first part asked")
+        PartsProtocol.answer = { [parts] req in
+            let i = Int(req.url!.lastPathComponent.suffix(2))!
+            if i == 1 { started.fulfill(); Thread.sleep(forTimeInterval: 0.5) }
+            return .success((200, parts[i]))
+        }
+        let dl = WizardOSDownload(items: items(), folder: folder, wholeSHA256: hex(parts.reduce(Data(), +)))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PartsProtocol.self]
+        dl.configuration = config
+        var reported = false
+        dl.onDone = { _ in reported = true }
+        dl.start()
+        wait(for: [started], timeout: 20)
+        dl.cancel()
+        Thread.sleep(forTimeInterval: 1.5)
+        XCTAssertFalse(reported)
+        XCTAssertFalse(PartsProtocol.seen.contains("wizard-os-0.4.0.tar.xz.part02"))
+    }
 }

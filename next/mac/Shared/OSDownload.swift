@@ -16,6 +16,9 @@ import Crypto
 /// Here the network only ever writes to a file. Each part is checked against its own hash, a part that fails (lost
 /// connection, timeout, HTTP error, wrong hash) is fetched again up to `attempts` times, parts already downloaded and
 /// checked are kept for the next try, and the whole archive is checked against the feed's hash at the end.
+///
+/// Each part is handed on (`onPartReady`) as soon as it is in place and checked, so the installer unpacks it while the
+/// next part downloads (try-wizard#328). The unpack reads the finished files; the network still never waits on tar.
 final class WizardOSDownload: NSObject, URLSessionDataDelegate {
     struct Item: Equatable {
         let url: URL
@@ -39,6 +42,8 @@ final class WizardOSDownload: NSObject, URLSessionDataDelegate {
     var onRetry: ((Int, Int, String) -> Void)?
     /// The archive's files in order, every hash checked; or the reason it couldn't be downloaded.
     var onDone: ((Result<[URL], Error>) -> Void)?
+    /// Part (from 0) is in place and matches its own hash: called once per part, in order, before the next is fetched.
+    var onPartReady: ((Int, URL) -> Void)?
 
     private let queue: OperationQueue = { let q = OperationQueue(); q.maxConcurrentOperationCount = 1; return q }()
     private var session: URLSession?
@@ -103,7 +108,7 @@ final class WizardOSDownload: NSObject, URLSessionDataDelegate {
             if FileManager.default.fileExists(atPath: f.path) {
                 if !want.isEmpty, (try? Self.sha256(of: f)) == want {
                     keptBytes += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-                    onProgress?(keptBytes, total); index += 1; attempt = 1; continue
+                    onProgress?(keptBytes, total); onPartReady?(index, f); index += 1; attempt = 1; continue
                 }
                 try? FileManager.default.removeItem(at: f)
             }
@@ -113,6 +118,7 @@ final class WizardOSDownload: NSObject, URLSessionDataDelegate {
     }
 
     private func fetch() {
+        guard !finished else { return }
         let p = partial(index)
         try? FileManager.default.removeItem(at: p)
         guard FileManager.default.createFile(atPath: p.path, contents: nil),
@@ -141,6 +147,7 @@ final class WizardOSDownload: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard !finished else { return }   // cancelled
         try? handle?.close(); handle = nil
         var problem = failure ?? error?.localizedDescription
         let want = items[index].sha256.isEmpty ? (items.count == 1 ? wholeSHA256 : "") : items[index].sha256.lowercased()
@@ -163,6 +170,7 @@ final class WizardOSDownload: NSObject, URLSessionDataDelegate {
             try FileManager.default.moveItem(at: partial(index), to: file(index))
         } catch { return done(.failure(Self.error("Couldn't save the \(name) download on this Mac: \(error.localizedDescription)"))) }
         keptBytes += partReceived; partReceived = 0
+        onPartReady?(index, file(index))
         index += 1; attempt = 1
         next()
     }
@@ -184,6 +192,17 @@ final class WizardOSDownload: NSObject, URLSessionDataDelegate {
             }
         }
         done(.success(files))
+    }
+
+    /// Stop without calling onDone (the unpack failed, so the rest isn't needed). Parts already checked stay.
+    func cancel() {
+        queue.addOperation { [self] in
+            guard !finished else { return }
+            finished = true
+            session?.invalidateAndCancel(); session = nil
+            try? handle?.close(); handle = nil
+            if index < items.count { try? FileManager.default.removeItem(at: partial(index)) }
+        }
     }
 
     private func done(_ result: Result<[URL], Error>) {
