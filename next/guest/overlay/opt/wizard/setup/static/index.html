@@ -61,6 +61,18 @@
   .more .choice span { font-size: 12px; }
   .more .choice.sel { border-color: var(--accent); background: #17142b; }
   .more .choice.sel b { color: var(--text); }
+  /* A brain and its details are one card (try-wizard#317): the card carries the border and the selected look, and the
+     chosen brain's instructions and fields open inside it, under its title. */
+  .brainopt { border: 1px solid var(--line); border-radius: 14px; background: #0f0e18; transition: border .2s; }
+  .brainopt:hover { border-color: #4a3f99; }
+  .brainopt.sel { border-color: var(--accent); background: #17142b; }
+  .brainopt > .choice, .brainopt > .choice.sel { width: 100%; border: 0; background: none; }
+  .more .brainopt { background: transparent; border-color: #1f1d30; }
+  .more .brainopt:hover { border-color: #4a3f99; }
+  .more .brainopt.sel { border-color: var(--accent); background: #17142b; }
+  .brainopt > .sub { margin: 0; padding: 0 18px 16px 62px; }
+  .more .brainopt > .sub { padding: 2px 14px 12px 48px; }
+  .brainopt > .sub > :first-child { margin-top: 0; }
   .logo { display: block; object-fit: contain; margin: 0 0 20px; }
   /* A short window (a 13-inch MacBook Air at default size) puts the mark and the step dots on one row. */
   @media (max-height: 860px) {
@@ -77,6 +89,7 @@
     .card { padding-left: 22px; padding-right: 22px; }
     .choice { position: relative; }
     .choice .tag { position: absolute; top: -9px; right: 12px; background: #17142b; }
+    .brainopt > .sub, .more .brainopt > .sub { padding-left: 18px; padding-right: 14px; }
   }
   .tag { margin-left: auto; font-size: 11px; color: var(--accent2); border: 1px solid #4a3f99; padding: 3px 8px; border-radius: 20px; white-space: nowrap; }
   .sub { margin-top: 16px; display: none; }
@@ -84,6 +97,10 @@
   .code { font: 600 30px ui-monospace, "JetBrains Mono", monospace; letter-spacing: 4px; text-align: center;
     padding: 16px; border-radius: 12px; background: #0e0d16; border: 1px solid var(--line); margin: 10px 0 12px; user-select: all; }
   .note { color: var(--dim); font-size: 13px; line-height: 1.5; }
+  /* Links use the page palette, never the browser's default blue (try-wizard#317). */
+  a { color: var(--accent2); text-decoration: underline; text-underline-offset: 3px; }
+  a:visited { color: var(--accent2); }
+  a:hover { color: var(--text); }
   .err { color: var(--err); font-size: 14px; margin-top: 14px; min-height: 1em; }
   .err:empty { margin-top: 0; min-height: 0; }
   .actions .primary { margin-left: auto; }
@@ -161,51 +178,57 @@
     <!-- Tinfoil (try-wizard#227: private mode is standard, offered on every box). With the box's private-first route
          (try-wizard#134) it leads alone. On every box the owner pastes a Tinfoil API key here, and setup is done only once
          the private agent answers (try-wizard#227 without the route, try-wizard#303 with it). -->
+    <!-- Each brain is one card: its choice and, once chosen, its details (try-wizard#317). The ids stay, so the
+         sign-in code and the tests find them; applyPrivateFirst moves Tinfoil's whole card. -->
     <div class="choices hidden" id="pfChoices">
-      <button class="choice" data-kind="private"><span class="ico">🔒</span><div><b>Tinfoil</b><span id="pfSub">Private AI. Paste your Tinfoil API key.</span></div><span class="tag" id="pfTag">Recommended</span></button>
+      <div class="brainopt" data-kind="private">
+        <button class="choice" data-kind="private"><span class="ico">🔒</span><div><b>Tinfoil</b><span id="pfSub">Private AI. Paste your Tinfoil API key.</span></div><span class="tag" id="pfTag">Recommended</span></button>
+        <div class="sub" id="sub-private">
+          <label for="tinfoilKey">Tinfoil API key</label>
+          <input id="tinfoilKey" type="password" placeholder="Paste your Tinfoil key" autocomplete="off">
+          <p class="note" style="margin-top:10px">Make one at <b>dash.tinfoil.sh</b>, under API Keys. It stays on this Mac, with your private agent. Starting it takes a minute or two the first time.</p>
+        </div>
+      </div>
     </div>
     <p class="note hidden" id="pfNote" style="margin-top:14px">Want Claude or ChatGPT too? Add one later as a second agent. Your private agent and its apps stay private.</p>
     <!-- Claude leads and is recommended (try-wizard#273, Miguel 4 Dec: for now; Tinfoil becomes recommended later).
          The other brains follow, smaller; without private first on, Tinfoil moves to the top of that list. -->
+    <!-- Claude (try-wizard#251): the wizard-claude app's Claude subscription sign-in. Claude shows a code after the
+         owner signs in; it is pasted here and setup finishes the sign-in inside Hermes. -->
     <div class="choices" id="stdChoices">
-      <button class="choice" data-kind="claude"><span class="ico">✳</span><div><b>Sign in with Claude</b><span>Use your Claude plan.</span></div><span class="tag">Recommended</span></button>
+      <div class="brainopt" data-kind="claude">
+        <button class="choice" data-kind="claude"><span class="ico">✳</span><div><b>Sign in with Claude</b><span>Use your Claude plan.</span></div><span class="tag">Recommended</span></button>
+        <div class="sub" id="sub-claude">
+          <p class="note" id="claudeHelp">Opening Claude's sign-in page…</p>
+          <label for="claudeCode">Code from Claude</label>
+          <input id="claudeCode" type="password" placeholder="Paste the code Claude shows you" autocomplete="off" spellcheck="false">
+          <button class="ghost hidden" id="claudeReopen" style="margin-top:6px;padding-top:6px;padding-bottom:6px">Open the sign-in page again</button>
+        </div>
+      </div>
     </div>
     <div id="moreBlock">
       <p class="note morelabel">Or connect another way</p>
       <div class="choices more" id="moreChoices">
-        <button class="choice" data-kind="chatgpt"><span class="ico">✦</span><div><b>Sign in with ChatGPT</b><span>Use your ChatGPT plan. Sign-in opens in your Mac browser.</span></div></button>
-        <button class="choice" data-kind="apikey"><span class="ico">🔑</span><div><b>Use an API key</b><span>Anthropic or OpenRouter.</span></div></button>
+        <div class="brainopt" data-kind="chatgpt">
+          <button class="choice" data-kind="chatgpt"><span class="ico">✦</span><div><b>Sign in with ChatGPT</b><span>Use your ChatGPT plan. Sign-in opens in your Mac browser.</span></div></button>
+          <div class="sub" id="sub-chatgpt">
+            <p class="note" id="codexNote">Getting a sign-in code…</p>
+            <div class="code hidden" id="codexCode"></div>
+            <p class="note hidden" id="codexHelp">We opened <b>auth.openai.com/codex/device</b> in your Mac browser. Sign in and enter this code. This page continues on its own.</p>
+            <button class="ghost hidden" id="codexReopen">Open the sign-in page again</button>
+          </div>
+        </div>
+        <div class="brainopt" data-kind="apikey">
+          <button class="choice" data-kind="apikey"><span class="ico">🔑</span><div><b>Use an API key</b><span>Anthropic or OpenRouter.</span></div></button>
+          <div class="sub" id="sub-apikey">
+            <label for="provider">Provider</label>
+            <select id="provider"><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option></select>
+            <div style="height:12px"></div>
+            <label for="key">API key</label>
+            <input id="key" type="password" placeholder="Paste your key" autocomplete="off">
+          </div>
+        </div>
       </div>
-    </div>
-
-    <div class="sub" id="sub-private">
-      <label for="tinfoilKey">Tinfoil API key</label>
-      <input id="tinfoilKey" type="password" placeholder="Paste your Tinfoil key" autocomplete="off">
-      <p class="note" style="margin-top:10px">Make one at <b>dash.tinfoil.sh</b>, under API Keys. It stays on this Mac, with your private agent. Starting it takes a minute or two the first time.</p>
-    </div>
-
-    <!-- Claude (try-wizard#251): the wizard-claude app's Claude subscription sign-in. Claude shows a code after the
-         owner signs in; it is pasted here and setup finishes the sign-in inside Hermes. -->
-    <div class="sub" id="sub-claude">
-      <p class="note" id="claudeHelp">Opening Claude's sign-in page…</p>
-      <label for="claudeCode">Code from Claude</label>
-      <input id="claudeCode" type="password" placeholder="Paste the code Claude shows you" autocomplete="off" spellcheck="false">
-      <button class="ghost hidden" id="claudeReopen" style="margin-top:6px;padding-top:6px;padding-bottom:6px">Open the sign-in page again</button>
-    </div>
-
-    <div class="sub" id="sub-chatgpt">
-      <p class="note" id="codexNote">Getting a sign-in code…</p>
-      <div class="code hidden" id="codexCode"></div>
-      <p class="note hidden" id="codexHelp">We opened <b>auth.openai.com/codex/device</b> in your Mac browser. Sign in and enter this code. This page continues on its own.</p>
-      <button class="ghost hidden" id="codexReopen">Open the sign-in page again</button>
-    </div>
-
-    <div class="sub" id="sub-apikey">
-      <label for="provider">Provider</label>
-      <select id="provider"><option value="anthropic">Anthropic</option><option value="openrouter">OpenRouter</option></select>
-      <div style="height:12px"></div>
-      <label for="key">API key</label>
-      <input id="key" type="password" placeholder="Paste your key" autocomplete="off">
     </div>
 
     <div class="err" id="err2"></div>
@@ -311,7 +334,7 @@ function applyPrivateFirst() {
   const offered = on || pf.offered === true
   // Private first on: Tinfoil leads alone, recommended. Otherwise Claude leads (try-wizard#273) and Tinfoil heads the
   // smaller list of other brains, without the tag.
-  const tinfoil = $('.choice[data-kind="private"]')
+  const tinfoil = $('.brainopt[data-kind="private"]')
   ;(on ? $('#pfChoices') : $('#moreChoices')).prepend(tinfoil)
   tinfoil.classList.toggle('hidden', !offered); $('#pfTag').classList.toggle('hidden', !on)
   $('#pfChoices').classList.toggle('hidden', !on); $('#pfNote').classList.toggle('hidden', !on)
@@ -324,6 +347,8 @@ function applyPrivateFirst() {
 $$('.choice:not([data-app])').forEach((btn) => btn.addEventListener('click', () => {
   brainKind = btn.dataset.kind
   $$('.choice:not([data-app])').forEach((b) => b.classList.toggle('sel', b === btn))
+  // The chosen brain's card holds its details (try-wizard#317); the other cards close.
+  $$('.brainopt').forEach((o) => o.classList.toggle('sel', o.contains(btn)))
   $('#sub-chatgpt').classList.toggle('show', brainKind === 'chatgpt')
   $('#sub-claude').classList.toggle('show', brainKind === 'claude')
   $('#sub-apikey').classList.toggle('show', brainKind === 'apikey')
@@ -335,8 +360,8 @@ $$('.choice:not([data-app])').forEach((btn) => btn.addEventListener('click', () 
   if (brainKind === 'chatgpt') startCodex()
   else stopCodex()
   if (brainKind === 'claude') queueCodex(startClaude, codexGeneration)
-  // Keep what comes next (the code field, the key field, Connect) in view on a short window (try-wizard#273).
-  requestAnimationFrame(() => $('section[data-step="2"] .actions').scrollIntoView({ block: 'nearest' }))
+  // Keep the opened card (its code or key field) in view on a short window (try-wizard#273, #317).
+  requestAnimationFrame(() => btn.closest('.brainopt')?.scrollIntoView({ block: 'nearest' }))
 }))
 
 // Claude (try-wizard#251): the sign-in page opens in the Mac browser; Claude then shows a code to paste back here.
@@ -360,7 +385,7 @@ async function startClaude() {
   }
   $('#claudeReopen').classList.remove('hidden')
   $('#claudeCode').focus()
-  $('section[data-step="2"] .actions').scrollIntoView({ block: 'nearest' })
+  $('.brainopt[data-kind="claude"]').scrollIntoView({ block: 'nearest' })
 }
 $('#claudeCode').addEventListener('input', (e) => { if (brainKind === 'claude') $('#next2').disabled = !e.target.value.trim() || !claudeAttempt })
 $('#claudeCode').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !$('#next2').disabled) $('#next2').click() })

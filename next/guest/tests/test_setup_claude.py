@@ -186,14 +186,15 @@ class SetupClaude(unittest.TestCase):
 
     def test_page_offers_sign_in_with_claude_next_to_chatgpt_and_the_api_key(self):
         html = (SETUP / "static/index.html").read_text()
-        choices = re.search(r'<div class="choices" id="stdChoices">(.*?)</div>\s*\n', html, re.S).group(1)
-        kinds = re.findall(r'data-kind="(\w+)"', choices)
+        choices = re.search(r'<div class="choices" id="stdChoices">(.*?)<div id="moreBlock">', html, re.S).group(1)
+        kinds = re.findall(r'<button class="choice" data-kind="(\w+)"', choices)
         # try-wizard#273: Claude leads alone and is recommended; the others follow, smaller.
         self.assertEqual(kinds, ["claude"])
         self.assertIn("Sign in with Claude", choices)
         self.assertIn('<span class="tag">Recommended</span>', choices)
-        more = re.search(r'<div class="choices more" id="moreChoices">(.*?)</div>\s*\n\s*</div>', html, re.S).group(1)
-        self.assertEqual(re.findall(r'data-kind="(\w+)"', more), ["chatgpt", "apikey"])
+        more = re.search(r'<div class="choices more" id="moreChoices">(.*?)<div class="err" id="err2">', html, re.S).group(1)
+        # try-wizard#317: each brain is a card (.brainopt) holding its choice and its details.
+        self.assertEqual(re.findall(r'<button class="choice" data-kind="(\w+)"', more), ["chatgpt", "apikey"])
         self.assertNotIn("Recommended", more)
         for path in ("/api/brain/claude/start", "/api/brain/claude/open", "'/api/brain/claude'"):
             self.assertIn(path, html)

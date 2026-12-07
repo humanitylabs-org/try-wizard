@@ -7,6 +7,7 @@ log lines below are what that engine logged for those answers (rig: api.anthropi
 stand-in). Runs the real setup server in process (aiohttp test client); Hermes and docker are test doubles.
 """
 import asyncio
+from datetime import datetime, timezone
 import importlib.util
 import json
 from pathlib import Path
@@ -54,7 +55,9 @@ NO_CREDITS = {"object": "hermes.session.chat.completion", "status": "failed", "s
               "message": {"role": "assistant", "content": "Anthropic rejected the request and retrying won't help.\n\n"
                           "Provider said: HTTP 400: Your credit balance is too low to access the Anthropic API."},
               "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}
-SPENT = {"provider": "anthropic", "known": True, "out": True, "resetAt": "2026-12-06T11:47:14+00:00",
+# The reset is later today (UTC): server words name only the time then, and a fixed date stopped matching the day after.
+RESET_AT = datetime.now(timezone.utc).strftime("%Y-%m-%dT11:47:14+00:00")
+SPENT = {"provider": "anthropic", "known": True, "out": True, "resetAt": RESET_AT,
          "window": "Current session", "windows": []}
 FINE = {"provider": "anthropic", "known": True, "out": False, "resetAt": None, "window": None, "windows": []}
 
@@ -154,7 +157,7 @@ class OutOfUsage(unittest.TestCase):
         self.assertEqual(data["error"], "This Claude account is out of usage until 11:47 UTC. "
                                         "Sign in with another account or choose another brain.")
         self.assertEqual(data["usageLimit"], {"who": "This Claude account", "what": "usage",
-                                              "resetAt": "2026-12-06T11:47:14+00:00",
+                                              "resetAt": RESET_AT,
                                               "fix": "Sign in with another account or choose another brain."})
         self.assertNotIn("no reply in time", json.dumps(data))
         self.assertFalse(data.get("brainRejected"))
