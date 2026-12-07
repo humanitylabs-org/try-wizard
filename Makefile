@@ -100,6 +100,7 @@ test-contracts:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_setup_bring.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_code_update.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_messenger_default.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_app_trust_hosts.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_setup_private_first.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_setup_tinfoil.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_setup_android_app.py"

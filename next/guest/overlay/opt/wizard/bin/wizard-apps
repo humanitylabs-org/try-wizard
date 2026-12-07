@@ -21,6 +21,14 @@
       guest update) is not a new Wizard and gets nothing. Decided once, done once: an owner who uninstalls Messenger
       never gets it back. Retries (App Index or network not reachable yet) until installed.
       /var/lib/wizard/messenger.json says what was decided and where it stands.
+  wizard-apps trust-hosts
+      Every installed app with a host allow-list (WIZARD_TRUSTED_HOSTS: Calendar, Files, ChatGPT, Claude, Tinfoil and
+      every builder-made app) gets the Wizard addresses and owner login a Store install would give it now, and an app
+      whose running copy lacks them is restarted (try-wizard#325). On a Mac nearly every app is installed before the
+      Tailscale sign-in, when there is no tailnet name to trust; the App Manager adds it after the sign-in only to its
+      fresh-install apps, so Calendar and the rest answered every request through Serve (the Mac window and the phone)
+      with 403 untrusted_host_or_site. Uses the App Manager's own rules (keep_trusted_hosts, backfill_owner_login): only
+      adds, never drops a host or replaces an owner. Run at boot and on every App Manager publish (wizard-app-trust.path).
 """
 import json
 import os
@@ -369,6 +377,79 @@ def fetch_messenger(max_delay: int = 600) -> dict:
         delay = min(delay * 2, max_delay)
 
 
+TRUST_KEYS = ("WIZARD_TRUSTED_HOSTS", "WIZARD_TRUSTED_ORIGINS")
+
+
+def _env(path: Path) -> dict:
+    from wam.runtipi import read_env
+    try:
+        return read_env(path)
+    except OSError:
+        return {}
+
+
+def running_env(app_id: str) -> list[dict]:
+    """The environment of each running container of the app (its compose project `<id>_<store>`): what it runs with
+    now. Runtipi passes the user-config app.env to the containers itself, so its generated app-data app.env never shows
+    those values."""
+    ids = docker("ps", "-q", "--filter", f"label=com.docker.compose.project={app_id}_{cli.STORE}").stdout.split()
+    out = []
+    for cid in ids:
+        r = docker("inspect", "--format", "{{json .Config.Env}}", cid)
+        try:
+            env = json.loads(r.stdout) if r.returncode == 0 else []
+        except ValueError:
+            env = []
+        out.append(dict(v.split("=", 1) for v in env or [] if "=" in v))
+    return out
+
+
+def runs_without(c, app_id: str) -> bool:
+    """A running container of the app takes trusted hosts (or the owner login) but lacks one its user-config names.
+    A stopped app picks them up when it starts; an app whose containers take none of these settings is never stale."""
+    user = _env(c.runtipi_root / "user-config" / cli.STORE / app_id / "app.env")
+    running = running_env(app_id)
+    for k in TRUST_KEYS:
+        want = {v.strip() for v in (user.get(k) or "").split(",") if v.strip()}
+        takes = [env[k] for env in running if k in env]
+        have = {v.strip() for value in takes for v in value.split(",") if v.strip()}
+        if want and takes and want - have:
+            return True
+    owner = (user.get("WIZARD_OWNER_LOGINS") or "").strip()
+    takes = [env["WIZARD_OWNER_LOGINS"].strip() for env in running if "WIZARD_OWNER_LOGINS" in env]
+    return bool(owner and takes and owner not in takes)
+
+
+def trust_hosts() -> list[str]:
+    """`wizard-apps trust-hosts`: see the module doc. Returns the ids of the apps it restarted. Never fails on one app;
+    raises only when the App Manager or Runtipi can't be read at all (the unit retries)."""
+    keep = getattr(cli, "keep_trusted_hosts", None)
+    backfill = getattr(cli, "backfill_owner_login", None)
+    recreate = getattr(cli, "recreate_apps", None)
+    if not (keep and backfill and recreate):
+        say("trust-hosts: this App Manager has no trusted-host rules; nothing to do")
+        return []
+    c = cli.Config()
+    rt = c.runtipi()
+    stale = []
+    for app_id in sorted(cli.installed_ids(rt)):
+        try:
+            wrote = keep(c, app_id)
+            owner = backfill(c, app_id)
+            if runs_without(c, app_id):
+                stale.append(app_id)
+        except Exception as e:  # noqa: BLE001 - one app's unreadable recipe or env never stops the others
+            say("trust-hosts:", app_id, "skipped:", type(e).__name__, str(e)[:160])
+            continue
+        if wrote or owner:
+            # Only key names: the env holds secrets, never echo it.
+            say("trust-hosts:", app_id, "now trusts", ", ".join(sorted(wrote)) or "-", "owner" if owner else "")
+    if stale:
+        for app_id, result in recreate(c, rt, stale).items():
+            say("trust-hosts:", app_id, result)
+    return stale
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args[:1] == ["factory"]:
@@ -380,6 +461,8 @@ if __name__ == "__main__":
         fetch_voice()
     elif args[:1] == ["fetch-messenger"]:
         fetch_messenger()
+    elif args[:1] == ["trust-hosts"]:
+        trust_hosts()
     else:
         print(__doc__)
         sys.exit(2)

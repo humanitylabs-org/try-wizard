@@ -1,0 +1,10 @@
+[Unit]
+Description=Give installed apps the Wizard's addresses whenever the App Manager publishes (try-wizard#325)
+[Path]
+# The App Manager writes links.json after every `wam links` (the one a Tailscale sign-in runs: the tailnet name every
+# app must now trust) and apps.json after every install or update (a new app, or an update that rewrote its env).
+PathChanged=/home/wizard/.wizard-os/links.json
+PathChanged=/home/wizard/.wizard-os/apps.json
+Unit=wizard-app-trust.service
+[Install]
+WantedBy=paths.target
