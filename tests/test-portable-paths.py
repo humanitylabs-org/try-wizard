@@ -20,6 +20,14 @@ PATTERNS = (
     re.compile("/Users/" + HOST_ALIAS + r"(?:/|\b)"),
 )
 
+# A GitHub Actions runner label list (`runs-on: ... ["self-hosted", ..., "<label>"]`) names a runner, not a host to
+# reach or a path: the sprint-mode release input picks the self-hosted Mac by its label (#355, #358).
+RUNNER_LABELS = re.compile(r"\[\s*['\"]self-hosted['\"](?:\s*,\s*['\"][\w.-]+['\"])*\s*\]")
+
+
+def personal(line):
+    return any(pattern.search(RUNNER_LABELS.sub("", line)) for pattern in PATTERNS)
+
 
 def historical(name):
     return (name.startswith(EVIDENCE_PREFIXES) or name in HISTORICAL_FILES
@@ -40,7 +48,7 @@ def violations(root):
         if b"\0" in raw:
             continue
         for number, line in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
-            if any(pattern.search(line) for pattern in PATTERNS):
+            if personal(line):
                 found.append(f"{name}:{number}: {line.strip()}")
     return found
 
@@ -86,6 +94,12 @@ class PortablePathsTests(unittest.TestCase):
         for value in ['"$WIZARD_WORK_ROOT/build"', 'ssh "$WIZARD_BUILD_HOST"',
                       'tools/thales-build.sh', 'https://wizard.example.ts.net']:
             self.assertFalse(any(p.search(value) for p in PATTERNS), value)
+
+    def test_runner_label_list_is_not_a_host(self):
+        label = "runs-on: ${{ inputs.x && fromJSON('[\"self-hosted\",\"macOS\",\"ARM64\",\"" + HOST_ALIAS + "\"]') || 'macos-15' }}"
+        self.assertFalse(personal(label))
+        self.assertTrue(personal(label + " ssh " + HOST_ALIAS + " true"))
+        self.assertTrue(personal("['" + HOST_ALIAS + "']"))
 
     def test_receipt_allowlist_not_active_code(self):
         self.assertTrue(historical("docs/evidence/run/probe.sh"))
