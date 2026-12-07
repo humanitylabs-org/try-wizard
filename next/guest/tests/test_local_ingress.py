@@ -368,4 +368,77 @@ class AppPages(unittest.TestCase):
    finally:
     process.terminate();process.communicate(timeout=5)
     for s in (shell,store,app,files):s.shutdown();s.server_close()
+class AppWaits(unittest.TestCase):
+ APPS={'apps':[{'id':'messenger','name':'Messenger','status':'installing','view':{'url':'http://127.0.0.1:9245/'}},
+  {'id':'files','name':'Files','status':'error','view':{'url':'http://127.0.0.1:8794/files/'}},
+  {'id':'odd','name':'Bad \"name$','status':'Running; x','view':{'url':'http://127.0.0.1:9300/'}}]}
+ def test_every_app_page_route_has_its_getting_ready_page(self):
+  # try-wizard#336: a page route nginx can't pass on (the app isn't listening yet) answers the app's wait page, from
+  # apps.json routes and from Serve's rows for an app; the Store listener and other Serve rows keep plain errors.
+  m=load_routes()
+  self.assertEqual(m.app_facts(self.APPS),{9245:('Messenger','installing'),8794:('Files','error'),9300:('odd','')})
+  self.assertIn('error_page 502 503 504 = @wz_wait_9245;',m.app_location('/messenger/','127.0.0.1:9245',9245,True,wait=True))
+  self.assertNotIn('error_page',m.app_location('/messenger/','127.0.0.1:9245',9245,True))
+  self.assertIn('error_page 502 503 504 = @wz_wait_8794;',m.location('/files/','http://127.0.0.1:8794/files/',wait=8794))
+  self.assertNotIn('error_page',m.store_location())
+  w=m.wait_location(9245,'Messenger','installing')
+  self.assertIn('location @wz_wait_9245 {',w);self.assertIn('return 503 "',w);self.assertIn('set $wz_wait "starting";',w)
+  self.assertIn('Messenger is getting ready\u2026',w);self.assertIn('About 5 min',w)
+  self.assertIn('set $wz_wait "down";',m.wait_location(8794,'Files','error'))
+  self.assertIn('About 1 min',m.wait_location(9300,'odd',''))
+  page=m.wait_page('Messenger','installing');self.assertFalse(set(page)&set('$"\\'))
+ @unittest.skipUnless(pathlib.Path(NGINX).exists(),'nginx not installed')
+ def test_window_shows_getting_ready_then_the_app(self):
+  # try-wizard#336: Messenger is in apps.json (status installing) minutes before it listens. The window's page load
+  # got nginx's "502 Bad Gateway"; now it gets "Messenger is getting ready" (503, no-store, readable wait marker), an
+  # app's own call keeps the plain 502, and once the app listens the same address is the app.
+  m=load_routes()
+  with tempfile.TemporaryDirectory() as td:
+   root=pathlib.Path(td);run=root/'run'
+   shell,store=serve(),serve()
+   with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+   with socket.socket() as s:s.bind(('127.0.0.1',0));app_port=s.getsockname()[1]
+   with socket.socket() as s:s.bind(('127.0.0.1',0));dead=s.getsockname()[1]
+   apps=root/'apps.json';apps.write_text(json.dumps({'apps':[
+    {'id':'messenger','name':'Messenger','status':'installing','view':{'url':f'http://127.0.0.1:{app_port}/'}},
+    {'id':'broken','name':'Broken','status':'error','view':{'url':f'http://127.0.0.1:{dead}/'}}]}))
+   m.OUT=run;m.SHELL_COMPOSE=[];m.shell_port=lambda:shell.server_port;m.tailscale_json=lambda *a:{};m.APPS_JSON=apps
+   m.main()
+   for name in ('routes.conf','owner.conf','shell-owner.conf','shell.conf'):
+    p=run/name;p.write_text(p.read_text().replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
+     .replace('/run/wizard-local-proxy/',f'{run}/').replace('http://127.0.0.1:7791',f'http://127.0.0.1:{store.server_port}'))
+   (root/'owner.inc').write_text(OWNER_INC.read_text().replace('/run/wizard-local-proxy/',f'{run}/'))
+   (root/'nginx.conf').write_text(CONFIG.read_text().replace('/run/wizard-local-proxy.pid',str(root/'nginx.pid')).replace('user root root;','')
+    .replace('/run/wizard-local-proxy/',f'{run}/').replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
+    .replace('127.0.0.1:8924',f'127.0.0.1:{port}').replace('127.0.0.1:8798',f'127.0.0.1:{shell.server_port}'))
+   process=subprocess.Popen([NGINX,'-p',td,'-c',str(root/'nginx.conf'),'-g','daemon off;'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+   app=None
+   try:
+    for _ in range(80):
+     try:
+      with socket.create_connection(('127.0.0.1',port),timeout=.1):break
+     except OSError:time.sleep(.05)
+    class UnixHTTP(http.client.HTTPConnection):
+     def connect(self):
+      self.sock=socket.socket(socket.AF_UNIX);self.sock.connect(str(run/'window.sock'))
+    def window(path,headers=None):
+     c=UnixHTTP('localhost',timeout=2);c.request('GET',path,headers={'Host':'127.0.0.1:48023',**(headers or {})});r=c.getresponse();b=r.read();c.close()
+     return r,b.decode()
+    page={'Sec-Fetch-Mode':'navigate','Accept':'text/html,application/xhtml+xml,*/*;q=0.8'}
+    r,b=window('/messenger/',page)
+    self.assertEqual((r.status,r.getheader('X-Wizard-App-Wait'),r.getheader('Cache-Control'),r.getheader('Access-Control-Allow-Origin')),(503,'starting','no-store','*'))
+    self.assertIn('Messenger is getting ready\u2026',b);self.assertIn('About 5 min',b);self.assertNotIn('Bad Gateway',b)
+    r,b=window('/messenger/inbox?x=1',{'Sec-Fetch-Mode':'cors','Accept':'text/html'})   # the wait page asking again
+    self.assertEqual((r.status,r.getheader('X-Wizard-App-Wait')),(503,'starting'))
+    r,b=window('/messenger/api/threads',{'Sec-Fetch-Mode':'cors','Accept':'application/json'})   # an app's own call
+    self.assertEqual((r.status,r.getheader('X-Wizard-App-Wait')),(502,None))
+    r,b=window('/broken/',page)
+    self.assertEqual((r.status,r.getheader('X-Wizard-App-Wait')),(503,'down'));self.assertIn('down=1',b)
+    app=http.server.ThreadingHTTPServer(('127.0.0.1',app_port),Upstream);threading.Thread(target=app.serve_forever,daemon=True).start()
+    r,b=window('/messenger/inbox',page)
+    self.assertEqual((r.status,json.loads(b)['path']),(200,'/inbox'))
+   finally:
+    process.terminate();process.communicate(timeout=5)
+    for s in (shell,store,app):
+     if s:s.shutdown();s.server_close()
 if __name__=='__main__':unittest.main()
