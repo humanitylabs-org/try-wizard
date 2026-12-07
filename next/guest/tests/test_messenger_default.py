@@ -45,6 +45,7 @@ class Box:
         with patch.dict(sys.modules, mods), patch.object(wam, 'fresh_apps', self.fresh, create=True), \
                 patch.object(apps, 'MESSENGER_STATUS', self.td / 'messenger.json'), \
                 patch.object(apps, 'SETUP_STATE', self.td / 'setup.json'), \
+                patch.object(apps, 'MESSENGER_IMAGES', self.td / 'messenger-images.json'), \
                 patch.object(cli, 'Config', return_value=config, create=True), \
                 patch.object(apps, 'wam_install', side_effect=self.install), \
                 patch.object(apps, 'installed', side_effect=lambda c: set(self.have)), \
@@ -109,6 +110,95 @@ class WamInstall(unittest.TestCase):
         bad = types.SimpleNamespace(returncode=1, stdout='', stderr='index unreachable')
         with patch.object(apps.subprocess, 'run', return_value=bad), self.assertRaisesRegex(RuntimeError, 'index unreachable'):
             apps.wam_install('humanitylabs-org/wizard-messenger')
+
+
+COMPOSE = b"""
+services:
+  messenger:
+    image: ${MESSENGER_IMAGE:-ghcr.io/humanitylabs-org/wizard-messenger:sha-1@sha256:aa}
+  unified-init:
+    image: ${MESSENGER_IMAGE:-ghcr.io/humanitylabs-org/wizard-messenger:sha-1@sha256:aa}
+  postgres:
+    image: postgres:17-alpine@sha256:bb
+  matrix:
+    image: ghcr.io/element-hq/synapse:v1.166.0@sha256:cc
+"""
+
+
+class Docker:
+    """Stand-in for the build VM's Docker: `image inspect` and `pull` on a set of local images."""
+    def __init__(self, have=(), fail=()):
+        self.have, self.fail, self.calls = set(have), dict.fromkeys(fail, 99), []
+
+    def __call__(self, *args, check=False):
+        self.calls.append(args)
+        image = args[-1]
+        if args[:2] == ('image', 'inspect'):
+            return types.SimpleNamespace(returncode=0 if image in self.have else 1, stdout='', stderr='')
+        if args[0] == 'pull':
+            if self.fail.get(image):
+                self.fail[image] -= 1
+                return types.SimpleNamespace(returncode=1, stdout='', stderr='toomanyrequests')
+            self.have.add(image)
+            return types.SimpleNamespace(returncode=0, stdout=image, stderr='')
+        raise AssertionError(args)
+
+
+class MessengerImagesInTheDisk(unittest.TestCase):
+    """try-wizard#340: the disk carries Messenger's images; Messenger itself still installs per Mac."""
+    def run_cache(self, td, docker, fetched):
+        index = types.SimpleNamespace(resolve=lambda base, ref: {
+            'id': 'messenger', 'repo': ref, 'install': {'commit': 'c' * 40},
+            'manifest': {'runtime': {'compose': 'runtipi/docker-compose.yml'}}})
+        selection = types.SimpleNamespace(resolve=lambda c, app, body: {**body, 'entry': index.resolve('', body['repo'])})
+        mods = {'wam': wam, 'wam.cli': cli, 'wam.index': index, 'wam.store_selection': selection}
+        c = types.SimpleNamespace(index='https://apps.example')
+        with patch.dict(sys.modules, mods), patch.object(wam, 'index', index, create=True), \
+                patch.object(wam, 'store_selection', selection, create=True), \
+                patch.object(apps, 'MESSENGER_IMAGES', Path(td) / 'messenger-images.json'), \
+                patch.object(apps, 'docker', docker), patch.object(apps.time, 'sleep'):
+            return apps.cache_messenger_images(c, fetch=lambda url: fetched.append(url) or COMPOSE)
+
+    def test_pulls_every_image_of_the_current_release_once_and_records_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            docker, fetched = Docker(have={'postgres:17-alpine@sha256:bb'}), []
+            doc = self.run_cache(td, docker, fetched)
+            self.assertEqual(fetched, ['https://raw.githubusercontent.com/humanitylabs-org/wizard-messenger/'
+                                       + 'c' * 40 + '/runtipi/docker-compose.yml'])
+            want = ['ghcr.io/humanitylabs-org/wizard-messenger:sha-1@sha256:aa', 'postgres:17-alpine@sha256:bb',
+                    'ghcr.io/element-hq/synapse:v1.166.0@sha256:cc']
+            self.assertEqual(doc['images'], want)   # Docker Hub names too, each once, ${VAR:-default} resolved
+            self.assertEqual(docker.have, set(want))
+            pulls = [a[-1] for a in docker.calls if a[0] == 'pull']
+            self.assertEqual(sorted(pulls), sorted(set(want) - {'postgres:17-alpine@sha256:bb'}))
+            self.assertEqual(json.loads((Path(td) / 'messenger-images.json').read_text())['commit'], 'c' * 40)
+            # Never an install: no wam, no compose, no container (keys stay per Mac).
+            self.assertFalse([a for a in docker.calls if a[0] not in ('pull', 'image')])
+
+    def test_retries_a_failed_pull_then_fails_the_build(self):
+        with tempfile.TemporaryDirectory() as td:
+            flaky = 'ghcr.io/element-hq/synapse:v1.166.0@sha256:cc'
+            docker = Docker()
+            docker.fail = {flaky: 1}   # one failed pull, then it works
+            self.assertIn(flaky, self.run_cache(td, docker, [])['images'])
+            docker = Docker()
+            docker.fail = {flaky: 99}
+            with self.assertRaisesRegex(SystemExit, 'could not be pulled into the disk'):
+                self.run_cache(td, docker, [])
+
+    def test_images_on_disk_counts_what_the_factory_left(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'messenger-images.json'
+            p.write_text(json.dumps({'images': ['a/b:1', 'c/d:2']}))
+            with patch.object(apps, 'MESSENGER_IMAGES', p), patch.object(apps, 'docker', Docker(have={'a/b:1'})):
+                self.assertEqual(apps.images_on_disk(), '1/2')
+            with patch.object(apps, 'MESSENGER_IMAGES', Path(td) / 'none.json'):
+                self.assertEqual(apps.images_on_disk(), '')
+
+    def test_factory_caches_them_after_its_prune(self):
+        text = (ROOT / 'overlay/opt/wizard/bin/wizard-apps').read_text()
+        body = text[text.index('def factory('):text.index('def engine_container(')]
+        self.assertLess(body.index('"image", "prune", "-af"'), body.index('cache_messenger_images(c)'))
 
 
 class FactoryAndImage(unittest.TestCase):
