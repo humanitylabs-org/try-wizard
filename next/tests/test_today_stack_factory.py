@@ -1,6 +1,8 @@
 """try-wizard#266: the Mac disk is built from today's WizardOS (os.sh on today's App Manager, which has no
-`wam.fresh_agent`). The factory must run on it, keep every app the release installed (voice included), and first-launch
+`wam.fresh_agent`). The factory must run on it, keep every app the release installed except voice, and first-launch
 voice must report ready from the release's own Transcriber instead of waiting forever for a Mac Hermes image.
+try-wizard#339: voice (the Transcriber: speaches image + Whisper model, ~2.7 GB of the disk) is left out of the disk;
+first-launch fetch-voice installs it again.
 Run: python3 -m unittest discover -s next/tests -p 'test_today_stack_factory.py'
 No Docker/VM needed: the real wizard-apps script runs with its App Manager and Docker calls replaced.
 """
@@ -40,7 +42,7 @@ def load(events, installed=('hermes-agent', 'wizard-agent-service', 'transcriber
 
 
 class TodayStackFactory(unittest.TestCase):
-    def test_factory_runs_without_fresh_agent_and_keeps_release_apps(self):
+    def test_factory_runs_without_fresh_agent_and_keeps_release_apps_but_voice(self):
         events = []
         mod = load(events)
         self.assertTrue(mod.stock_stack())
@@ -48,12 +50,27 @@ class TodayStackFactory(unittest.TestCase):
         with patch.dict(sys.modules, {'wam': mod.wam}), patch.object(mod, 'docker', docker), \
              patch.object(mod.subprocess, 'run') as run, patch.object(mod, 'say'):
             mod.factory(None)
-        self.assertFalse([e for e in events if e[0:1] == ('uninstall',)], events)
+        # Only voice leaves the disk (it comes back after first launch); Browser and the rest stay as released.
+        self.assertEqual([e for e in events if e[0:1] == ('uninstall',)], [('uninstall', 'transcriber')], events)
         self.assertIn('relink', events)
         self.assertLess(events.index('builder'), events.index('registry'))
         cmds = [c.args[0] for c in run.call_args_list]
         self.assertIn(['sudo', '/opt/wizard/bin/wizard-product-configure'], cmds)
         self.assertFalse([c for c in cmds if 'rm' in c], cmds)
+
+    def test_factory_removes_voice_data_from_the_disk(self):
+        events = []
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'app-data/wizardapps/transcriber/data/huggingface').mkdir(parents=True)
+            (root / 'app-data/wizardapps/browser').mkdir(parents=True)
+            mod = load(events, root=root)
+            docker = lambda *a, **kw: types.SimpleNamespace(returncode=0, stdout='', stderr='')
+            with patch.dict(sys.modules, {'wam': mod.wam}), patch.object(mod, 'docker', docker), \
+                 patch.object(mod.subprocess, 'run') as run, patch.object(mod, 'say'):
+                mod.factory(None)
+            rms = [c.args[0] for c in run.call_args_list if c.args[0][:3] == ['sudo', 'rm', '-rf']]
+            self.assertEqual(rms, [['sudo', 'rm', '-rf', str(root / 'app-data/wizardapps/transcriber')]])
 
     def test_voice_ready_from_release_transcriber_without_hermes_image(self):
         events = []
