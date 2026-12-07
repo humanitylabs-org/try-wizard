@@ -307,27 +307,33 @@ class BringSwitch(unittest.TestCase):
 
 
 class BringPage(unittest.TestCase):
-    """The page: step 4 is the bring step, the phone moved to 5, the first chat to 6, and a finished step resumes
+    """The page: the bring step sits between Waking and Phone (only with the switch on), and a finished step resumes
     at the phone."""
 
     def setUp(self):
         self.html = INDEX.read_text()
 
     def test_steps_in_order(self):
-        self.assertEqual(self.html.count('<i class="dot"></i>'), 6)
-        for n, heading in ((4, "Bring what your old AI knows"), (5, "Use <span"), (6, "Give it its first job")):
+        # Switch off, the page is today's: five dots, Phone is step 4, the first chat 5. The Bring step is its own
+        # section between Waking and Phone, and adds the sixth dot only when the switch is on.
+        self.assertEqual(self.html.count('<i class="dot"></i>'), 5)
+        for n, heading in (("bring", "Bring what your old AI knows"), ("4", "Use <span"), ("5", "Give it its first job")):
             section = self.html.split(f'<section data-step="{n}"', 1)[1].split("</section>", 1)[0]
             self.assertIn(heading, section)
+        order = [self.html.index(f'<section data-step="{n}"') for n in ("3", "bring", "4")]
+        self.assertEqual(order, sorted(order))
 
     def test_resume_skips_a_finished_bring_step(self):
-        self.assertIn("const afterWake = () => (bringOn && !state.bring ? 4 : 5)", self.html)
+        self.assertIn("const afterWake = () => (bringOn && !state.bring ? 'bring' : 4)", self.html)
         self.assertIn("show(state.brain && state.verified ? afterWake()", self.html)
         self.assertIn("show(afterWake())", self.html)
 
     def test_switch_off_keeps_five_dots_and_waking_to_phone(self):
         self.assertIn("bringOn = state.bringOffered === true", self.html)
-        self.assertIn("if (!bringOn) $$('.dot')[5]?.remove()", self.html)
-        self.assertIn("show(to === 4 && !bringOn ? 3 : to)", self.html)   # Back from the phone skips the step
+        self.assertIn("if (bringOn) $('.dots').append(", self.html)
+        self.assertIn("const lit = step === 'bring' ? 4 : bringOn && step >= 4 ? step + 1 : step", self.html)
+        # Back from the phone goes to Waking, or to the Bring step when it is on.
+        self.assertIn("dataset.step === '4' && bringOn ? 'bring' : Number(b.dataset.back)", self.html)
 
     def test_importer_is_shown_from_this_origin(self):
         self.assertIn("f.src = '/importer/?embedded=1'", self.html)

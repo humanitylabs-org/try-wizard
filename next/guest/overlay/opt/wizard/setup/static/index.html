@@ -160,7 +160,7 @@
 <main class="card">
   <div class="top">
     <img class="logo" src="/static/wizard-mark-white.png" alt="Wizard" width="40" height="48">
-    <div class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i></div>
+    <div class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i></div>
   </div>
 
   <!-- 1. Name -->
@@ -250,7 +250,7 @@
 
   <!-- 4. Bring what your old AI knows (optional): what this Mac has from Hermes and Claude Code, packed by the Mac
        (allowlist only), then the Importer app's own screen, shown here through /importer/. -->
-  <section data-step="4" class="hidden" id="bringStep">
+  <section data-step="bring" class="hidden" id="bringStep">
     <h1>Bring what your old AI knows</h1>
     <p class="lead" id="bringLead">Optional. Used ChatGPT, Claude or another agent? <span class="wname">Your Wizard</span> keeps what it knew as history it can look up. Nothing is saved until you approve it.</p>
     <div id="bringFound" class="hidden">
@@ -266,8 +266,8 @@
     <div class="actions"><button class="ghost" id="bringSkip">Not now</button><button class="primary" id="bringGo">Bring my AI</button></div>
   </section>
 
-  <!-- 5. Phone -->
-  <section data-step="5" class="hidden">
+  <!-- 4. Phone -->
+  <section data-step="4" class="hidden">
     <h1>Use <span class="wname">your Wizard</span> on your phone</h1>
     <p class="lead">Talk to <span class="wname">your Wizard</span> from anywhere. Your phone reaches this Mac privately through Tailscale; nothing is opened to the internet.</p>
     <p class="stepno">1 · Get the app</p>
@@ -278,16 +278,16 @@
     </div>
     <p class="stepno">2 · Connect it</p>
     <div class="phonebox" id="phoneBox"></div>
-    <div class="actions"><button class="ghost" data-back="4">Back</button><button class="ghost" id="nextPhone">Skip for now</button></div>
+    <div class="actions"><button class="ghost" data-back="3">Back</button><button class="ghost" id="nextPhone">Skip for now</button></div>
   </section>
 
-  <!-- 6. First chat -->
-  <section data-step="6" class="hidden">
+  <!-- 5. First chat -->
+  <section data-step="5" class="hidden">
     <h1>Give it its first job</h1>
     <p class="lead"><span class="wname">Your Wizard</span> has a real Linux computer with admin rights. Start by meeting it and seeing which apps and tools it can use.</p>
     <div class="bubble" id="firstTask">I'm new to Wizard. Say hello, show me three things I can try right now, and ask if I'd like a quick tip each day for five days.</div>
     <div class="err" id="err4"></div>
-    <div class="actions"><button class="ghost" data-back="5">Back</button><button class="primary" id="next4">Start chatting</button></div>
+    <div class="actions"><button class="ghost" data-back="4">Back</button><button class="primary" id="next4">Start chatting</button></div>
   </section>
 </main>
 
@@ -315,12 +315,12 @@ async function api(path, opts = {}) {
 
 function show(step) {
   $$('section').forEach((s) => s.classList.toggle('hidden', s.dataset.step !== String(step)))
-  // Step 4 (Bring) exists only with its switch on: without it the dots stay five and Phone is the fourth.
-  const lit = bringOn || step < 4 ? step : step - 1
+  // The Bring step sits between Waking (3) and Phone (4), only with its switch on: one more dot then.
+  const lit = step === 'bring' ? 4 : bringOn && step >= 4 ? step + 1 : step
   $$('.dot').forEach((d, i) => d.classList.toggle('on', i < lit))
   if (step === 3) verify()
-  if (step === 4) bringEnter(); else bringLeave()
-  if (step === 5) phoneEnter(); else phoneLeave()
+  if (step === 'bring') bringEnter(); else bringLeave()
+  if (step === 4) phoneEnter(); else phoneLeave()
 }
 
 function setName(name) {
@@ -672,13 +672,13 @@ function brainRefused(message, brain) {
   $('#err2').textContent = message
 }
 
-// 4. Bring what your old AI knows (optional). The Mac says what it has (Hermes, Claude Code); the owner ticks, the Mac
+// Bring what your old AI knows (optional; between Waking and Phone). The Mac says what it has (Hermes, Claude Code); the owner ticks, the Mac
 // packs an allowlisted zip of each into Files › Inbox, and the Importer app's own screen takes over inside this card
 // (served here through /importer/, so it is this page's origin). Not now / Continue go on to the phone.
 // Behind the core switch wizard/bring-old-ai-onboarding (the server reads it from the Look: state.bringOffered).
 let bringOn = false
 // After Waking: this step until it was done or skipped, then the phone.
-const afterWake = () => (bringOn && !state.bring ? 4 : 5)
+const afterWake = () => (bringOn && !state.bring ? 'bring' : 4)
 const BRING_MARK = { hermes: '/wizard-os-home/brand/apps/hermes.svg', 'claude-code': '/wizard-os-home/brand/apps/claude.svg' }
 let bring = { found: [], ticked: new Set(), phase: 'intro', timer: null, seen: false, queue: [], started: new Set(), more: false, openAt: null, misses: 0 }
 // Every place the Importer can bring from (its own list), one tap each: it opens straight at that place's steps.
@@ -847,10 +847,10 @@ $('#bringSkip').addEventListener('click', async () => {
   $('#bringSkip').disabled = true
   try { state = await api('/api/bring/done', { method: 'POST', body: JSON.stringify({ skipped }) }) } catch {}
   clearTimeout(bring.timer); $('#bringFrame').replaceChildren(); bring.phase = 'intro'
-  show(5)
+  show(4)
 })
 
-// 5. Phone: the shared phone-connect component (vendor/phone-connect.js, a copy of wizard-ux web/core/phone-connect.js,
+// 4. Phone: the shared phone-connect component (vendor/phone-connect.js, a copy of wizard-ux web/core/phone-connect.js,
 // the same one Settings › Phones & devices and the Setup app show). The Agent Service's phone setup is relayed by
 // /api/phone*; Tailscale pages open in the Mac's browser through /api/phone/open.
 const phoneApi = async (action) => {
@@ -868,7 +868,7 @@ const phone = WizPhoneConnect.create({
   open: async (url, kind) => {
     try { return !!(await api('/api/phone/open', { method: 'POST', body: JSON.stringify({ kind }) })).opened } catch (err) { return false }
   },
-  active: () => !document.querySelector('section[data-step="5"]').classList.contains('hidden'),
+  active: () => !document.querySelector('section[data-step="4"]').classList.contains('hidden'),
   onChange: (pc) => {
     const done = pc.view?.step === 'phone_seen', next = $('#nextPhone'), apps = pc.raw?.apps || {}
     next.textContent = done ? 'Continue' : 'Skip for now'
@@ -907,9 +907,9 @@ $('#apkCopy').addEventListener('click', async () => {
 function phoneEnter() { phone.attach($('#phoneBox')); phone.refresh() }
 function phoneLeave() { /* the component stops polling once step 4 is hidden */ }
 $('#appIos').addEventListener('click', () => api('/api/phone/open', { method: 'POST', body: JSON.stringify({ kind: 'ios' }) }).catch(() => {}))
-$('#nextPhone').addEventListener('click', () => show(6))
+$('#nextPhone').addEventListener('click', () => show(5))
 
-// 6. First chat
+// 5. First chat
 $('#next4').addEventListener('click', async () => {
   const btn = $('#next4'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>Opening'
   try {
@@ -920,10 +920,10 @@ $('#next4').addEventListener('click', async () => {
 
 // On the phone step, Back first closes the component's "connect another device" flow, like Back in Settings.
 $$('[data-back]').forEach((b) => b.addEventListener('click', () => {
-  if (b.dataset.back === '4' && phone.back?.()) return
+  if (b.dataset.back === '3' && phone.back?.()) return
   stopCodex()
-  const to = Number(b.dataset.back)
-  show(to === 4 && !bringOn ? 3 : to)
+  // Back from the phone goes to the Bring step when it is on.
+  show(b.dataset.back === '3' && b.closest('section')?.dataset.step === '4' && bringOn ? 'bring' : Number(b.dataset.back))
 }))
 
 ;(async () => {
@@ -934,7 +934,7 @@ $$('[data-back]').forEach((b) => b.addEventListener('click', () => {
   if (state.name) { $('#name').value = state.name; $('#next1').disabled = false; setName(state.name) }
   if (state.hasPortrait) $('#portrait').innerHTML = '<img src="/api/portrait" alt="">'
   bringOn = state.bringOffered === true
-  if (!bringOn) $$('.dot')[5]?.remove()
+  if (bringOn) $('.dots').append(Object.assign(document.createElement('i'), { className: 'dot' }))   // six steps
   show(state.brain && state.verified ? afterWake() : state.brain ? 3 : state.name ? 2 : 1)
 })()
 </script>
