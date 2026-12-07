@@ -54,6 +54,7 @@ class FakeMac:
 
 class BringStep(unittest.TestCase):
     def setUp(self):
+        self.real_origin = server.importer_origin
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)
         self.root = base / "state"
@@ -186,6 +187,36 @@ class BringStep(unittest.TestCase):
         self.assertEqual(after, 404)
         self.assertEqual(len(seen), 2)
 
+    def test_importer_address_is_kept_while_docker_is_too_busy_to_answer(self):
+        # Seen on a 4 GB Mac VM, 7 Dec: `docker ps` took over 15 s while the Mac packed Hermes, /api/bring raised
+        # TimeoutExpired and the step showed "Something went wrong on your Wizard".
+        import subprocess
+        calls = []
+
+        def slow(*args, **kw):
+            calls.append(args[0])
+            raise subprocess.TimeoutExpired(["docker", *args], 15)
+
+        def ok(*args, **kw):
+            calls.append(args[0])
+            out = "importer_wizardapps-importer-1\n" if args[0] == "ps" else "127.0.0.1:8805\n"
+            return subprocess.CompletedProcess(["docker", *args], 0, out, "")
+        with patch.object(server, "importer_origin", self.real_origin):
+            server.forget_importer_origin()
+            with patch.object(server, "docker", slow):
+                self.assertIsNone(server.importer_origin())          # never seen: not there yet, no exception
+            with patch.object(server, "docker", ok):
+                self.assertEqual(server.importer_origin(), "http://127.0.0.1:8805")
+                n = len(calls)
+                self.assertEqual(server.importer_origin(), "http://127.0.0.1:8805")
+                self.assertEqual(len(calls), n)                       # kept: no Docker call per request
+            server.forget_importer_origin()
+            with patch.object(server, "docker", ok):
+                server.importer_origin()
+            with patch.object(server, "IMPORTER_ORIGIN_TTL", 0), patch.object(server, "docker", slow):
+                self.assertEqual(server.importer_origin(), "http://127.0.0.1:8805")   # busy: the last address holds
+            server.forget_importer_origin()
+
     def test_brand_marks_only_named_svgs(self):
         async def scenario(c):
             ok = await c.get("/wizard-os-home/brand/apps/hermes.svg")
@@ -213,6 +244,22 @@ class BringPage(unittest.TestCase):
 
     def test_importer_is_shown_from_this_origin(self):
         self.assertIn("f.src = '/importer/?embedded=1'", self.html)
+
+    def test_every_place_is_one_tap_away_and_opens_its_steps(self):
+        # Jan, 4 Dec: "I want to see all options of what to bring in, a button to expand the list".
+        for place in ("'chatgpt'", "'claude'", "'claude-code'", "'hermes'", "'other'"):
+            self.assertIn(f"{{ id: {place}, label:", self.html)
+        self.assertIn('id="bringMoreBtn"', self.html)
+        self.assertIn("bring.openAt = pl.id; bringStart([])", self.html)
+        self.assertIn("imp.openGuide(id)", self.html)
+
+    def test_ticks_are_the_kits_check_with_a_white_tick(self):
+        # Jan, 4 Dec: the ticks looked odd; the Wizard UI kit's .wz-check, a white tick on the accent.
+        self.assertIn('.wz-check svg { width: 14px; height: 14px; fill: none; stroke: var(--on-accent)', self.html)
+        self.assertIn("--on-accent: #fff", self.html)
+        self.assertNotIn("'✓'", self.html)
+        self.assertIn("'--wz-on-accent': '#fff'", self.html)   # the Importer inside the step matches
+        self.assertNotIn("f.title = 'Importer'", self.html)    # no tooltip over the Importer
 
     def test_what_was_ticked_opens_straight_in_the_importer(self):
         # Jan, 4 Dec: after "Bring them in" the Importer must not ask again which source: it opens at the preview.

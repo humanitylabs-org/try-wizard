@@ -131,9 +131,22 @@
   .card.wide .dots { margin-bottom: 18px; }
   #bringRows .choice .mark { width: 30px; height: 30px; border-radius: 8px; background: #fff; display: grid; place-items: center; flex: none; }
   #bringRows .choice .mark img { width: 20px; height: 20px; }
-  .tick { margin-left: auto; width: 22px; height: 22px; border-radius: 7px; border: 1.5px solid #4a4670; display: grid; place-items: center;
-    color: white; font-size: 13px; font-weight: 700; flex: none; }
-  .choice.sel .tick { background: var(--accent); border-color: var(--accent); }
+  /* The tick is the Wizard UI kit's check (wizard-ux web/kit/wizard-ui.css .wz-check), on this page's palette:
+     a white tick on the accent, the same as the Importer shown below it. */
+  #bringStep { --line-2: #4a4670; --on-accent: #fff; --ease: cubic-bezier(.2, .8, .2, 1); }
+  .wz-check { flex: none; width: 36px; height: 36px; display: grid; place-items: center; margin-left: auto; }
+  .wz-check i { width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--line-2); display: grid; place-items: center; transition: background 160ms var(--ease), border-color 160ms, transform 220ms var(--ease); }
+  .wz-check svg { width: 14px; height: 14px; fill: none; stroke: var(--on-accent); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; opacity: 0; transition: opacity 120ms; }
+  [aria-pressed="true"] .wz-check i { background: var(--accent); border-color: var(--accent); transform: scale(1.04); }
+  [aria-pressed="true"] .wz-check svg { opacity: 1; }
+  .bringmore { display: flex; align-items: center; gap: 8px; background: none; color: var(--accent2); font-weight: 600; font-size: 14px; padding: 6px 0; margin-top: 16px; }
+  .bringmore svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; transition: transform 160ms; }
+  .bringmore[aria-expanded="true"] svg { transform: rotate(90deg); }
+  #bringMore .choice { padding: 12px 16px; }
+  #bringMore .chev { margin-left: auto; width: 18px; height: 18px; fill: none; stroke: var(--dim); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+  .choice .mark { width: 30px; height: 30px; border-radius: 8px; background: #fff; display: grid; place-items: center; flex: none; }
+  .choice .mark img { width: 20px; height: 20px; }
+  .choice .mark.blank { background: #221f38; color: var(--accent2); font-weight: 700; }
   .bringframe { border: 1px solid var(--line); border-radius: 16px; overflow: hidden; background: #0e0d16; }
   .bringframe iframe { display: block; width: 100%; height: min(540px, calc(100vh - 300px)); border: 0; background: transparent; }
   .link { background: none; color: var(--dim); font-weight: 500; font-size: 14px; padding: 6px 0; margin-top: 14px;
@@ -237,7 +250,7 @@
 
   <!-- 4. Bring what your old AI knows (optional): what this Mac has from Hermes and Claude Code, packed by the Mac
        (allowlist only), then the Importer app's own screen, shown here through /importer/. -->
-  <section data-step="4" class="hidden">
+  <section data-step="4" class="hidden" id="bringStep">
     <h1>Bring what your old AI knows</h1>
     <p class="lead" id="bringLead">Optional. Used ChatGPT, Claude or another agent? <span class="wname">Your Wizard</span> keeps what it knew as history it can look up. Nothing is saved until you approve it.</p>
     <div id="bringFound" class="hidden">
@@ -245,11 +258,12 @@
       <div class="choices" id="bringRows"></div>
       <p class="note" style="margin-top:12px">Only chats, memories and skills come along. Sign-ins, keys and settings stay on your Mac.</p>
     </div>
+    <button class="bringmore hidden" id="bringMoreBtn" type="button" aria-expanded="false" aria-controls="bringMore"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg><span>All the places you can bring from</span></button>
+    <div class="choices hidden" id="bringMore" style="margin-top:10px"></div>
     <p class="wait hidden" id="bringWait"><span class="spinner"></span><span id="bringWaitText"></span></p>
     <div class="bringframe hidden" id="bringFrame"></div>
     <div class="err" id="errBring"></div>
     <div class="actions"><button class="ghost" id="bringSkip">Not now</button><button class="primary" id="bringGo">Bring my AI</button></div>
-    <button class="link hidden" id="bringOther">Used ChatGPT or Claude in the browser?</button>
   </section>
 
   <!-- 5. Phone -->
@@ -660,7 +674,25 @@ function brainRefused(message, brain) {
 // packs an allowlisted zip of each into Files › Inbox, and the Importer app's own screen takes over inside this card
 // (served here through /importer/, so it is this page's origin). Not now / Continue go on to the phone.
 const BRING_MARK = { hermes: '/wizard-os-home/brand/apps/hermes.svg', 'claude-code': '/wizard-os-home/brand/apps/claude.svg' }
-let bring = { found: [], ticked: new Set(), phase: 'intro', timer: null, seen: false, queue: [], started: new Set() }
+let bring = { found: [], ticked: new Set(), phase: 'intro', timer: null, seen: false, queue: [], started: new Set(), more: false, openAt: null, misses: 0 }
+// Every place the Importer can bring from (its own list), one tap each: it opens straight at that place's steps.
+const BRING_PLACES = [
+  { id: 'chatgpt', label: 'ChatGPT', mark: '/wizard-os-home/brand/apps/chatgpt.svg' },
+  { id: 'claude', label: 'Claude', mark: '/wizard-os-home/brand/apps/claude.svg' },
+  { id: 'claude-code', label: 'Claude Code', sub: 'On another computer', mark: '/wizard-os-home/brand/apps/claude.svg' },
+  { id: 'hermes', label: 'Another Hermes agent', mark: '/wizard-os-home/brand/apps/hermes.svg' },
+  { id: 'other', label: 'Something else', sub: 'Another AI app or agent' },
+]
+function bringEl(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e }
+function bringSvg(d, cls) {
+  const NS = 'http://www.w3.org/2000/svg', s = document.createElementNS(NS, 'svg'), p = document.createElementNS(NS, 'path')
+  s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('aria-hidden', 'true'); if (cls) s.setAttribute('class', cls); p.setAttribute('d', d); s.append(p); return s
+}
+function bringMark(src) {
+  const m = bringEl('span', 'mark' + (src ? '' : ' blank'), src ? null : '…')
+  if (src) { const img = bringEl('img'); img.src = src; img.alt = ''; m.append(img) }
+  return m
+}
 const fmtN = (n) => Number(n || 0).toLocaleString()
 const plural = (n, one, many) => `${fmtN(n)} ${n === 1 ? one : (many || one + 's')}`
 function bringLine(f) {
@@ -678,17 +710,30 @@ function bringPaint() {
   $('#bringFound').classList.toggle('hidden', p !== 'intro' || !found.length)
   $('#bringLead').classList.toggle('hidden', p === 'importer')
   $('#bringFrame').classList.toggle('hidden', p !== 'importer')
-  $('#bringOther').classList.toggle('hidden', p !== 'intro' || !found.length)
-  $('#bringGo').classList.toggle('hidden', p === 'importer' || p === 'waiting')
+  // Every other place the owner may have used AI, behind one button (open when this Mac has nothing to offer).
+  const more = bring.more || !found.length
+  $('#bringMoreBtn').classList.toggle('hidden', p !== 'intro' || !found.length)
+  $('#bringMoreBtn').setAttribute('aria-expanded', String(more))
+  $('#bringMore').classList.toggle('hidden', p !== 'intro' || !more)
+  if (p === 'intro' && more) $('#bringMore').replaceChildren(...BRING_PLACES.map((pl) => {
+    const b = bringEl('button', 'choice'); b.type = 'button'; b.dataset.place = pl.id
+    const t = bringEl('div'); t.append(bringEl('b', '', pl.label))
+    const sub = pl.id === 'claude-code' ? (found.some((f) => f.id === 'claude-code') ? pl.sub : '') : pl.sub
+    if (sub) t.append(bringEl('span', '', sub))
+    b.append(bringMark(pl.mark), t, bringSvg('M9 5l7 7-7 7', 'chev'))
+    b.addEventListener('click', () => { bring.openAt = pl.id; bringStart([]) })
+    return b
+  }))
+  $('#bringGo').classList.toggle('hidden', p === 'importer' || p === 'waiting' || !found.length)
   if (p === 'intro') {
     $('#bringGo').textContent = found.length ? (bring.ticked.size === 1 ? 'Bring it in' : 'Bring them in') : 'Bring my AI'
     $('#bringGo').disabled = !!found.length && !bring.ticked.size
     $('#bringRows').replaceChildren(...found.map((f) => {
       const b = document.createElement('button'); b.className = 'choice' + (bring.ticked.has(f.id) ? ' sel' : ''); b.type = 'button'
       b.dataset.found = f.id; b.setAttribute('aria-pressed', String(bring.ticked.has(f.id)))
-      const mark = document.createElement('span'); mark.className = 'mark'; const img = document.createElement('img'); img.src = BRING_MARK[f.id]; img.alt = ''; mark.append(img)
-      const t = document.createElement('div'); const name = document.createElement('b'); name.textContent = f.label; const sub = document.createElement('span'); sub.textContent = bringLine(f); t.append(name, sub)
-      const tick = document.createElement('span'); tick.className = 'tick'; tick.textContent = bring.ticked.has(f.id) ? '✓' : ''
+      const mark = bringMark(BRING_MARK[f.id])
+      const t = bringEl('div'); t.append(bringEl('b', '', f.label), bringEl('span', '', bringLine(f)))
+      const tick = bringEl('span', 'wz-check'); tick.setAttribute('aria-hidden', 'true'); const ring = bringEl('i'); ring.append(bringSvg('M5 12.5l4.5 4.5L19 7.5')); tick.append(ring)
       b.append(mark, t, tick)
       b.addEventListener('click', () => { bring.ticked.has(f.id) ? bring.ticked.delete(f.id) : bring.ticked.add(f.id); bringPaint() })
       return b
@@ -722,6 +767,7 @@ function bringWait(text) { bring.phase = 'waiting'; $('#bringWaitText').textCont
 async function bringStart(ids) {
   $('#errBring').textContent = ''
   bringWait(ids.length ? `Getting ${ids.map((i) => bring.found.find((f) => f.id === i)?.label || i).join(' and ')} from your Mac…` : 'Getting the Importer ready…')
+  bring.misses = 0
   try {
     let b = await api('/api/bring/start', { method: 'POST', body: JSON.stringify({ ids }) })
     let packedAt = 0
@@ -732,11 +778,12 @@ async function bringStart(ids) {
       // The Mac wrote the zips into its files folder: wait until Wizard sees them in Files › Inbox too.
       const waitingForFiles = ids.length && !packing && (b.pack?.ready || []).length < (b.pack?.done || []).length
       if (waitingForFiles && !packedAt) packedAt = Date.now()
-      if (waitingForFiles && Date.now() - packedAt > 30000) throw new Error('Wizard can\u2019t see your Mac\u2019s Wizard folder right now, so it can\u2019t read what was copied. Quit WizardOS and open it again, then try again.')
+      if (waitingForFiles && Date.now() - packedAt > 60000) throw new Error('Wizard can\u2019t see your Mac\u2019s Wizard folder right now, so it can\u2019t read what was copied. Quit WizardOS and open it again, then try again.')
       if (!packing && !waitingForFiles && b.importer?.installed) { bring.queue = (b.pack?.ready || []).filter((p) => !bring.started.has(p)); break }
       $('#bringWaitText').textContent = packing ? $('#bringWaitText').textContent : 'Getting the Importer ready… This takes a minute the first time.'
       await new Promise((r) => setTimeout(r, 2000))
-      b = await api('/api/bring')
+      // A slow answer from a busy Wizard is not a failure: only a few in a row are.
+      try { b = await api('/api/bring'); bring.misses = 0 } catch (err) { if (++bring.misses > 5) throw err }
     }
     if (!b.importer?.installed) throw new Error('The Importer isn\u2019t ready yet. Try again.')
     bringOpen()
@@ -746,9 +793,16 @@ function bringOpen() {
   bring.phase = 'importer'
   const box = $('#bringFrame')
   if (!box.querySelector('iframe')) {
-    const f = document.createElement('iframe'); f.title = 'Importer'; f.src = '/importer/?embedded=1'
-    // This page is always dark: the Importer follows it, whatever the Mac's appearance.
-    f.addEventListener('load', () => { try { f.contentDocument.documentElement.dataset.colorScheme = 'dark' } catch {} })
+    // aria-label, not title: a title shows as a tooltip over the Importer wherever the pointer rests.
+    const f = document.createElement('iframe'); f.setAttribute('aria-label', 'Importer'); f.src = '/importer/?embedded=1'
+    // This page is always dark and the Importer follows it, whatever the Mac's appearance: the same accent and
+    // white tick as this page, on this frame's background.
+    f.addEventListener('load', () => {
+      try {
+        const root = f.contentDocument.documentElement; root.dataset.colorScheme = 'dark'
+        for (const [k, v] of Object.entries({ '--wz-accent': '#8b6dff', '--wz-on-accent': '#fff', '--wz-accent-soft': 'color-mix(in srgb, #8b6dff 18%, transparent)', '--wz-base': '#0e0d16' })) root.style.setProperty(k, v)
+      } catch {}
+    })
     box.append(f)
   }
   bringPaint(); bringWatch()
@@ -758,7 +812,15 @@ function bringOpen() {
 function bringNext() {
   let imp
   try { imp = $('#bringFrame iframe')?.contentWindow?.__importer } catch { return }
-  if (!imp?.S?.sources || imp.S.view !== 'home' || !bring.queue.length) return
+  if (!imp?.S?.sources) return
+  // A place tapped above wins over whatever the Importer reopened at (it resumes an earlier, unfinished look).
+  if (bring.openAt && !bring.queue.length && ['home', 'preview', 'guide', 'error'].includes(imp.S.view)) {
+    // A place tapped above: its steps, not the Importer's list again (an Importer without openGuide shows its list).
+    const id = bring.openAt; bring.openAt = null
+    if (typeof imp.openGuide === 'function') imp.openGuide(id)
+    return
+  }
+  if (imp.S.view !== 'home' || !bring.queue.length) return
   const path = bring.queue.shift(); bring.started.add(path)
   const f = (imp.S.sources.files || []).find((x) => x.path === path || String(x.path).endsWith('/' + path))
   if (f && f.kind) { imp.S.selfPath = null; imp.S.dest = ''; imp.startScan({ path: f.path }, f.kind) }
@@ -772,7 +834,7 @@ function bringWatch() {
   bring.timer = setTimeout(bringWatch, 400)
 }
 $('#bringGo').addEventListener('click', () => bringStart(bring.found.length ? [...bring.ticked] : []))
-$('#bringOther').addEventListener('click', () => bringStart([]))
+$('#bringMoreBtn').addEventListener('click', () => { bring.more = !bring.more; bringPaint() })
 $('#bringSkip').addEventListener('click', async () => {
   const skipped = !bring.seen
   $('#bringSkip').disabled = true

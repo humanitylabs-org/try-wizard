@@ -2221,16 +2221,34 @@ def importer_container() -> str:
     return (r.stdout.strip().splitlines() or [""])[0]
 
 
+# The Importer's address, found once and kept: every proxied request and every poll used to ask Docker twice, and on
+# a busy 4 GB Wizard (packing a big Hermes) `docker ps` took over 15 s, so the step failed with "Something went wrong".
+_importer_at: dict[str, Any] = {}
+IMPORTER_ORIGIN_TTL = 120.0
+
+
+def forget_importer_origin() -> None:
+    _importer_at.clear()
+
+
 def importer_origin() -> str | None:
-    """http://127.0.0.1:<port> of the running Importer on the VM, or None."""
-    name = importer_container()
-    if not name:
-        return None
-    r = docker("port", name, f"{IMPORTER_PORT}/tcp", timeout=15)
+    """http://127.0.0.1:<port> of the running Importer on the VM, or None (also while Docker is too slow to say)."""
+    if _importer_at.get("origin") and time.time() - _importer_at.get("at", 0) < IMPORTER_ORIGIN_TTL:
+        return _importer_at["origin"]
+    try:
+        name = importer_container()
+        if not name:
+            forget_importer_origin()
+            return None
+        r = docker("port", name, f"{IMPORTER_PORT}/tcp", timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return _importer_at.get("origin")   # Docker is busy: the last address still holds until it fails to connect
     for line in r.stdout.splitlines():
         host, _, port = line.strip().rpartition(":")
         if port.isdigit() and host in ("127.0.0.1", "0.0.0.0"):
-            return f"http://127.0.0.1:{port}"
+            _importer_at.update(origin=f"http://127.0.0.1:{port}", at=time.time())
+            return _importer_at["origin"]
+    forget_importer_origin()
     return None
 
 
@@ -2365,17 +2383,21 @@ async def importer_proxy(request: web.Request) -> web.StreamResponse:
     body = request.content if request.method not in ("GET", "HEAD") and request.can_read_body else None
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=3600)
     async with aiohttp.ClientSession(timeout=timeout, auto_decompress=False) as session:
-        async with session.request(request.method, url, headers=headers, data=body, allow_redirects=False) as up:
-            out = web.StreamResponse(status=up.status)
-            for k, v in up.headers.items():
-                if k.lower() in ("content-type", "cache-control", "content-security-policy", "x-content-type-options",
-                                 "referrer-policy", "location", "content-encoding"):
-                    out.headers[k] = v
-            await out.prepare(request)
-            async for chunk in up.content.iter_chunked(1 << 16):
-                await out.write(chunk)
-            await out.write_eof()
-            return out
+        try:
+            async with session.request(request.method, url, headers=headers, data=body, allow_redirects=False) as up:
+                out = web.StreamResponse(status=up.status)
+                for k, v in up.headers.items():
+                    if k.lower() in ("content-type", "cache-control", "content-security-policy", "x-content-type-options",
+                                     "referrer-policy", "location", "content-encoding"):
+                        out.headers[k] = v
+                await out.prepare(request)
+                async for chunk in up.content.iter_chunked(1 << 16):
+                    await out.write(chunk)
+                await out.write_eof()
+                return out
+        except aiohttp.ClientConnectorError:
+            forget_importer_origin()   # restarted on another port: look it up again next time
+            return json_error("The Importer isn't ready yet.", 503)
 
 
 async def brand_app_mark(request: web.Request) -> web.StreamResponse:
