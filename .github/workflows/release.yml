@@ -52,6 +52,10 @@ on:
         description: 'Dry run: publish to mac-dryrun/ only (untick for a real release)'
         type: boolean
         default: true
+      skip_upgrade_test:
+        description: 'Sprint mode (Miguel): skip the upgrade test; fresh-install launch tests still gate publish'
+        type: boolean
+        default: false
       dmg_url:
         description: 'Launch test only: a published DMG under https://downloads.aiwizards.com/ (no build, nothing published)'
         type: string
@@ -132,6 +136,7 @@ jobs:
           # The upgrade test (try-wizard#129) runs on every real and dry-run release (where something is signed).
           upgrade=no
           [[ "$mode" != check ]] && upgrade=yes
+          [[ "${{ inputs.skip_upgrade_test }}" == true ]] && upgrade=no
           printf 'mode=%s\nchannel=%s\nversion=%s\nbuild=%s\nupgrade=%s\n' "$mode" "$channel" "$version" "$build" "$upgrade" >> "$GITHUB_OUTPUT"
           echo "### WizardOS $version (build $build): $mode" >> "$GITHUB_STEP_SUMMARY"
           [[ "$upgrade" == yes ]] && echo "Upgrade test: on (live app -> $build -> $((build + 1)) before publishing)" >> "$GITHUB_STEP_SUMMARY"
@@ -491,7 +496,7 @@ jobs:
     if: >-
       !cancelled() && needs.build.result == 'success' && needs.sign.result == 'success'
       && needs.sign.outputs.signed == 'true'
-      && needs.upgrade-test.result == 'success'
+      && (needs.upgrade-test.result == 'success' || (inputs.skip_upgrade_test && needs.upgrade-test.result == 'skipped'))
       && needs.launch-test.result == 'success'
     runs-on: ubuntu-latest
     environment: mac-publish
