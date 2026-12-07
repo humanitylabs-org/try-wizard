@@ -178,7 +178,11 @@ final class OSInstaller: NSObject {
     /// into place. `picked`: the file the person chose (macOS may hold its read for a permission answer). False when
     /// tar couldn't start (onDone has the reason).
     private func unpack(_ parts: PartQueue, total: Int64, picked first: URL?) -> Bool {
-        do { try startTar() } catch { busy = false; onDone?(error); return false }
+        // try-wizard#339: decode xz on every core here and hand tar plain tar; nil (no threaded liblzma) = tar -xJ.
+        let xz = WizardXZ()
+        if let xz { NSLog("Wizard: unpacking WizardOS with %d threads (liblzma %@)", xz.threads, xz.version) }
+        else { NSLog("Wizard: no threaded xz decoder on this Mac; tar decodes on one core") }
+        do { try startTar(plain: xz != nil) } catch { busy = false; onDone?(error); return false }
         // The read state decides whether the permission notice may show: only while still waiting to open the file.
         enum ReadState { case waiting, reading, finished }
         let lock = NSLock(); var state = ReadState.waiting
@@ -220,7 +224,18 @@ final class OSInstaller: NSObject {
                         let began = Date()
                         let count: Int = try autoreleasepool {
                             guard let chunk = try h.read(upToCount: 8 << 20), !chunk.isEmpty else { return 0 }
-                            do { try self.tarIn?.write(contentsOf: chunk) }
+                            do {
+                                if let xz {
+                                    try xz.decode(chunk) { plain in
+                                        try self.tarIn?.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: plain.baseAddress!),
+                                                                               count: plain.count, deallocator: .none))
+                                    }
+                                } else { try self.tarIn?.write(contentsOf: chunk) }
+                            }
+                            catch let bad as WizardXZ.Failure {
+                                failure = Self.error("Unpacking \(WizardOSName.text) failed (\(bad)). Download it again.")
+                                return 0
+                            }
                             catch { tarStopped = true; return 0 }
                             return chunk.count
                         }
@@ -245,6 +260,17 @@ final class OSInstaller: NSObject {
                 }
             }
             set(.finished)
+            // The end of the archive: what the decoder still holds goes to tar (a short archive fails here).
+            if failure == nil, !tarStopped, let xz {
+                do {
+                    try xz.finish { plain in
+                        try self.tarIn?.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: plain.baseAddress!),
+                                                               count: plain.count, deallocator: .none))
+                    }
+                } catch let bad as WizardXZ.Failure {
+                    failure = Self.error("Unpacking \(WizardOSName.text) failed (\(bad)). Download it again.")
+                } catch { tarStopped = true }
+            }
             self.completeTar(error: failure)
         }
         return true
@@ -375,11 +401,13 @@ final class OSInstaller: NSObject {
     /// factory archive stores ~10.6 GiB of zeros as data, which without it took ~16 GB on the Mac instead of ~5.2 GB
     /// (try-wizard#231). The bytes read back the same, so the manifest hashes still match.
     static let tarArguments = ["-xJSf", "-", "-C"]
+    /// The same, for plain tar: the app already decoded the xz on every core (WizardXZ, try-wizard#339). Still `-S`.
+    static let plainTarArguments = ["-xSf", "-", "-C"]
 
-    private func startTar() throws {
+    private func startTar(plain: Bool) throws {
         let staging = try Self.freshStaging()
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        p.arguments = Self.tarArguments + [staging.path]
+        p.arguments = (plain ? Self.plainTarArguments : Self.tarArguments) + [staging.path]
         let input = Pipe(), err = Pipe()
         p.standardInput = input; p.standardOutput = FileHandle.nullDevice; p.standardError = err
         do { try p.run() } catch { try? FileManager.default.removeItem(at: staging); throw error }

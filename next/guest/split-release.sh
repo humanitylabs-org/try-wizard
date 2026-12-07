@@ -9,15 +9,29 @@
 #   - Refuses an archive whose rootfs.img would unpack dense (free space stored as data) or whose installBytes is the
 #     full disk size: the app shows installBytes as the space Wizard takes, and the Mac writes what the archive stores.
 #
+#   - Refuses an archive with xz blocks over 64 MiB of tar (try-wizard#339): the Mac app decodes the blocks on every
+#     core at once (WizardXZ); one big block (plain `xz`, no -T) would unpack on a single core again, several times
+#     slower than the download. build-image.sh writes 24 MiB blocks.
+#
 #   - MIN_APP_BUILD=<build> adds `minAppBuild`: the first Mac app build that accepts this disk (try-wizard#266: disks
 #     above 0.4.0 need build 354+). os-feed.py promote waits until the public app is at least that build.
 #
 #   split-release.sh <wizard-os-x.tar.xz> <out dir> [part MiB, default 240] [url prefix, default relative]
 set -euo pipefail
 OS=${1:?wizard-os tar.xz}; OUT=${2:?out dir}; MIB=${3:-240}; PREFIX=${4:-}
-# Voice = local Parakeet (TDT 0.6B v2, INT8): 661 MB model + about 40 MB of Python wheels to download; 0.63 GB model
-# + 0.12 GB wheels on disk. It runs on the Hermes image already on the box (no extra image).
-BACKGROUND_JSON=${BACKGROUND_JSON:-'[{"label":"voice","bytes":705000000,"installBytes":790000000}]'}
+# Voice = the WizardOS release's Transcriber app, left out of the disk by the factory and installed again after first
+# launch (try-wizard#339, wizard-apps fetch-voice): 616 MB speaches image (arm64) + 464 MB faster-whisper-small model to
+# download; 1.8 GB image + 0.93 GB model cache on disk.
+BACKGROUND_JSON=${BACKGROUND_JSON:-'[{"label":"voice","bytes":1080000000,"installBytes":2730000000}]'}
+# Blocks the Mac can decode in parallel: at most 64 MiB of tar in each.
+read -r BLOCKS RAW < <(xz --robot --list "$OS" | awk '$1 == "totals" { print $3, $5 }')
+[ -n "${BLOCKS:-}" ] && [ -n "${RAW:-}" ] || { echo "can't read the xz blocks of $OS" >&2; exit 1; }
+if [ $(( RAW / BLOCKS )) -gt $(( 64 * 1024 * 1024 )) ]; then
+  echo "$OS has $BLOCKS xz block(s) for $(( RAW / 1048576 )) MiB of tar: a Mac would unpack it on one core." >&2
+  echo "Compress it in blocks (build-image.sh: xz -T0 -6 --block-size=24MiB)." >&2
+  exit 1
+fi
+echo "xz blocks: $BLOCKS for $(( RAW / 1048576 )) MiB of tar"
 mkdir -p "$OUT"
 NAME=$(basename "$OS")
 VER=$(basename "$OS" .tar.xz | sed 's/^wizard-os-//')
