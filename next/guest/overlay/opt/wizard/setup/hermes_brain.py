@@ -4,6 +4,7 @@
 Commands (one JSON object per output line):
   apikey          stdin {"provider": "anthropic"|"openrouter", "key": "..."}
   codex           ChatGPT device login: prints {"status":"waiting","userCode":...}, then {"status":"signed-in",...}
+  claudetoken     stdin {"token"}: the same, for a sign-in the Mac app finished during the install (try-wizard#341).
   claude          stdin {"code", "state", "verifier"}: finish the Claude subscription sign-in (try-wizard#251) the
                   way the wizard-claude app's Claude Code `setup-token` does (one-year credential, user:inference), save
                   it as Hermes' ANTHROPIC_TOKEN and make Anthropic the agent's provider. The credential stays here.
@@ -127,7 +128,18 @@ def claude():
         "client_id": CLAUDE_CLIENT_ID, "code_verifier": verifier, "state": state, "expires_in": CLAUDE_YEAR_S,
     }).encode())
     credential = str(result.get("access_token") or "") if isinstance(result, dict) else ""
-    if not credential or any(ch.isspace() for ch in credential):
+    use_claude_sign_in(credential)
+
+
+def claudetoken():
+    """A Claude sign-in the Mac app already finished while WizardOS was still installing (try-wizard#341): Anthropic's
+    code would not wait for the unpack, so the Mac swapped it right away and hands over the credential here."""
+    body = json.loads(sys.stdin.read() or "{}")
+    use_claude_sign_in(str(body.get("token", "")).strip())
+
+
+def use_claude_sign_in(credential):
+    if not credential or any(ch.isspace() for ch in credential) or len(credential) > 4096:
         raise RuntimeError("Claude's sign-in finished without a usable sign-in. Sign in again.")
     from hermes_cli.config import save_env_value
     # Hermes reads ANTHROPIC_TOKEN first and treats it as a Claude subscription sign-in (Bearer + Claude Code identity).
@@ -241,7 +253,7 @@ def soul():
 
 if __name__ == "__main__":
     try:
-        {"apikey": apikey, "codex": codex, "claude": claude, "soul": soul, "codexmodels": codexmodels,
+        {"apikey": apikey, "codex": codex, "claude": claude, "claudetoken": claudetoken, "soul": soul, "codexmodels": codexmodels,
          "usemodel": usemodel, "usage": usage}[sys.argv[1]]()
     except Exception as error:  # surfaced to the onboarding page
         say({"error": str(error) or error.__class__.__name__})
