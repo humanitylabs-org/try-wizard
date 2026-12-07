@@ -64,6 +64,12 @@ if stored > install + (256 << 20):
                      "write it all; punch it into holes first (next/guest/punch-zero-holes.sh)")
 feed = {"version": ver, "sha256": whole, "bytes": os.path.getsize(src), "installBytes": manifest.get("installBytes"),
         "background": json.loads(background)}
+# What the disk carries (try-wizard#338: a disk is rebuilt every night, so its feed says from what), when known.
+release = (manifest.get("provision") or {}).get("wizardos_release")
+if release:
+    feed["wizardosRelease"] = release
+if manifest.get("sourceCommit"):
+    feed["sourceCommit"] = manifest["sourceCommit"]
 if min_app:
     assert min_app.isdigit() and int(min_app) > 0, "MIN_APP_BUILD must be a Mac app build number"
     feed["minAppBuild"] = int(min_app)
