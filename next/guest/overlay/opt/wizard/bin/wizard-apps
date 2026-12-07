@@ -23,6 +23,16 @@
       guest update) is not a new Wizard and gets nothing. Decided once, done once: an owner who uninstalls Messenger
       never gets it back. Retries (App Index or network not reachable yet) until installed.
       /var/lib/wizard/messenger.json says what was decided and where it stands.
+      Its container images, and those of the apps its install pulls in, are already on the disk (cache-messenger,
+      try-wizard#340), so the install only
+      makes this Mac's keys and starts the containers instead of downloading gigabytes of images after setup.
+  wizard-apps cache-messenger
+      Build time (the last factory step; also on its own): pull the container images of Messenger and of every app
+      its install pulls in on this box (Contacts, Calendar, Connected accounts, ...; the App Manager's own `uses`
+      rules) into the disk, without installing any of them (no keys, no data, no containers). Each release is the
+      one `wam install` would pick (release pin or App Store index record) and its images come from that release's
+      compose recipe. Fails when an image can't be pulled: a disk without them is the slow first Messenger start of
+      try-wizard#336/#340. /var/lib/wizard/messenger-images.json names the releases and their images.
   wizard-apps trust-hosts
       Every installed app with a host allow-list (WIZARD_TRUSTED_HOSTS: Calendar, Files, ChatGPT, Claude, Tinfoil and
       every builder-made app) gets the Wizard addresses and owner login a Store install would give it now, and an app
@@ -34,6 +44,7 @@
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -173,6 +184,9 @@ def factory(hermes_image: str | None) -> None:
     cli.write_registry(c, rt)
     say("prune", docker("image", "prune", "-af").stdout.strip().splitlines()[-1:])
     docker("builder", "prune", "-af")
+    # After the prune (it removes every image no container uses): Messenger's images ride in the disk, its install
+    # (keys, data, containers) still happens on each Mac at first launch (try-wizard#340).
+    cache_messenger_images(c)
     say("factory apps:", sorted(installed(c)))
 
 
@@ -349,6 +363,131 @@ def remember_fresh_app(c, app: str) -> None:
 
 
 WAM = Path.home() / ".local/bin/wam"
+MESSENGER_IMAGES = Path("/var/lib/wizard/messenger-images.json")
+
+
+IMAGE_REF = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._/:@-]+")
+
+
+def release_of(c, ref: str) -> dict:
+    """The release `wam install <ref>` would install, without installing it: the WizardOS release's pin when it pins
+    the app (release_pins), else the App Store's current release (index record -> exact release selection)."""
+    from wam import index, release_pins, store_selection
+    pin = release_pins.resolve(ref)
+    entry = index.resolve(c.index, (pin or {}).get("repo") or ref)
+    rel = {"id": entry.get("id") or ref, "repo": entry.get("repo") or ref, "uses": list(entry.get("uses") or []),
+           "compose": ((entry.get("manifest") or {}).get("runtime") or {}).get("compose") or "runtipi/docker-compose.yml"}
+    if pin:
+        return {**rel, "id": pin["id"], "repo": pin["repo"], "commit": pin["commit"], "image": pin.get("image")}
+    body = {"source": "standard", "repo": rel["repo"],
+            "commit": entry.get("commit") or (entry.get("install") or {}).get("commit") or "", "operation": "install"}
+    return {**rel, "commit": store_selection.resolve(c, rel["id"], body)["commit"], "image": None}
+
+
+def recipe_images(rel: dict, fetch=None) -> list[str]:
+    """The images a release's compose recipe runs (its pinned defaults; a release pin's image replaces the main
+    service's, as the App Manager does). (The App Manager's recommended.recipe_images refuses Docker Hub names like
+    `postgres:17-alpine`, which Messenger uses, so the recipe is read here.)"""
+    import yaml
+    path = rel["compose"]
+    if not re.fullmatch(r"[A-Za-z0-9_./-]+", path) or ".." in path.split("/") or path.startswith("/"):
+        raise RuntimeError(f"bad compose path {path!r}")
+    url = f"https://raw.githubusercontent.com/{rel['repo']}/{rel['commit']}/{path}"
+    if fetch is None:
+        def fetch(u):
+            with urllib.request.urlopen(u, timeout=60) as r:
+                return r.read()
+    services = (yaml.safe_load(fetch(url)) or {}).get("services") or {}
+    images = []
+    for svc in services.values():
+        svc = svc or {}
+        if svc.get("build"):
+            continue
+        # ${MESSENGER_IMAGE:-<pinned default>} -> the pinned default, as on a box without an owner override.
+        image = re.sub(r"\$\{[A-Z_][A-Z_0-9]*:-([^}]+)\}", r"\1", str(svc.get("image") or ""))
+        if rel.get("image") and (svc.get("x-runtipi") or {}).get("is_main"):
+            image = rel["image"]
+        if not image:
+            continue
+        if not IMAGE_REF.fullmatch(image):
+            raise RuntimeError(f"unpullable image {image!r} in {rel['repo']} {path}")
+        if image not in images:
+            images.append(image)
+    return images
+
+
+def install_plan(c, ref: str) -> list[dict]:
+    """Every app `wam install <ref>` installs on this box, dependencies first, by the App Manager's own rules
+    (cli.install): each `uses` entry that names a spot no installed app provides becomes the spot's default app; one
+    already installed is skipped, and so is a capability (installed only when the owner picks a provider). A
+    dependency that can't be resolved is left out, as the install leaves it out."""
+    from wam import slots
+    rt = c.runtipi()
+    have = set(cli.installed_ids(rt))
+    defaults = slots.load_defaults()
+    providers = slots.providers(cli.write_registry(c, rt))
+    plan, seen = [], set()
+
+    def walk(ref: str) -> None:
+        rel = release_of(c, ref)
+        if rel["id"] in seen:
+            return
+        seen.add(rel["id"])
+        for dep in rel["uses"]:
+            if dep in defaults:
+                if providers.get(dep):
+                    continue
+                dep = (defaults[dep] or {}).get("app") or dep
+            if dep in have or dep in seen or cli.capability_providers(c, dep) is not None:
+                continue
+            try:
+                walk(dep)
+            except Exception as e:  # noqa: BLE001 - as `wam install`: a dependency that can't be resolved is skipped
+                say("dependency", dep, "left out:", type(e).__name__, str(e)[:160])
+        if rel["id"] not in have:
+            plan.append(rel)
+
+    walk(ref)
+    return plan
+
+
+def have_image(image: str) -> bool:
+    return docker("image", "inspect", image).returncode == 0
+
+
+def cache_messenger_images(c, attempts: int = 3, fetch=None) -> dict:
+    """Build time: the container images of Messenger and of every app its install pulls in (Contacts, Calendar, ...)
+    into the disk (try-wizard#340), never the apps themselves: their keys and data are made by the install on each
+    Mac (fetch-messenger), so two Macs never share them."""
+    plan = install_plan(c, MESSENGER_REPO)
+    apps, images = [], []
+    for rel in plan:
+        found = recipe_images(rel, fetch)
+        apps.append({"id": rel["id"], "repo": rel["repo"], "commit": rel["commit"], "images": found})
+        images += [i for i in found if i not in images]
+    if not any(a["id"] == MESSENGER for a in apps) or not images:
+        raise SystemExit(f"no Messenger release to cache: {[a['id'] for a in apps]}")
+    for image in images:
+        for attempt in range(attempts):
+            if have_image(image):
+                break
+            r = docker("pull", "-q", image)
+            if r.returncode == 0:
+                break
+            say("pull", image, "failed:", (r.stderr or r.stdout).strip()[-200:])
+            time.sleep(10 * (attempt + 1))
+        if not have_image(image):
+            raise SystemExit(f"Messenger image {image} could not be pulled into the disk")
+    doc = {"app": MESSENGER, "repo": MESSENGER_REPO, "apps": apps, "images": images, "cached": int(time.time())}
+    write_json(MESSENGER_IMAGES, doc)
+    say("messenger images in the disk:", len(images), "for", ", ".join(f"{a['id']}@{a['commit'][:8]}" for a in apps))
+    return doc
+
+
+def images_on_disk() -> str:
+    """'<on this disk>/<cached at build>' for the Messenger images the factory put in the disk; '' when it put none."""
+    images = read_json(MESSENGER_IMAGES).get("images") or []
+    return f"{sum(have_image(i) for i in images)}/{len(images)}" if images else ""
 
 
 def wam_install(ref: str) -> None:
@@ -370,7 +509,8 @@ def fetch_messenger(max_delay: int = 600) -> dict:
             c = cli.Config()
             if MESSENGER not in installed(c):
                 say("installing", MESSENGER, "from", MESSENGER_REPO)
-                write_json(MESSENGER_STATUS, {**doc, "detail": "installing", "updated": int(time.time())})
+                write_json(MESSENGER_STATUS, {**doc, "detail": "installing", "images_on_disk": images_on_disk(),
+                                              "updated": int(time.time())})
                 wam_install(MESSENGER_REPO)
             if MESSENGER not in installed(c):
                 raise RuntimeError("Messenger is not listed as installed after its install")
@@ -471,6 +611,8 @@ if __name__ == "__main__":
         fetch_voice()
     elif args[:1] == ["fetch-messenger"]:
         fetch_messenger()
+    elif args[:1] == ["cache-messenger"]:
+        cache_messenger_images(cli.Config())
     elif args[:1] == ["trust-hosts"]:
         trust_hosts()
     else:

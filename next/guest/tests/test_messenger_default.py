@@ -45,6 +45,7 @@ class Box:
         with patch.dict(sys.modules, mods), patch.object(wam, 'fresh_apps', self.fresh, create=True), \
                 patch.object(apps, 'MESSENGER_STATUS', self.td / 'messenger.json'), \
                 patch.object(apps, 'SETUP_STATE', self.td / 'setup.json'), \
+                patch.object(apps, 'MESSENGER_IMAGES', self.td / 'messenger-images.json'), \
                 patch.object(cli, 'Config', return_value=config, create=True), \
                 patch.object(apps, 'wam_install', side_effect=self.install), \
                 patch.object(apps, 'installed', side_effect=lambda c: set(self.have)), \
@@ -109,6 +110,143 @@ class WamInstall(unittest.TestCase):
         bad = types.SimpleNamespace(returncode=1, stdout='', stderr='index unreachable')
         with patch.object(apps.subprocess, 'run', return_value=bad), self.assertRaisesRegex(RuntimeError, 'index unreachable'):
             apps.wam_install('humanitylabs-org/wizard-messenger')
+
+
+def compose(*services):
+    """A compose recipe; each service is (name, image) or (name, image, is_main)."""
+    out = {'services': {}}
+    for name, image, *main in services:
+        out['services'][name] = {'image': image, **({'x-runtipi': {'is_main': True}} if main else {})}
+    return json.dumps(out).encode()   # JSON is YAML
+
+
+MSG = 'ghcr.io/humanitylabs-org/wizard-messenger:sha-1@sha256:aa'
+# What the App Store and the WizardOS release say (shapes of the real index records and release pins).
+INDEX = {
+    'humanitylabs-org/wizard-messenger': {'id': 'messenger', 'uses': ['contacts', 'tinfoil-api-key', 'notifications']},
+    'contacts': {'id': 'contacts', 'repo': 'humanitylabs-org/contacts', 'uses': ['wizard-calendar']},
+    'wizard-calendar': {'id': 'wizard-calendar', 'repo': 'humanitylabs-org/wizard-calendar',
+                        'uses': ['connected-accounts']},
+    'humanitylabs-org/wizard-calendar': {'id': 'wizard-calendar', 'uses': ['connected-accounts']},
+    'notifications': {'id': 'notifications', 'repo': 'humanitylabs-org/notifications', 'uses': []},
+}
+RECIPES = {
+    'humanitylabs-org/wizard-messenger': compose(('messenger', '${MESSENGER_IMAGE:-%s}' % MSG),
+                                                 ('unified-init', '${MESSENGER_IMAGE:-%s}' % MSG),
+                                                 ('postgres', 'postgres:17-alpine@sha256:bb'),
+                                                 ('matrix', 'ghcr.io/element-hq/synapse:v1.166.0@sha256:cc')),
+    'humanitylabs-org/contacts': compose(('contacts', 'ghcr.io/humanitylabs-org/contacts:1@sha256:dd')),
+    'humanitylabs-org/wizard-calendar': compose(('calendar', 'ghcr.io/humanitylabs-org/wizard-calendar:old', True),
+                                                ('radicale', 'tomsquest/docker-radicale:3@sha256:ee')),
+    'humanitylabs-org/notifications': compose(('notifications', 'ghcr.io/humanitylabs-org/notifications:1')),
+}
+
+
+class Docker:
+    """Stand-in for the build VM's Docker: `image inspect` and `pull` on a set of local images."""
+    def __init__(self, have=(), fail=None):
+        self.have, self.fail, self.calls = set(have), dict(fail or {}), []
+
+    def __call__(self, *args, check=False):
+        self.calls.append(args)
+        image = args[-1]
+        if args[:2] == ('image', 'inspect'):
+            return types.SimpleNamespace(returncode=0 if image in self.have else 1, stdout='', stderr='')
+        if args[0] == 'pull':
+            if self.fail.get(image):
+                self.fail[image] -= 1
+                return types.SimpleNamespace(returncode=1, stdout='', stderr='toomanyrequests')
+            self.have.add(image)
+            return types.SimpleNamespace(returncode=0, stdout=image, stderr='')
+        raise AssertionError(args)
+
+
+class MessengerImagesInTheDisk(unittest.TestCase):
+    """try-wizard#340: the disk carries the images of Messenger and of the apps its install pulls in; none of those
+    apps is installed (their keys are made on each Mac)."""
+    def run_cache(self, td, docker, installed=('hermes-agent', 'wizard-files'), providers=None):
+        fetched = []
+        def resolve(base, ref):
+            rec = dict(INDEX[ref])
+            rec.setdefault('repo', ref)
+            return {**rec, 'install': {'commit': 'c' * 40}, 'manifest': {'runtime': {'compose': 'runtipi/docker-compose.yml'}}}
+        index = types.SimpleNamespace(resolve=resolve)
+        selection = types.SimpleNamespace(resolve=lambda c, app, body: {**body})
+        # The WizardOS release pins Calendar (commit and image), as release-pins.json does for its default apps.
+        pins = types.SimpleNamespace(resolve=lambda ref: {
+            'id': 'wizard-calendar', 'repo': 'humanitylabs-org/wizard-calendar', 'commit': 'p' * 40,
+            'image': 'ghcr.io/humanitylabs-org/wizard-calendar:pinned@sha256:ff'} if ref == 'wizard-calendar' else None)
+        slots = types.SimpleNamespace(
+            load_defaults=lambda: {'notifications': {'app': 'notifications'}, 'agent': {'app': 'hermes-agent'}},
+            providers=lambda reg: dict(providers or {}))
+        rt = object()
+        mods = {'wam': wam, 'wam.cli': cli, 'wam.index': index, 'wam.store_selection': selection,
+                'wam.release_pins': pins, 'wam.slots': slots}
+        c = types.SimpleNamespace(index='https://apps.example', runtipi=lambda: rt)
+        # 'tinfoil-api-key' is a capability (provided by apps the owner picks): never installed as a dependency.
+        caps = lambda c, name: ['wizard-tinfoil'] if name == 'tinfoil-api-key' else None
+        def fetch(url):
+            fetched.append(url)
+            repo = url.split('githubusercontent.com/')[1].rsplit('/', 3)[0]
+            return RECIPES[repo]
+        with patch.dict(sys.modules, mods), patch.object(wam, 'index', index, create=True), \
+                patch.object(wam, 'store_selection', selection, create=True), \
+                patch.object(wam, 'release_pins', pins, create=True), patch.object(wam, 'slots', slots, create=True), \
+                patch.object(cli, 'installed_ids', lambda r: list(installed), create=True), \
+                patch.object(cli, 'write_registry', lambda c, r: {}, create=True), \
+                patch.object(cli, 'capability_providers', caps, create=True), \
+                patch.object(apps, 'MESSENGER_IMAGES', Path(td) / 'messenger-images.json'), \
+                patch.object(apps, 'docker', docker), patch.object(apps.time, 'sleep'), patch.object(apps, 'say'):
+            return apps.cache_messenger_images(c, fetch=fetch), fetched
+
+    def test_caches_messenger_and_the_apps_its_install_pulls_in(self):
+        with tempfile.TemporaryDirectory() as td:
+            docker = Docker(have={'postgres:17-alpine@sha256:bb'})
+            doc, fetched = self.run_cache(td, docker)
+            # Dependencies first, as `wam install` installs them; the capability is skipped.
+            self.assertEqual([a['id'] for a in doc['apps']], ['wizard-calendar', 'contacts', 'notifications', 'messenger'])
+            # A release pin's commit and image win over the index (what the App Manager installs).
+            self.assertIn('https://raw.githubusercontent.com/humanitylabs-org/wizard-calendar/' + 'p' * 40
+                          + '/runtipi/docker-compose.yml', fetched)
+            want = {MSG, 'postgres:17-alpine@sha256:bb', 'ghcr.io/element-hq/synapse:v1.166.0@sha256:cc',
+                    'ghcr.io/humanitylabs-org/contacts:1@sha256:dd', 'ghcr.io/humanitylabs-org/wizard-calendar:pinned@sha256:ff',
+                    'tomsquest/docker-radicale:3@sha256:ee', 'ghcr.io/humanitylabs-org/notifications:1'}
+            self.assertEqual(set(doc['images']), want)   # Docker Hub names too, ${VAR:-default} resolved, each once
+            self.assertEqual(len(doc['images']), len(want))
+            self.assertEqual(docker.have, want)
+            pulls = [a[-1] for a in docker.calls if a[0] == 'pull']
+            self.assertEqual(sorted(pulls), sorted(want - {'postgres:17-alpine@sha256:bb'}))
+            saved = json.loads((Path(td) / 'messenger-images.json').read_text())
+            self.assertEqual(saved['images'], doc['images'])
+            # Never an install: no wam, no compose, no container (keys stay per Mac).
+            self.assertFalse([a for a in docker.calls if a[0] not in ('pull', 'image')])
+
+    def test_apps_already_on_the_disk_or_spots_already_filled_are_not_cached(self):
+        with tempfile.TemporaryDirectory() as td:
+            doc, _ = self.run_cache(td, Docker(), installed=('contacts',), providers={'notifications': ['other-app']})
+            self.assertEqual([a['id'] for a in doc['apps']], ['messenger'])
+
+    def test_retries_a_failed_pull_then_fails_the_build(self):
+        with tempfile.TemporaryDirectory() as td:
+            flaky = 'ghcr.io/element-hq/synapse:v1.166.0@sha256:cc'
+            doc, _ = self.run_cache(td, Docker(fail={flaky: 1}))   # one failed pull, then it works
+            self.assertIn(flaky, doc['images'])
+            with self.assertRaisesRegex(SystemExit, 'could not be pulled into the disk'):
+                self.run_cache(td, Docker(fail={flaky: 99}))
+
+    def test_images_on_disk_counts_what_the_factory_left(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'messenger-images.json'
+            p.write_text(json.dumps({'images': ['a/b:1', 'c/d:2']}))
+            with patch.object(apps, 'MESSENGER_IMAGES', p), patch.object(apps, 'docker', Docker(have={'a/b:1'})):
+                self.assertEqual(apps.images_on_disk(), '1/2')
+            with patch.object(apps, 'MESSENGER_IMAGES', Path(td) / 'none.json'):
+                self.assertEqual(apps.images_on_disk(), '')
+
+    def test_factory_caches_them_after_its_prune(self):
+        text = (ROOT / 'overlay/opt/wizard/bin/wizard-apps').read_text()
+        body = text[text.index('def factory('):text.index('def engine_container(')]
+        self.assertLess(body.index('"image", "prune", "-af"'), body.index('cache_messenger_images(c)'))
 
 
 class FactoryAndImage(unittest.TestCase):
