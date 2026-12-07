@@ -15,6 +15,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / '.github/workflows/release.yml'
 PIN = re.compile(r'^[\w.-]+/[\w.-]+@[0-9a-f]{40}(\s+#.*)?$')
+# Sprint mode (Miguel, 7 Dec; try-wizard#351, #355): two Run workflow ticks, both off by default. Only these exact
+# escape hatches are allowed; every default run keeps hosted macos-15, the launch tests and the upgrade test.
+THALES_RUNNER = '''${{ inputs.on_thales && fromJSON('["self-hosted","macOS","ARM64","thales"]') || 'macos-15' }}'''
+SKIP_UPGRADE_CLAUSE = "(inputs.skip_upgrade_test && needs.upgrade-test.result == 'skipped')"
+SKIP_LAUNCH_CLAUSE = "(inputs.on_thales && needs.launch-test.result == 'skipped')"
+
+
+def sprint_input(name):
+    """The workflow_dispatch input block for a sprint-mode tick; it must be a boolean that defaults to false."""
+    on = WORKFLOW.read_text().split('\njobs:\n', 1)[0]
+    m = re.search(r'(?m)^      %s:\n((?:        .*\n)+)' % re.escape(name), on)
+    assert m, name + ' input missing'
+    return m.group(1)
 
 
 def jobs():
@@ -50,9 +63,20 @@ class ReleaseWorkflow(unittest.TestCase):
 
     def test_github_hosted_runners_only(self):
         text = WORKFLOW.read_text()
-        self.assertNotIn('self-hosted', text)
-        for runner in re.findall(r'runs-on:\s*(.+)', text):
-            self.assertIn(runner.strip(), ('macos-15', 'ubuntu-latest', '${{ matrix.os }}'))
+        # Sprint mode only: build and sign may move to the self-hosted Mac when on_thales is ticked (off by default,
+        # falling back to hosted macos-15). Nothing else may name a self-hosted runner.
+        block = sprint_input('on_thales')
+        self.assertIn('type: boolean', block)
+        self.assertIn('default: false', block)
+        self.assertNotIn('self-hosted', text.replace(THALES_RUNNER, '').replace(block, ''))
+        for name, body in jobs().items():
+            for runner in re.findall(r'runs-on:\s*(.+)', body):
+                if name in ('build', 'sign'):
+                    self.assertEqual(runner.strip(), THALES_RUNNER, name)
+                else:
+                    self.assertIn(runner.strip(), ('macos-15', 'ubuntu-latest', '${{ matrix.os }}'), name)
+        for name in ('upgrade-test', 'publish', 'tag'):
+            self.assertNotIn('on_thales', jobs()[name].split('steps:', 1)[0].replace(SKIP_LAUNCH_CLAUSE, ''), name)
         # The launch test's matrix (try-wizard#250) is GitHub-hosted Apple silicon images only.
         self.assertIn('os: [macos-15, xcode-27]', jobs()['launch-test'])
 
@@ -119,8 +143,13 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('needs: [build, sign, upgrade-test, launch-test]', publish)
         condition = publish.split('if: >-', 1)[1].split('runs-on:', 1)[0]
         self.assertIn("needs.upgrade-test.result == 'success'", condition)
-        # No way around it: a skipped upgrade test never lets publish run.
-        self.assertNotIn("'skipped'", condition)
+        # A skipped upgrade test lets publish run only with the sprint-mode skip_upgrade_test tick (off by default),
+        # and a skipped launch test only with on_thales; no other way around either.
+        self.assertIn(SKIP_UPGRADE_CLAUSE, condition)
+        self.assertIn(SKIP_LAUNCH_CLAUSE, condition)
+        self.assertNotIn("'skipped'", condition.replace(SKIP_UPGRADE_CLAUSE, '').replace(SKIP_LAUNCH_CLAUSE, ''))
+        self.assertIn('default: false', sprint_input('skip_upgrade_test'))
+        self.assertIn('default: false', sprint_input('on_thales'))
         self.assertIn("needs.sign.result == 'success'", condition)
         self.assertIn("needs.sign.outputs.signed == 'true'", condition)
         self.assertNotIn('always()', condition)
@@ -133,6 +162,8 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs.launch-test.result == 'success'", condition)
         test = jobs()['launch-test']
         self.assertIn('needs: build', test)
+        # Skipped only by the sprint-mode on_thales tick (off by default); every default run is launch-tested.
+        self.assertIn("!cancelled() && !inputs.on_thales && (needs.build.result == 'success'", test)
         # Apple silicon, and (try-wizard#250) also the newest macOS image GitHub offers: xcode-27 runs macOS 27.
         self.assertIn('runs-on: ${{ matrix.os }}', test)
         self.assertIn('os: [macos-15, xcode-27]', test)
@@ -251,10 +282,18 @@ class ReleaseWorkflow(unittest.TestCase):
         """try-wizard#129 switch-default: no repo variable or Run workflow tick turns the upgrade test off."""
         text = WORKFLOW.read_text()
         self.assertNotIn('WOS_MAC_UPGRADE_TEST', text)
-        self.assertNotIn('upgrade_test', text)
         self.assertNotIn('UPGRADE_TEST', text)
+        # The one exception is the sprint-mode skip_upgrade_test tick (Miguel, 7 Dec): off by default, so a push to
+        # main and a default Run workflow still run the upgrade test.
+        block = sprint_input('skip_upgrade_test')
+        self.assertIn('type: boolean', block)
+        self.assertIn('default: false', block)
+        skip_line = '[[ "${{ inputs.skip_upgrade_test }}" == true ]] && upgrade=no'
+        stripped = text.replace('      skip_upgrade_test:\n', '').replace(skip_line, '').replace(SKIP_UPGRADE_CLAUSE, '')
+        self.assertNotIn('upgrade_test', stripped)
         build = jobs()['build']
         self.assertIn('[[ "$mode" != check ]] && upgrade=yes', build)
+        self.assertLess(build.index('&& upgrade=yes'), build.index(skip_line))
         # Every upgrade step in build and sign runs only where something is signed (not on pull requests).
         for job in ('build', 'sign'):
             body = jobs()[job]
