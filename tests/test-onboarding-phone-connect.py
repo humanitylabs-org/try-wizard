@@ -29,11 +29,11 @@ class OnboardingPhoneConnectTests(unittest.TestCase):
 
     def test_onboarding_loads_the_component_and_keeps_no_phone_ui_of_its_own(self) -> None:
         page = (STATIC / "index.html").read_text()
-        self.assertIn('<script src="static/vendor/qrcode.js"></script>', page)
-        self.assertIn('<script src="static/vendor/phone-connect.js"></script>', page)
-        self.assertIn('<link rel="stylesheet" href="static/vendor/phone-connect.css">', page)
+        self.assertIn('<script src="/static/vendor/qrcode.js"></script>', page)
+        self.assertIn('<script src="/static/vendor/phone-connect.js"></script>', page)
+        self.assertIn('<link rel="stylesheet" href="/static/vendor/phone-connect.css">', page)
         # The component's buttons and cards are the kit's shared controls; without them they render unstyled.
-        self.assertIn('<link rel="stylesheet" href="static/vendor/controls.css">', page)
+        self.assertIn('<link rel="stylesheet" href="/static/vendor/controls.css">', page)
         self.assertLess(page.index("vendor/controls.css"), page.index("vendor/phone-connect.css"))
         self.assertIn("--wz-surface:", page, "onboarding maps every token the controls read")
         self.assertLess(page.index("vendor/qrcode.js"), page.index("vendor/phone-connect.js"))

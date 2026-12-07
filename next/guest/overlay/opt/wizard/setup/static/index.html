@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Wizard</title>
-<link rel="icon" type="image/png" href="static/wizard-icon-32.png">
+<link rel="icon" type="image/png" href="/static/wizard-icon-32.png">
 <style>
   :root {
     --bg: #0b0b12; --panel: #14131f; --line: #26243a; --text: #ece9fb; --dim: #9a96b5;
@@ -180,13 +180,13 @@
     text-decoration: underline; text-underline-offset: 3px; }
   .wait .spinner { border-color: #9a96b555; border-top-color: var(--accent2); margin: 0; }
 </style>
-<link rel="stylesheet" href="static/vendor/controls.css">
-<link rel="stylesheet" href="static/vendor/phone-connect.css">
+<link rel="stylesheet" href="/static/vendor/controls.css">
+<link rel="stylesheet" href="/static/vendor/phone-connect.css">
 </head>
 <body>
 <main class="card">
   <div class="top">
-    <img class="logo" src="static/wizard-mark-white.png" alt="Wizard" width="40" height="48">
+    <img class="logo" src="/static/wizard-mark-white.png" alt="Wizard" width="40" height="48">
     <div class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i></div>
   </div>
   <!-- try-wizard#341: shown only while the Mac app still installs WizardOS and answers this page itself. -->
@@ -327,8 +327,8 @@
   </section>
 </main>
 
-<script src="static/vendor/qrcode.js"></script>
-<script src="static/vendor/phone-connect.js"></script>
+<script src="/static/vendor/qrcode.js"></script>
+<script src="/static/vendor/phone-connect.js"></script>
 <script>
 const $ = (s) => document.querySelector(s)
 const $$ = (s) => [...document.querySelectorAll(s)]
@@ -351,34 +351,19 @@ window.wizardInstall = (fraction, line) => {
   if (line) $('#installText').textContent = line
 }
 
-// One onboarding on two devices (try-wizard#342): the owner's phone opens this same page on the Wizard's private
-// address under /wizard-setup/ (the Mac at the root), so every call goes under the path the page was opened at.
-const BASE = location.pathname.startsWith('/wizard-setup/') ? '/wizard-setup' : ''
-// This page, so the step the other device moves to can be told from the one this page moved to.
-const ME = (() => { try { return sessionStorage.getItem('wizardSetupPage') || (sessionStorage.setItem('wizardSetupPage', Math.random().toString(36).slice(2)), sessionStorage.getItem('wizardSetupPage')) } catch { return Math.random().toString(36).slice(2) } })() || 'page'
-
 async function api(path, opts = {}) {
-  const res = await fetch(BASE + path, { headers: { 'Content-Type': 'application/json' }, ...opts })
+  const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) { const error = new Error(data.error || `Your Wizard could not do that (error ${res.status}). Try again.`); error.status = res.status; error.data = data; throw error }
   return data
 }
 
-let current = null         // the step this page shows
-let followedAt = 0         // the newest step move (stepAt) this page has shown
-function show(step, opts = {}) {
-  // On the phone the phone step is already done (it is this phone): it opens at the next one.
-  if (opts.here && viaPhone && step === 4) step = 5
-  current = step
+function show(step) {
   $$('section').forEach((s) => s.classList.toggle('hidden', s.dataset.step !== String(step)))
   // The Bring step sits between Waking (3) and Phone (4), only with its switch on: one more dot then.
   const lit = step === 'bring' ? 4 : bringOn && step >= 4 ? step + 1 : step
   $$('.dot').forEach((d, i) => d.classList.toggle('on', i < lit))
-  // Say where the owner is, so the other device follows (try-wizard#342). A step this page only followed is not news.
-  if (!opts.follow && !preboot) api('/api/step', { method: 'POST', body: JSON.stringify({ step: String(step), by: ME }) }).then((s) => { followedAt = Math.max(followedAt, s.stepAt || 0) }).catch(() => {})
-  // Following the other device to Waking: that device runs the check; this one shows it and its answer.
-  if (step === 3 && opts.follow) wakingElsewhere()
-  else if (step === 3) verify()
+  if (step === 3) verify()
   if (step === 'bring') bringEnter(); else bringLeave()
   if (step === 4) phoneEnter(); else phoneLeave()
 }
@@ -401,8 +386,8 @@ $('#portraitFile').addEventListener('change', async (e) => {
       // The Mac app keeps the picture until WizardOS is ready (sent as text: a file body may not reach it).
       const b64 = await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1] || ''); r.onerror = no; r.readAsDataURL(file) })
       await api('/api/portrait', { method: 'POST', body: JSON.stringify({ base64: b64 }) })
-    } else await fetch(BASE + '/api/portrait', { method: 'POST', body: file }).then(async (r) => { if (!r.ok) throw new Error((await r.json()).error) })
-    $('#portrait').innerHTML = `<img src="${BASE}/api/portrait?t=${Date.now()}" alt="">`
+    } else await fetch('/api/portrait', { method: 'POST', body: file }).then(async (r) => { if (!r.ok) throw new Error((await r.json()).error) })
+    $('#portrait').innerHTML = `<img src="/api/portrait?t=${Date.now()}" alt="">`
   } catch (err) { $('#err1').textContent = err.message }
 })
 $('#next1').addEventListener('click', async () => {
@@ -702,24 +687,6 @@ async function verify() {
   }
 }
 $('#next3').addEventListener('click', () => { if (!$('#next3').onclick) show(afterWake()) })
-// Waking, while the other device runs the check (try-wizard#342): its answer shows here once the Wizard has it.
-let wakingAway = false
-function wakingElsewhere() {
-  wakingAway = true
-  $('#orb3').className = 'orb busy'; $('#reply').classList.add('hidden'); $('#err3').textContent = ''
-  $('#why3').classList.add('hidden'); $('#back3').classList.remove('hidden')
-  $('#h3').textContent = `Waking ${state.name || 'your Wizard'}…`; $('#l3').textContent = 'Checking on your other device that its brain answers.'
-  $('#next3').textContent = 'Continue'; $('#next3').onclick = null; $('#next3').disabled = true
-  if (state.verified) wokeElsewhere()
-}
-function wokeElsewhere() {
-  wakingAway = false
-  $('#orb3').className = 'orb ok'
-  $('#h3').textContent = `${state.name || 'Your Wizard'} is awake`
-  $('#l3').textContent = 'Its first words:'
-  $('#reply').textContent = state.verifyReply || ''; $('#reply').classList.toggle('hidden', !state.verifyReply)
-  $('#next3').disabled = false
-}
 
 // While WizardOS still installs (try-wizard#341): the answers are kept; the Mac app opens the real wake-up check
 // as soon as WizardOS is ready. The brain can still be changed meanwhile.
@@ -974,7 +941,6 @@ $('#bringSkip').addEventListener('click', async () => {
 // 4. Phone: the shared phone-connect component (vendor/phone-connect.js, a copy of wizard-ux web/core/phone-connect.js,
 // the same one Settings › Phones & devices and the Setup app show). The Agent Service's phone setup is relayed by
 // /api/phone*; Tailscale pages open in the Mac's browser through /api/phone/open.
-let phoneMovedOn = false
 const phoneApi = async (action) => {
   const path = { status: '/api/phone', start: '/api/phone/start' }[action]
   if (!path) return { kind: 'missing' }
@@ -996,8 +962,6 @@ const phone = WizPhoneConnect.create({
     const done = pc.view?.step === 'phone_seen', next = $('#nextPhone'), apps = pc.raw?.apps || {}
     next.textContent = done ? 'Continue' : 'Skip for now'
     next.className = done ? 'primary' : 'ghost'
-    // The phone opened this Wizard: the Mac moves on by itself (try-wizard#342), once; Back here still stays.
-    if (done && current === 4 && !phoneMovedOn) { phoneMovedOn = true; setTimeout(() => { if (current === 4) show(5) }, 1500) }
     $('#appIos').disabled = !apps.ios
     $('#appIosNote').textContent = apps.ios ? 'App Store' : 'Coming soon'
     showApk(pc.raw?.android_app)
@@ -1057,63 +1021,23 @@ $$('[data-back]').forEach((b) => b.addEventListener('click', () => {
   pf = state.privateFirst || { on: false }
   applyPrivateFirst()
   if (state.name) { $('#name').value = state.name; $('#next1').disabled = false; setName(state.name) }
-  if (state.hasPortrait) $('#portrait').innerHTML = `<img src="${BASE}/api/portrait" alt="">`
+  if (state.hasPortrait) $('#portrait').innerHTML = '<img src="/api/portrait" alt="">'
   bringOn = state.bringOffered === true
   if (bringOn) $('.dots').append(Object.assign(document.createElement('i'), { className: 'dot' }))   // six steps
   preboot = state.preboot === true
   if (preboot) window.wizardInstall(state.install?.fraction, state.install?.line)
-  // One onboarding on two devices (try-wizard#342): open at the step the owner is on, on whichever device moved it
-  // there, as far as the answers on the Wizard allow. The phone has opened this page, so its own step is done.
-  viaPhone = state.viaPhone === true
-  followedAt = state.stepAt || 0
-  startedDone = state.done === true
   // Answers given while WizardOS installed: ChatGPT signs in now, or a brain WizardOS refused is asked again, with why.
   const asked = new URLSearchParams(location.search)
   const pick = asked.get('brain')
   if (!preboot && state.name && !state.brain && ['claude', 'chatgpt', 'apikey', 'private'].includes(pick)) {
-    show(2, { here: true })
+    show(2)
     const choice = $(`.choice[data-kind="${pick}"]`)
     if (choice && !choice.closest('.brainopt')?.classList.contains('hidden')) choice.click()
     if (asked.get('setup_error')) $('#err2').textContent = asked.get('setup_error')
-    if (!preboot) setInterval(follow, FOLLOW_MS)
     return
   }
-  const shared = state.step === 'bring' ? 'bring' : Number(state.step)
-  if (!preboot && state.step && reachable(shared)) show(shared, { here: true })
-  else show(state.brain && state.verified ? afterWake() : state.brain ? 3 : state.name ? 2 : 1, { here: true })
-  // While WizardOS installs the Mac app answers this page (no Wizard yet, no phone): nothing to follow.
-  if (!preboot) setInterval(follow, FOLLOW_MS)
+  show(state.brain && state.verified ? afterWake() : state.brain ? 3 : state.name ? 2 : 1)
 })()
-
-// Follow the other device (try-wizard#342): every FOLLOW_MS this page reads the Wizard's setup and goes to the step the
-// other device moved to; once setup is done (on either device) it lands in the first chat.
-const FOLLOW_MS = 2000
-let viaPhone = false, startedDone = false, following = false
-function reachable(step) {
-  if (step === 'bring' || step === 4 || step === 5) return !!(state.brain && state.verified)
-  if (step === 3) return !!state.brain
-  if (step === 2) return !!state.name
-  return step === 1
-}
-async function follow() {
-  if (following || document.hidden) return
-  following = true
-  try {
-    const s = await api('/api/state')
-    if (s.done && !startedDone && s.target) { location.replace(s.target); return }
-    if (s.name && s.name !== state.name) { setName(s.name); if (document.activeElement !== $('#name')) $('#name').value = s.name }
-    state = { ...state, ...s }
-    if (current === 3 && wakingAway && s.verified) wokeElsewhere()
-    const step = s.step === 'bring' ? 'bring' : Number(s.step)
-    if (s.step && s.stepBy !== ME && (s.stepAt || 0) > followedAt) {
-      followedAt = s.stepAt
-      if (String(step) !== String(current) && reachable(step)) {
-        if (viaPhone && step === 4) show(5)          // this phone is the device the phone step waits for
-        else show(step, { follow: true })
-      }
-    }
-  } catch {} finally { following = false }
-}
 </script>
 </body>
 </html>
