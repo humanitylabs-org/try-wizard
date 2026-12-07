@@ -251,6 +251,9 @@
       }
       if (!v) return S.status === 'neterr' ? note('Can’t check right now.') + `<div class="pc-act">${btn('retry', 'Try again', 'secondary')}</div>` : spin('Checking…');
       // The last answer is too old to show as current (e.g. "connected" on a device that was just removed).
+      if (lost() && o.brief) return `<div class="pc-banner" role="status">Can’t reach your Wizard right now.</div>`
+        + `<div class="pc-act">${btn('retry', 'Try again', 'secondary')}</div>`
+        + more(note('So this can’t show whether a device is connected. On a device, check that Tailscale is on and signed in to the same account as your Wizard, and that the computer running your Wizard is on.'));
       if (lost()) return `<div class="pc-banner" role="status">Can’t reach your Wizard from this device right now.</div>`
         + note('So this can’t show whether a device is connected. On a device, check that Tailscale is on and signed in to the same account as your Wizard, and that the computer running your Wizard is on.')
         + `<div class="pc-act">${btn('retry', 'Try again', 'secondary')}</div>`;
