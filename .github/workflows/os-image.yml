@@ -231,7 +231,8 @@ jobs:
   promote:
     name: Promote the tester disk to os/ (mac-publish)
     needs: read
-    if: needs.read.outputs.public_build != ''
+    # !cancelled(): on a train-only run build and publish are skipped, and without it GitHub skips this job too.
+    if: "!cancelled() && needs.read.result == 'success' && needs.read.outputs.public_build != ''"
     runs-on: ubuntu-latest
     environment: mac-publish
     timeout-minutes: 60
