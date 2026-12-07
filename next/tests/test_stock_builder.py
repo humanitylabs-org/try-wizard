@@ -53,6 +53,7 @@ class StockBuilderFactory(unittest.TestCase):
                     return types.SimpleNamespace(returncode=0, stdout=image or '', stderr='')
                 with patch.object(mod, 'docker', docker), patch.object(mod.subprocess, 'run'), \
                      patch.object(mod, 'shared_vm_terminal', lambda *a: events.append('ssh')), \
+                     patch.object(mod, 'cache_messenger_images', lambda c: events.append('messenger-images')), \
                      patch.object(mod, 'say'):
                     if fail:
                         with self.assertRaisesRegex(SystemExit, 'stock builder provisioning failed'):
