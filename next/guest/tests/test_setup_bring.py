@@ -359,6 +359,13 @@ class BringPage(unittest.TestCase):
         self.assertIn("bring.queue = (b.pack?.ready || [])", self.html)
         self.assertIn("imp.startScan({ path: f.path }, f.kind)", self.html)
 
+    def test_two_sources_open_one_after_another(self):
+        # Tester, #316: with Hermes and Claude Code both ticked, Claude Code's preview replaced Hermes's within a
+        # third of a second. The next source waits until this one came in (done) or the owner went back (home).
+        self.assertIn("if (bring.current) {", self.html)
+        self.assertIn("if (view === 'done') { bring.doneAt = bring.doneAt || Date.now(); if (Date.now() - bring.doneAt < 1500) return }", self.html)
+        self.assertIn("else if (view !== 'home') { bring.doneAt = 0; return }", self.html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -705,7 +705,7 @@ let bringOn = false
 // After Waking: this step until it was done or skipped, then the phone.
 const afterWake = () => (bringOn && !state.bring ? 'bring' : 4)
 const BRING_MARK = { hermes: '/wizard-os-home/brand/apps/hermes.svg', 'claude-code': '/wizard-os-home/brand/apps/claude.svg' }
-let bring = { found: [], ticked: new Set(), phase: 'intro', timer: null, seen: false, queue: [], started: new Set(), more: false, openAt: null, misses: 0 }
+let bring = { found: [], ticked: new Set(), phase: 'intro', timer: null, seen: false, queue: [], started: new Set(), current: null, doneAt: 0, more: false, openAt: null, misses: 0 }
 // Every place the Importer can bring from (its own list), one tap each: it opens straight at that place's steps.
 const BRING_PLACES = [
   { id: 'chatgpt', label: 'ChatGPT', mark: '/wizard-os-home/brand/apps/chatgpt.svg' },
@@ -825,6 +825,7 @@ function bringOpen() {
   const box = $('#bringFrame')
   if (!box.querySelector('iframe')) {
     // aria-label, not title: a title shows as a tooltip over the Importer wherever the pointer rests.
+    bring.current = null
     const f = document.createElement('iframe'); f.setAttribute('aria-label', 'Importer'); f.src = '/importer/?embedded=1'
     // This page is always dark and the Importer follows it, whatever the Mac's appearance: the same accent and
     // white tick as this page, on this frame's background.
@@ -851,9 +852,17 @@ function bringNext() {
     if (typeof imp.openGuide === 'function') imp.openGuide(id)
     return
   }
-  // The same goes for what was ticked: it starts fresh even when the Importer reopened at an earlier preview.
-  if (!['home', 'preview', 'guide', 'error'].includes(imp.S.view) || !bring.queue.length) return
-  const path = bring.queue.shift(); bring.started.add(path)
+  if (!bring.queue.length) return
+  const view = imp.S.view
+  if (bring.current) {
+    // One source after another: the next one opens only once the owner is finished with this one, i.e. it came in
+    // (the Importer's done screen, shown for a moment) or they went back to the Importer's list. Never while its
+    // preview is open: that replaced the first preview within a third of a second (tester, #316).
+    if (view === 'done') { bring.doneAt = bring.doneAt || Date.now(); if (Date.now() - bring.doneAt < 1500) return }
+    else if (view !== 'home') { bring.doneAt = 0; return }
+  } else if (!['home', 'preview', 'guide', 'error'].includes(view)) return
+  // The first one starts fresh even when the Importer reopened at an earlier, unfinished preview.
+  const path = bring.queue.shift(); bring.started.add(path); bring.current = path; bring.doneAt = 0
   const f = (imp.S.sources.files || []).find((x) => x.path === path || String(x.path).endsWith('/' + path))
   if (f && f.kind) { imp.S.selfPath = null; imp.S.dest = ''; imp.startScan({ path: f.path }, f.kind) }
 }
