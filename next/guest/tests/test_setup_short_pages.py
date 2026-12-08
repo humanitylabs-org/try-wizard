@@ -51,8 +51,10 @@ class ShortSetupPages(unittest.TestCase):
 
     def test_longer_words_are_kept_under_more(self) -> None:
         self.assertRegex(section("2"), r'<details class="more"><summary>More</summary><p>Make one under API Keys')
-        self.assertRegex(section("5"), r'<details class="more"><summary>More</summary>.*id="firstTask"')
-        self.assertNotIn("firstTask", outside_more(section("5")), "the first message is shown only under More")
+        # The first message is always in view and editable, never under More (Miguel, 8 Dec).
+        self.assertNotIn('<details', section("5"))
+        self.assertIn('<label class="firstlabel" for="firstTask">Your first message:</label>', section("5"))
+        self.assertRegex(section("5"), r'<textarea class="bubble firsttask" id="firstTask"')
 
     def test_mac_window_screens_are_short(self) -> None:
         for text in ("Run it on this Mac, or connect to a Wizard on another computer.",

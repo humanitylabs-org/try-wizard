@@ -1095,8 +1095,9 @@ SERVE_DONE_ROUTES = (("GET", "/"), ("GET", "/healthz"), ("GET", "/api/state"))
 # the code already finds it (a phone that came before it would start its own Welcome). The phone step also kicks it.
 SERVE_ROUTE_EVERY_S = float(os.environ.get("WIZARD_SETUP_ROUTE_EVERY_S", "5"))
 # Typed answers shown live on the other device (try-wizard#342, Miguel 8 Dec: "typing on one shows on the other").
-# Only plain answers (the name, which brain card is open), never a key, code or token; kept in memory only.
-DRAFT_FIELDS = {"name": 40, "brain": 16}
+# Only plain answers (the name, which brain card is open, the first message), never a key, code or token; kept in
+# memory only.
+DRAFT_FIELDS = {"name": 40, "brain": 16, "message": 2000}
 _draft: dict[str, Any] = {}
 _finish_locks: dict[str, Any] = {}
 _owner: dict[str, Any] = {"login": None, "at": -float("inf")}
@@ -1200,7 +1201,8 @@ async def post_draft(request: web.Request) -> web.Response:
     by = str(body.get("by") or "")[:40]
     for field, limit in DRAFT_FIELDS.items():
         if field in body:
-            value = re.sub(r"[\x00-\x1f\x7f<>]", " ", str(body.get(field) or ""))[:limit]
+            bad = r"[\x00-\x09\x0b-\x1f\x7f<>]" if field == "message" else r"[\x00-\x1f\x7f<>]"
+            value = re.sub(bad, " ", str(body.get(field) or ""))[:limit]
             _draft[field] = {"value": value, "by": by, "at": time.time()}
     return web.json_response({"draft": draft_view()})
 
@@ -2081,22 +2083,35 @@ FIRST_TASK = (
 )
 
 
+def first_message(body, name: str) -> str:
+    """The first run's words: the owner's own when he changed the message on the page (always in view, Miguel 8 Dec),
+    else FIRST_TASK."""
+    text = body.get("message") if isinstance(body, dict) else None
+    if isinstance(text, str) and text.strip():
+        return text.strip()[:2000]
+    return FIRST_TASK.format(name=name)
+
+
 async def post_finish(request: web.Request) -> web.Response:
     """Open the first chat the way Wizard UX does (through the Agent Service) and start its first run.
 
     One onboarding on two devices (try-wizard#342): the Mac and the phone may both press Start chatting. The first
     chat is made once, under a lock; a later or second Finish gets that same chat, at its own device's address."""
+    try:
+        body = await request.json() if request.can_read_body else {}
+    except ValueError:
+        body = {}
     async with finish_lock(request.app if request is not None else None):
         state = load_state()
         if state.get("done"):
             return web.json_response({"target": done_target(state, request), **public_state()})
-        answer = await _post_finish(state)
+        answer = await _post_finish(state, body)
         if answer.status < 300:
             return web.json_response({"target": done_target(load_state(), request), **public_state()})
         return answer
 
 
-async def _post_finish(state: dict[str, Any]) -> web.Response:
+async def _post_finish(state: dict[str, Any], body: Any = None) -> web.Response:
     name = state.get("name") or "Wizard"
     if not state.get("verified"):
         return json_error("Your Wizard's brain hasn't answered yet. Go back and connect a brain that works.", 409)
@@ -2127,7 +2142,7 @@ async def _post_finish(state: dict[str, Any]) -> web.Response:
         return json_error(f"Could not open your first chat ({status}).", 502)
     await shell("PATCH", f"/wizard/hermes/api/sessions/{session_id}", {"title": f"Meet {name}", **pin})
     status, run = await shell("POST", "/wizard/hermes/v1/runs", {
-        "session_id": session_id, "input": FIRST_TASK.format(name=name), **pin},
+        "session_id": session_id, "input": first_message(body or {}, name), **pin},
         headers={"Idempotency-Key": uuid.uuid4().hex})
     if status >= 300:
         return json_error(f"Your Wizard could not start its first task ({status}).", 502)

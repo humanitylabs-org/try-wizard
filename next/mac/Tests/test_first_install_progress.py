@@ -53,9 +53,12 @@ class FirstInstallProgress(unittest.TestCase):
         picked = body('    @objc func chooseOSFile()')
         self.assertIn('self.beginFirstInstall()', picked)
 
-    def test_time_left_is_shown_and_refreshed(self):
+    def test_only_the_bar_no_minutes_left(self):
+        # Miguel, 8 Dec: 'About 7 min left' for a 2 min install; the bar alone is enough.
         show = body('    func showFirstInstall(_ line: String? = nil)')
-        self.assertIn('p.timeLeftText()', show)
+        self.assertNotIn('timeLeftText', show)
+        self.assertNotIn('timeLeftText', body('    private func tickFirstInstall()'))
+        self.assertIn('early.install = (p.fraction(), "")', body('    func pushEarlyInstall()'))
         self.assertIn('progress: p.fraction()', show)
         self.assertIn('Timer.scheduledTimer(withTimeInterval: 1, repeats: true)', show)
         tick = body('    private func tickFirstInstall()')
