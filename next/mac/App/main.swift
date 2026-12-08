@@ -1886,7 +1886,6 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     private func waitForTesterUpdate(_ generation: UUID) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self, Store.active?.kind == .thisMac, self.voiceConnectionGeneration == generation else { return }
-            self.pushEarlyInstall()
             if Self.holdForTesterUpdate() { self.waitForTesterUpdate(generation) } else { self.connectLocal() }
         }
     }
