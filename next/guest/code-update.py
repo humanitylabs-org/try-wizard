@@ -33,6 +33,8 @@ ZRAM = 'etc/systemd/system/wizard-zram.service'
 # Messenger on a new Mac (try-wizard#308): enabled only. It runs at the next boot (the update ends with a VM restart)
 # and installs nothing on a Mac whose setup is already done.
 MESSENGER = 'etc/systemd/system/wizard-messenger.service'
+# try-wizard#308 follow-up (8 Dec): setup.json changes start it again, so setup finishing on this boot is seen.
+MESSENGER_PATH = 'etc/systemd/system/wizard-messenger.path'
 # Apps installed before the Tailscale sign-in get the tailnet name after it (try-wizard#325): enabled only; the boot
 # at the end of the update runs it once, and the path unit on every App Manager publish after that.
 APP_TRUST = ('etc/systemd/system/wizard-app-trust.service', 'etc/systemd/system/wizard-app-trust.path')
@@ -189,6 +191,8 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
             run(['systemctl', 'enable', 'wizard-zram.service'], check=True, stdout=subprocess.DEVNULL)
         if MESSENGER in targets:
             run(['systemctl', 'enable', 'wizard-messenger.service'], check=True, stdout=subprocess.DEVNULL)
+        if MESSENGER_PATH in targets:
+            run(['systemctl', 'enable', 'wizard-messenger.path'], check=True, stdout=subprocess.DEVNULL)
         for unit in APP_TRUST:
             if unit in targets:
                 run(['systemctl', 'enable', unit.rsplit('/', 1)[1]], check=True, stdout=subprocess.DEVNULL)

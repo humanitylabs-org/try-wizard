@@ -1,0 +1,11 @@
+[Unit]
+Description=Wizard Messenger: check again when setup changes, so a Mac whose setup finishes on this boot gets Messenger (try-wizard#308)
+ConditionKernelCommandLine=!wizard.provision=1
+[Path]
+# setup.json is written as the owner moves through setup and when it finishes (done, finishedAt). fetch-messenger is
+# idempotent: decided once, installed once; on a Mac it already gave Messenger it only makes sure it runs and is linked.
+# A run stopped mid-install (SIGTERM counts as clean, so Restart=on-failure would not bring it back) starts again here.
+PathChanged=/var/lib/wizard/setup.json
+Unit=wizard-messenger.service
+[Install]
+WantedBy=paths.target
