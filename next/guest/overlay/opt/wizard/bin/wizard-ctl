@@ -14,6 +14,8 @@
 #   update-request-clear | update-postpone-clear   the Mac took it
 #   update-headsup <epoch> <version>   Automatic installs <version> at <epoch>; every device shows it with Not tonight (For testers: Not now)
 #   update-headsup-clear
+#   testers-channel  a tester install (mac.sh beta): follow the For testers channel unless the owner already chose a
+#                 channel (wam updates --channel latest), then answer with update-status (its `channel`)
 #   update-phase <id> <phase> <version> <result|-> <reason|->   the Mac's progress and result, for every device
 #   update-log    the installer's log, kept on the Mac before a failed update's disk is replaced by the copy
 #   freeze <seconds>   the Mac's disk copy without a shutdown: flush and freeze / (everything written is on the disk,
@@ -49,6 +51,9 @@ case "$cmd" in
   update-auto) owner_wam --apply-if-auto $(anyway) ;;
   update-now) owner_wam --apply $(anyway) ;;
   update-status) owner_wam ;;
+  testers-channel)
+    grep -qs '"channel"' $W/updates.json || owner_wam --channel latest >/dev/null
+    owner_wam ;;
   work) owner_work ;;
   update-inbox)
     printf '{"request": %s, "postponed": %s}\n' "$(json_or_null $W/host-update-request.json)" \
