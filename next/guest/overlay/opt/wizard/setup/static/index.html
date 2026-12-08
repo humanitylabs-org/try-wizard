@@ -1163,7 +1163,7 @@ async function follow() {
 let misses = 0
 // Leaving this page on the phone: Wizard UX remembers it (same tab), so it never sends the phone straight back here.
 function leave(target) {
-  if (viaPhone) { try { sessionStorage.setItem('wizardSetupLeftAt', String(Date.now())) } catch {} }
+  if (viaPhone) { try { sessionStorage.setItem('wizard.mac-setup-left-at', String(Date.now())) } catch {} }
   location.replace(target)
 }
 

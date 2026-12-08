@@ -93,7 +93,7 @@ console.log(JSON.stringify({ bring, phoneStep: current, shown }))
 viaPhone = true; startedDone = false; current = 5
 answers = [{ setup: SETUP_KIND, done: true, target: '/wizard-os-home/?session=wizard_1' }]
 await follow()
-console.log(JSON.stringify({ to: location.replaced, left: sessionStorage.getItem('wizardSetupLeftAt') }))
+console.log(JSON.stringify({ to: location.replaced, left: sessionStorage.getItem('wizard.mac-setup-left-at') }))
 """)
         self.assertEqual(out['to'], '/wizard-os-home/?session=wizard_1')
         self.assertIsNotNone(out['left'])
@@ -114,7 +114,7 @@ answers = [nf(502)]
 for (let i = 0; i < 14; i++) await follow()
 const after14 = location.replaced
 await follow()
-console.log(JSON.stringify({ after14, after15: location.replaced, left: !!sessionStorage.getItem('wizardSetupLeftAt') }))
+console.log(JSON.stringify({ after14, after15: location.replaced, left: !!sessionStorage.getItem('wizard.mac-setup-left-at') }))
 """)
         self.assertEqual(out, {'after14': None, 'after15': '/wizard-os-home/', 'left': True})
 
