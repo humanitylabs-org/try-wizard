@@ -254,22 +254,59 @@ def stock_voice_health() -> dict:
         return {"stage": f"starting engine ({type(e).__name__})"}
 
 
+ENGINE_UID = 1000   # the speaches image's user (ubuntu)
+
+
+def own_voice_data(c) -> bool:
+    """try-wizard#368: the Transcriber engine runs as uid 1000 and keeps its model in data/huggingface (a bind
+    mount). The factory deletes the app's data, and a missing bind-mount folder is created by Docker as root:root
+    0755, so the engine can't write its model and crash-loops. Make the folder the engine's own; True when it was not
+    (missing or root-owned)."""
+    data = c.runtipi_root / "app-data" / cli.STORE / VOICE / "data"
+    try:
+        wrong = any(p.stat().st_uid != ENGINE_UID for p in (data, data / "huggingface"))
+    except OSError:
+        wrong = True
+    subprocess.run(["sudo", "install", "-d", "-o", "1000", "-g", "1000", "-m", "0755",
+                    str(data), str(data / "huggingface")], check=True)
+    subprocess.run(["sudo", "chown", "-R", "1000:1000", str(data)], check=True)
+    return wrong
+
+
+def engine_restarts() -> int:
+    try:
+        return int(docker("inspect", "-f", "{{.RestartCount}}", engine_container(VOICE)).stdout.strip())
+    except (IndexError, ValueError):
+        return 0
+
+
 def fetch_stock_voice(c) -> None:
     urn = f"{VOICE}:{cli.STORE}"
-    if VOICE not in installed(c):
+    was = VOICE in installed(c)
+    repaired = own_voice_data(c) and was   # a Mac stuck today: root-owned folder, engine crash-looping
+    if not was:
         say("installing", VOICE)
         write_status(state="preparing", detail="installing voice runtime")
         cli.install(c, VOICE)
     elif not docker("ps", "-q", "--filter", "label=com.docker.compose.service=transcriber-engine").stdout.strip():
         c.runtipi().req("POST", f"/app-lifecycle/{urn}/start", {}, timeout=300)
+    if own_voice_data(c) or repaired:     # also when the install itself left a root-owned folder
+        say("voice model folder repaired; restarting", VOICE)
+        c.runtipi().req("POST", f"/app-lifecycle/{urn}/restart", {}, timeout=300)
     t0 = time.time()
+    base = engine_restarts()
     while time.time() - t0 < 3600:
         h = stock_voice_health()
         if h.get("status") == "ok":
             write_status(state="ready")
             say("voice ready")
             return
-        write_status(state="preparing", detail=h.get("stage"))
+        n = engine_restarts()
+        base = min(base, n)               # a new container starts counting from 0
+        if n - base >= 3:                 # crash-looping: say so instead of "Starting voice engine" forever
+            write_status(state="retrying", detail=f"voice engine keeps stopping (restarted {n - base} times)")
+        else:
+            write_status(state="preparing", detail=h.get("stage"))
         time.sleep(5)
     raise SystemExit("voice engine did not become ready")
 
