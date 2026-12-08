@@ -506,7 +506,23 @@ jobs:
     runs-on: ubuntu-latest
     environment: mac-publish
     timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      held: ${{ steps.hold.outputs.held }}
     steps:
+      - name: Release-blocker hold (one release line goes to everyone only while none is open)
+        id: hold
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          held=$(gh api -X GET search/issues -f q="org:${GITHUB_REPOSITORY%%/*} label:release-blocker state:open is:issue" --jq .total_count)
+          [[ "$held" =~ ^[0-9]+$ ]] || { echo "::error::could not read release-blocker issues"; exit 1; }
+          echo "held=$held" >> "$GITHUB_OUTPUT"
+          if (( held > 0 )); then echo "HELD: $held open release-blocker issue(s): this build stays on mac-beta/ (a prerelease); Actions > Mac promote makes it public later." | tee -a "$GITHUB_STEP_SUMMARY"; fi
+
       - name: Download staged release
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -537,6 +553,7 @@ jobs:
           CHANNEL: ${{ needs.build.outputs.channel }}
           BUILD: ${{ needs.build.outputs.build }}
           SIGNED_SHA256: ${{ needs.sign.outputs.archive_sha256 }}
+          HELD: ${{ steps.hold.outputs.held }}
         run: |
           set -euo pipefail
           for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN CLOUDFLARE_ACCOUNT_ID; do
@@ -623,8 +640,8 @@ jobs:
             put "$CHANNEL/index.html" stage/index.html 'text/html; charset=utf-8' no-cache no
           fi
           put "$CHANNEL/appcast.xml" signed/appcast.xml application/xml no-cache no
-          if [[ "$MODE" == release ]]; then
-            # One release line (Miguel, 8 Dec 2026): every release is public at once. The same signed bytes as
+          if [[ "$MODE" == release && "${HELD:-0}" == 0 ]]; then
+            # One release line (Miguel, 8 Dec 2026): every release is public at once (no release-blocker open). The same signed bytes as
             # mac-beta/<build>/, landing page first, the feed every installed app reads last.
             put mac/index.html stage/index.html 'text/html; charset=utf-8' no-cache no
             put mac/appcast.xml signed/appcast.xml application/xml no-cache no
@@ -647,6 +664,7 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
           BUILD: ${{ needs.build.outputs.build }}
           CHANNEL: ${{ needs.build.outputs.channel }}
+          HELD: ${{ needs.publish.outputs.held }}
         run: |
           set -euo pipefail
           # A real release's files live under mac-beta/<build>/; mac/appcast.xml points at them (one release line).
@@ -665,8 +683,12 @@ jobs:
           Download: $DOWNLOADS/$CHANNEL/$BUILD/Wizard-$VERSION.dmg
           In-app update feed: $DOWNLOADS/mac/appcast.xml (Sparkle-signed)
           Ad-hoc signed and not notarised until the Apple Developer ID exists."
-          # One release line (Miguel, 8 Dec 2026): every release is public at once, so it is the latest release.
-          if gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          # One release line (Miguel, 8 Dec 2026): every release is public at once, so it is the latest release;
+          # with a release-blocker open, publish wrote only mac-beta/, so it is a prerelease until Mac promote runs.
+          if [[ "${HELD:-0}" != 0 ]]; then
+            gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 || gh release create "$tag" -R "$GITHUB_REPOSITORY" \
+              --verify-tag --title "WizardOS $VERSION for Mac (build $BUILD)" --notes "$notes" --prerelease --latest=false
+          elif gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release edit "$tag" -R "$GITHUB_REPOSITORY" --prerelease=false --latest
           else
             gh release create "$tag" -R "$GITHUB_REPOSITORY" \

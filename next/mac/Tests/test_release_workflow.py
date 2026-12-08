@@ -362,7 +362,7 @@ exit 3
 class TagStep(unittest.TestCase):
     """Runs the tag job's own script with a fake gh that answers like gh 2.10x does (try-wizard#182)."""
 
-    def run_step(self, tag_sha='', channel='mac-beta'):
+    def run_step(self, tag_sha='', channel='mac-beta', held='0'):
         script = re.search(r'(?ms)^        run: \|\n(.*)', jobs()['tag']).group(1)
         script = '\n'.join(line[10:] for line in script.splitlines())
         with tempfile.TemporaryDirectory(prefix='try-wizard-182-') as tmp:
@@ -373,7 +373,7 @@ class TagStep(unittest.TestCase):
             env = dict(os.environ, PATH=f'{tmp}:{os.environ["PATH"]}', GH_LOG=str(log), GH_TAG_SHA=tag_sha,
                        GITHUB_REPOSITORY='o/r', GITHUB_SHA='a' * 40, GITHUB_RUN_ID='1',
                        GITHUB_SERVER_URL='https://github.com', VERSION='1.2.3', BUILD='400', CHANNEL=channel,
-                       DOWNLOADS='https://downloads.example')
+                       DOWNLOADS='https://downloads.example', HELD=held)
             done = subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True)
             return done, (log.read_text() if log.exists() else '')
 
@@ -398,6 +398,13 @@ class TagStep(unittest.TestCase):
             self.assertNotIn('--prerelease', log)
             self.assertNotIn('--latest=false', log)
             self.assertIn('/mac-beta/400/Wizard-1.2.3.dmg', log)
+
+    def test_an_open_release_blocker_keeps_it_a_prerelease(self):
+        # The release-blocker hold survives the one release line: publish skipped mac/, so no latest release.
+        done, log = self.run_step(held='2')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn('--prerelease --latest=false', log)
+        self.assertNotIn('--prerelease=false', log)
 
     def test_tag_at_another_commit_stops(self):
         done, log = self.run_step('b' * 40)
@@ -432,8 +439,13 @@ class ReleaseLanes(unittest.TestCase):
         self.assertEqual(re.findall(r'(?m)^\s+put (mac/\S+) ', publish), ['mac/index.html', 'mac/appcast.xml'])
         self.assertIn("put mac/index.html stage/index.html 'text/html; charset=utf-8' no-cache no", publish)
         self.assertIn('put mac/appcast.xml signed/appcast.xml application/xml no-cache no', publish)
-        public = publish.rsplit('if [[ "$MODE" == release ]]; then', 1)[1]
-        self.assertIn('put mac/appcast.xml', public, 'only a real release, never a dry run, writes mac/')
+        public = publish.rsplit('if [[ "$MODE" == release && "${HELD:-0}" == 0 ]]; then', 1)[1]
+        self.assertIn('put mac/appcast.xml', public, 'only a real release, never a dry run or held build, writes mac/')
+        # The release-blocker hold runs first and fails closed.
+        self.assertIn('label:release-blocker state:open is:issue', publish)
+        self.assertIn('could not read release-blocker issues', publish)
+        self.assertLess(publish.index('id: hold'), publish.index('Upload versioned files'))
+        self.assertIn('held: ${{ steps.hold.outputs.held }}', publish)
         self.assertLess(publish.index('put "$CHANNEL/appcast.xml"'), publish.index('put mac/index.html'))
         self.assertLess(publish.index('put mac/index.html'), publish.index('put mac/appcast.xml'))
         self.assertTrue(publish.rstrip().endswith('fi'))
@@ -456,7 +468,11 @@ class ReleaseLanes(unittest.TestCase):
         tag = jobs()['tag']
         self.assertIn('--notes "$notes" --latest', tag)
         self.assertIn('--prerelease=false --latest', tag)
-        self.assertNotIn('--latest=false', tag)
+        self.assertIn('HELD: ${{ needs.publish.outputs.held }}', tag)
+        # --latest=false only on the release-blocker path.
+        self.assertEqual(tag.count('--latest=false'), 1)
+        held = tag.split('if [[ "${HELD:-0}" != 0 ]]; then', 1)[1].split('elif', 1)[0]
+        self.assertIn('--prerelease --latest=false', held)
 
     def test_no_human_approval_file(self):
         # Miguel, 21 Nov 2026: no human approval step for releases; the train promotes.

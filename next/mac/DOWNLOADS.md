@@ -52,7 +52,9 @@ than the live appcast's). The workflow then:
    credentials still work (expired ones fail with a clear error) and that a write outside `mac/` is refused, then uploads
    the versioned zip and DMG (a HEAD check first: the same bytes are skipped, different bytes fail), verifies each file
    byte for byte through `https://downloads.aiwizards.com` with a unique query string, uploads `mac-beta/appcast.xml`,
-   then `mac/index.html` and `mac/appcast.xml` last (see below; the bucket root is out of scope).
+   then `mac/index.html` and `mac/appcast.xml` last (see below; the bucket root is out of scope). While an org issue
+   labelled `release-blocker` is open (checked first, fails closed) it skips `mac/` and the GitHub release stays a
+   prerelease; **Actions › Mac promote › Run workflow** makes it public once the blocker is closed.
 4. **tag**: tags the released commit `v<version>` and writes the GitHub release, marked **latest**, with the links.
 
 ### One release line (Miguel, 8 Dec 2026)
