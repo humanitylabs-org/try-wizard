@@ -59,7 +59,9 @@ import socket, sys, time
 port, limit = int(sys.argv[1]), float(sys.argv[2])
 data = sys.stdin.buffer.read()
 s = socket.create_connection(("127.0.0.1", port), timeout=15)
-s.sendall(data); s.shutdown(socket.SHUT_WR); s.settimeout(limit)
+# No half-close: vmrun's vsock bridge may end the whole connection on it before the guest answers. The guest side
+# ends the connection itself (wizard-ctl after one line; the root shell on the `exit` gsh appends).
+s.sendall(data); s.settimeout(limit)
 end = time.time() + limit
 try:
     while time.time() < end:
@@ -70,18 +72,20 @@ except socket.timeout:
     print("\n[timed out]")
 PY
 }
-gsh() { _sock 49200 "${GSH_TIMEOUT:-900}"; }
+gsh() { { cat; printf '\nexit\n'; } | _sock 49200 "${GSH_TIMEOUT:-900}"; }
 ctl() { printf '%s\n' "$1" | _sock 49100 "${2:-900}"; }
 door() { curl -s --max-time 20 -H "Host: 127.0.0.1:48023" "http://127.0.0.1:48723$1"; }
 setup_api() { curl -s --max-time 20 "http://127.0.0.1:48730$1"; }
-wait_up() {   # the guest's root shell and the setup page
-  local s=$(date +%s)
-  until [ "$(echo echo up | GSH_TIMEOUT=10 gsh 2>/dev/null | tr -d '\r\n')" = up ]; do
+wait_up() {   # the control channel (wizard-ctl ping) and the developer root shell
+  local s=$(date +%s) p r
+  while :; do
     kill -0 "$VM" 2>/dev/null || { echo "VM stopped"; tail -40 "$W/vmrun.log"; return 1; }
-    (( $(date +%s) - s < ${1:-1800} )) || { echo "no root shell after ${1:-1800}s"; return 1; }
+    p=$(ctl ping 10 2>/dev/null | tr -d '\r\n'); r=$(echo 'echo up' | GSH_TIMEOUT=10 gsh 2>/dev/null | tr -d '\r\n')
+    [ "$p" = pong ] && [ "$r" = up ] && break
+    (( $(date +%s) - s < ${1:-1800} )) || { echo "after ${1:-1800}s: control channel '${p:0:40}', root shell '${r:0:40}'"; return 1; }
     sleep 10
   done
-  echo "root shell after $(( $(date +%s) - s ))s"
+  echo "control channel and root shell up after $(( $(date +%s) - s ))s"
 }
 put_overlay() {   # copy next/guest/overlay/<path> into the guest at /<path> (what this repo's code-only update installs)
   local rel=$1 mode; mode=$(stat -f %Lp "$HERE/overlay/$rel" 2>/dev/null || stat -c %a "$HERE/overlay/$rel")
