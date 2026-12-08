@@ -1815,6 +1815,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             } else {
                 // A fresh disk may predate this app's guest code: apply the bundled update before its first boot (try-wizard#137).
                 WizardUpdater.markFreshInstall()
+                Self.markTesterFirstSetupUpdate()
                 if self.installer.installedNewDisk {
                     WizardZoom.resetForFreshInstall(self.web)
                     self.publishTitleBarInset()
@@ -1912,6 +1913,13 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             guard let self, !failed, Store.active?.kind == .thisMac, self.voiceConnectionGeneration == generation else { return }
             if ok {
                 NSLog("Wizard: local back end ready after %.2fs", Date().timeIntervalSince(started))
+                if Self.holdForTesterUpdate() {
+                    // A tester install: the Host installs the newest For testers WizardOS first, so the setup the
+                    // phone joins is that one. Same bar; WizardOS restarts once, then this waits for it again.
+                    if let p = self.firstInstall { p.enter(.start); self.showFirstInstall("Getting the newest \(WizardOSName.text) for testers…") }
+                    self.waitForTesterUpdate(generation)
+                    return
+                }
                 self.openSetupAfterInstall()
             } else {
                 self.endFirstInstall(reachedSetup: false)
@@ -1919,6 +1927,30 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                                  actions: [("Try again", #selector(self.retry)), ("Back", #selector(self.backToChooser))])
             }
         })
+    }
+
+    /// Tester installs only (mac.sh beta writes the testersChannel default): ask the Host (OSUpdates.firstSetupUpdateOnce)
+    /// to put the newest For testers WizardOS on before first setup. Every other install writes nothing.
+    static var testerFirstSetupURL: URL { WizardShared.supportDir.appendingPathComponent("os-updates/first-setup-update.json") }
+    static func markTesterFirstSetupUpdate() {
+        guard (UserDefaults(suiteName: WizardShared.appBundleID) ?? .standard).bool(forKey: "testersChannel") else { return }
+        try? FileManager.default.createDirectory(at: testerFirstSetupURL.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        let f: [String: Any] = ["state": "wanted", "at": Date().timeIntervalSince1970]
+        if let d = try? JSONSerialization.data(withJSONObject: f) { try? d.write(to: testerFirstSetupURL, options: .atomic) }
+    }
+    /// Setup waits while the Host's tester update is wanted or running, at most 40 minutes.
+    static func holdForTesterUpdate() -> Bool {
+        let f = WizardUpdate.json(testerFirstSetupURL)
+        guard let s = f["state"] as? String, s == "wanted" || s == "running", let at = f["at"] as? Double else { return false }
+        return Date().timeIntervalSince1970 - at < 40 * 60
+    }
+    private func waitForTesterUpdate(_ generation: UUID) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, Store.active?.kind == .thisMac, self.voiceConnectionGeneration == generation else { return }
+            self.pushEarlyInstall()
+            if Self.holdForTesterUpdate() { self.waitForTesterUpdate(generation) } else { self.connectLocal() }
+        }
     }
 
     func load(_ url: URL) {

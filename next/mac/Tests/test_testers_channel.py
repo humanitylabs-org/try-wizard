@@ -84,5 +84,57 @@ class HostWiring(unittest.TestCase):
         self.assertIn("'opt/wizard/bin/wizard-ctl',", (ROOT / 'next/guest/build-code-payload.py').read_text())
 
 
+class TesterFirstSetupUpdate(unittest.TestCase):
+    """mac.sh beta: the newest For testers WizardOS goes on before first setup (the phone joins that setup)."""
+    app = (MAC / 'App/main.swift').read_text()
+    host = (MAC / 'Host/OSUpdates.swift').read_text()
+
+    def body(self, src, sig):
+        i = src.index(sig)
+        return src[i:src.index('\n    }\n', i)]
+
+    def test_only_the_tester_key_writes_the_request(self):
+        b = self.body(self.app, 'static func markTesterFirstSetupUpdate()')
+        self.assertIn('guard (UserDefaults(suiteName: WizardShared.appBundleID) ?? .standard).bool(forKey: "testersChannel") else { return }', b)
+        self.assertIn('"state": "wanted"', b)
+        # Written in one place only: right after a fresh disk is installed.
+        self.assertEqual(self.app.count('Self.markTesterFirstSetupUpdate()'), 1)
+        self.assertIn('WizardUpdater.markFreshInstall()\n                Self.markTesterFirstSetupUpdate()', self.app)
+        self.assertEqual(self.app.count('"wanted"'), 2)   # the write and the hold
+
+    def test_setup_waits_only_while_wanted_or_running_and_at_most_40_min(self):
+        b = self.body(self.app, 'static func holdForTesterUpdate()')
+        self.assertIn('s == "wanted" || s == "running"', b)
+        self.assertIn('< 40 * 60', b)
+        i = self.app.index('if Self.holdForTesterUpdate() {')
+        self.assertLess(i, self.app.index('self.openSetupAfterInstall()', i))
+        w = self.body(self.app, 'private func waitForTesterUpdate(')
+        self.assertIn('else { self.connectLocal() }', w)
+
+    def test_host_acts_only_on_the_request(self):
+        b = self.body(self.host, 'private func firstSetupUpdateOnce()')
+        self.assertIn('guard f["state"] as? String == "wanted" else { return false }', b)
+        self.assertIn('guard c == "latest" else { setFirstSetup("done"); return false }', b)
+        self.assertIn('self.run(kind: "manual", target: target)', b)
+        self.assertIn('> 10 * 60 { setFirstSetup("done")', b)
+        tick = self.body(self.host, 'private func tick()')
+        self.assertIn('joinTestersOnce()\n        if firstSetupUpdateOnce() { return }', tick)
+        fin = self.body(self.host, 'private func finish(result: String, reason: String?)')
+        self.assertIn('["state"] as? String == "running" { setFirstSetup("done") }', fin)
+        s = self.body(self.host, 'private func setFirstSetup(')
+        self.assertIn('guard f["state"] != nil else { return }', s)   # never creates the file
+
+    def test_hold_rule(self):
+        # The Swift rule, mirrored: no file (every plain install) never holds.
+        def hold(f, now):
+            s = f.get('state')
+            return s in ('wanted', 'running') and isinstance(f.get('at'), (int, float)) and now - f['at'] < 2400
+        self.assertFalse(hold({}, 1000))
+        self.assertTrue(hold({'state': 'wanted', 'at': 1000}, 1100))
+        self.assertTrue(hold({'state': 'running', 'at': 1000}, 3000))
+        self.assertFalse(hold({'state': 'running', 'at': 1000}, 3500))
+        self.assertFalse(hold({'state': 'done', 'at': 1000}, 1100))
+
+
 if __name__ == '__main__':
     unittest.main()
