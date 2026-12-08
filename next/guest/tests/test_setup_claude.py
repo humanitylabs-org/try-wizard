@@ -162,6 +162,21 @@ class SetupClaude(unittest.TestCase):
         self.assertEqual(server._claude["attempt"], "a" * 32, "Open the sign-in page again still works")
         self.assertNotIn("brain", server.load_state())
 
+    def test_the_mac_apps_sign_in_window_starts_without_the_browser(self):
+        """`open: false`: the Mac app opens the link in its own sign-in window and fills the code in."""
+        (status, body), = self.call(("POST", "/api/brain/claude/start", {"attempt": "a" * 32, "open": False}))
+        self.assertEqual((status, body["status"], body["openedOnMac"]), (200, "waiting", False))
+        self.assertEqual(self.opened, [])
+        self.assertTrue(body["url"].startswith("https://claude.com/cai/oauth/authorize?"))
+
+    def test_page_uses_the_mac_apps_sign_in_window_when_there(self):
+        page = (SETUP / "static/index.html").read_text()
+        self.assertIn("window.wizardSignInWindow && window.webkit?.messageHandlers?.wizardNative", page)
+        self.assertIn("open: !signInWindow", page)
+        self.assertIn("signIn('open', { provider: 'claude', url: s.url })", page)
+        self.assertIn("window.wizardSignInEvent = (e) =>", page)
+        self.assertIn("Code pasted", page)
+
     def test_open_again_reopens_the_same_link(self):
         body = self.start()
         (status, out), (stale, _) = self.call(("POST", "/api/brain/claude/open", {"attempt": "a" * 32}),

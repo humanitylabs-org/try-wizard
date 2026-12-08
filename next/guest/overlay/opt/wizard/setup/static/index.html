@@ -430,6 +430,7 @@ function applyPrivateFirst() {
 }
 $$('.choice:not([data-app])').forEach((btn) => btn.addEventListener('click', () => {
   brainKind = btn.dataset.kind
+  signIn('close')   // another brain (or this one again) closes a sign-in window still open
   $$('.choice:not([data-app])').forEach((b) => b.classList.toggle('sel', b === btn))
   // The chosen brain's card holds its details (try-wizard#317); the other cards close.
   $$('.brainopt').forEach((o) => o.classList.toggle('sel', o.contains(btn)))
@@ -449,6 +450,39 @@ $$('.choice:not([data-app])').forEach((btn) => btn.addEventListener('click', () 
   requestAnimationFrame(() => btn.closest('.brainopt')?.scrollIntoView({ block: 'nearest' }))
 }))
 
+// The Mac app's sign-in window (its App/WizardSignIn.swift): Claude's and ChatGPT's sign-in open in a window of the
+// app, on top of setup, and the code comes back here by itself. Google sign-in, and "Open in browser instead", go to
+// the Mac browser; the app then pastes Claude's code when it is copied and comes back once ChatGPT is signed in.
+// Without the app (a browser, an older app) the Mac browser opens as before. The paste box stays as the last resort.
+const signInWindow = (window.wizardSignInWindow && window.webkit?.messageHandlers?.wizardNative) || null
+function signIn(op, params = {}) {
+  if (!signInWindow) return false
+  try { signInWindow.postMessage({ id: `signin-${op}`, method: `signin.${op}`, params }); return true } catch { return false }
+}
+let claudeUrl = null
+let codexWindowFor = null
+let codexUserCode = null
+window.wizardSignInEvent = (e) => {
+  if (!e) return
+  if (e.provider === 'claude' && brainKind === 'claude') {
+    const help = $('#claudeHelp')
+    if (e.kind === 'code' && e.value && claudeAttempt) {
+      $('#claudeCode').value = e.value
+      help.textContent = e.via === 'clipboard' ? 'Code pasted ✓' : 'Signed in to Claude ✓'
+      $('#next2').disabled = false
+      $('#next2').click()
+    } else if (e.kind === 'browser') {
+      help.innerHTML = 'We opened <b>claude.ai</b> in your browser. Sign in, then press <b>Copy Code</b>: WizardOS pastes it here.'
+    } else if (e.kind === 'closed') {
+      help.textContent = 'Sign-in closed. Open it again, or paste Claude’s code here.'
+    }
+  }
+  if (e.provider === 'chatgpt' && brainKind === 'chatgpt') {
+    if (e.kind === 'browser') $('#codexHelp').innerHTML = 'Enter this code at <b>auth.openai.com/codex/device</b> in your browser. WizardOS comes back once you’re signed in.'
+    else if (e.kind === 'closed') $('#codexHelp').textContent = 'Sign-in closed. Open it again to enter this code.'
+  }
+}
+
 // A 32-hex sign-in attempt ID; getRandomValues works on every origin (the Mac app's own wizard-setup:// page too).
 function newAttempt() {
   if (crypto.randomUUID) return crypto.randomUUID().replaceAll('-', '')
@@ -459,14 +493,19 @@ let claudeAttempt = null
 let claudeStarting = null
 async function startClaude() {
   const attempt = newAttempt()
-  claudeAttempt = null; claudeStarting = attempt
+  claudeAttempt = null; claudeStarting = attempt; claudeUrl = null
   $('#claudeCode').value = ''; $('#claudeReopen').classList.add('hidden')
   $('#claudeHelp').textContent = 'Opening Claude\'s sign-in page…'
-  const s = await api('/api/brain/claude/start', { method: 'POST', body: JSON.stringify({ attempt }) })
+  const s = await api('/api/brain/claude/start', { method: 'POST', body: JSON.stringify({ attempt, open: !signInWindow }) })
   if (claudeStarting !== attempt || brainKind !== 'claude') return
-  claudeAttempt = attempt
+  claudeAttempt = attempt; claudeUrl = s.url
   const help = $('#claudeHelp')
-  if (s.openedOnMac) {
+  if (s.url && signIn('open', { provider: 'claude', url: s.url })) {
+    help.textContent = 'Sign in to Claude in the window on top. WizardOS fills in the code for you.'
+  } else if (signInWindow && s.url) {
+    api('/api/brain/claude/open', { method: 'POST', body: JSON.stringify({ attempt }) }).catch(() => {})
+    help.innerHTML = 'We opened <b>claude.ai</b>. Sign in, then paste Claude’s code here.'
+  } else if (s.openedOnMac) {
     help.innerHTML = 'We opened <b>claude.ai</b>. Sign in, then paste Claude’s code here.'
   } else {
     help.textContent = 'Open the '
@@ -481,6 +520,7 @@ $('#claudeCode').addEventListener('input', (e) => { if (brainKind === 'claude') 
 $('#claudeCode').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !$('#next2').disabled) $('#next2').click() })
 $('#claudeReopen').addEventListener('click', () => {
   const attempt = claudeAttempt
+  if (attempt && claudeUrl && signIn('open', { provider: 'claude', url: claudeUrl })) return
   if (attempt) api('/api/brain/claude/open', { method: 'POST', body: JSON.stringify({ attempt }) })
     .catch((err) => { if (err.status === 409 && brainKind === 'claude') queueCodex(startClaude, codexGeneration) })
 })
@@ -541,12 +581,13 @@ function startCodex() {
     const attempt = newAttempt()
     codexAttempt = attempt
     sessionStorage.setItem('wizardCodexAttempt', attempt)
-    await api('/api/brain/chatgpt/start', { method: 'POST', body: JSON.stringify({ attempt }) })
+    await api('/api/brain/chatgpt/start', { method: 'POST', body: JSON.stringify({ attempt, open: !signInWindow }) })
     if (generation !== codexGeneration) { await cancelCodexAttempt(); return }
     codexTimer = setTimeout(() => pollCodex(attempt, generation), 0)
   }, generation)
 }
 function stopCodex() {
+  signIn('close')   // leaving a sign-in (Back, another brain) closes its window; a new one opens after an await
   const generation = invalidateCodex()
   return queueCodex(cancelCodexAttempt, generation)
 }
@@ -571,16 +612,26 @@ async function pollCodex(attempt, generation) {
     $('#codexNote').textContent = 'Your sign-in code:'
     $('#codexCode').textContent = s.userCode
     $('#codexCode').classList.remove('hidden'); $('#codexHelp').classList.remove('hidden'); $('#codexReopen').classList.remove('hidden')
-    $('#codexHelp').innerHTML = s.openedOnMac
-      ? 'Enter this code at <b>auth.openai.com/codex/device</b> (we opened it).'
-      : 'Open <b>auth.openai.com/codex/device</b> on your Mac and enter this code.'
+    codexUserCode = s.userCode
+    if (signInWindow && codexWindowFor !== attempt) {
+      codexWindowFor = attempt
+      if (signIn('open', { provider: 'chatgpt', url: s.url || 'https://auth.openai.com/codex/device', userCode: s.userCode })) {
+        $('#codexHelp').textContent = 'Sign in to ChatGPT in the window on top. WizardOS types this code in for you.'
+      } else api('/api/brain/chatgpt/open', { method: 'POST', body: JSON.stringify({ attempt }) }).catch(() => {})
+    } else if (!signInWindow) {
+      $('#codexHelp').innerHTML = s.openedOnMac
+        ? 'Enter this code at <b>auth.openai.com/codex/device</b> (we opened it).'
+        : 'Open <b>auth.openai.com/codex/device</b> on your Mac and enter this code.'
+    }
   } else if (s.status === 'signed-in') {
     codexTimer = null
+    signIn('close', { activate: true })
     $('#codexNote').textContent = 'Signed in.'
     show(3)
     return
   } else if (s.status === 'error' || s.status === 'idle' || s.status === 'cancelling') {
     codexTimer = null
+    signIn('close')
     $('#err2').textContent = s.error || 'Sign-in stopped. Try again.'
     $('#next2').textContent = 'Try again'; $('#next2').disabled = false
     return
@@ -589,6 +640,7 @@ async function pollCodex(attempt, generation) {
 }
 $('#codexReopen').addEventListener('click', () => {
   const attempt = codexAttempt
+  if (attempt && codexUserCode && signIn('open', { provider: 'chatgpt', url: 'https://auth.openai.com/codex/device', userCode: codexUserCode })) return
   if (attempt) api('/api/brain/chatgpt/open', { method: 'POST', body: JSON.stringify({ attempt }) }).catch(() => {})
 })
 $('#key').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#next2').click() })
