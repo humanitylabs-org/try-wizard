@@ -50,7 +50,7 @@ source/next/guest/stack-preservation.py
 overlay/opt/wizard/local-proxy.conf
 overlay/opt/wizard/product-plugin/{__init__.py,plugin.yaml}
 overlay/opt/wizard/bin/wizard-product-configure
-overlay/opt/wizard/setup/hermes_brain.py
+overlay/opt/wizard/setup/hermes_brain.py   # older payloads only: the setup page is WizardOS's now (wam setup-page); skipped if absent
 wizard-shell.tar
 ```
 

@@ -58,7 +58,7 @@ class FirstInstallProgress(unittest.TestCase):
         show = body('    func showFirstInstall(_ line: String? = nil)')
         self.assertNotIn('timeLeftText', show)
         self.assertNotIn('timeLeftText', body('    private func tickFirstInstall()'))
-        self.assertIn('early.install = (p.fraction(), "")', body('    func pushEarlyInstall()'))
+        self.assertNotIn('pushEarlyInstall', show, 'no copy of the setup page under the bar: setup is WizardOS\'s')
         self.assertIn('progress: p.fraction()', show)
         self.assertIn('Timer.scheduledTimer(withTimeInterval: 1, repeats: true)', show)
         tick = body('    private func tickFirstInstall()')

@@ -73,11 +73,11 @@ class Composition(unittest.TestCase):
         self.assertIn('"metaKey": !option, "altKey": option', source)
         self.assertIn('controller.overlay.isHidden, controller.window?.attachedSheet == nil', source)
 
-    def test_onboarding_brand_assets_migrate_to_existing_guest(self):
-        source = (ROOT / 'guest/upgrade-mvp-stack.py').read_text()
-        for name in ('index.html', 'wizard-icon-32.png', 'wizard-mark-white.png'):
-            self.assertIn('setup/static/' + name, source)
-            self.assertTrue((ROOT / 'guest/overlay/opt/wizard/setup/static' / name).is_file())
+    def test_onboarding_is_wizardos_not_this_repo(self):
+        # The setup page (and its brand assets) is WizardOS's: humanitylabs-org/wizard-setup, `wam setup-page`.
+        self.assertFalse((ROOT / 'guest/overlay/opt/wizard/setup').exists())
+        launcher = (ROOT / 'guest/overlay/opt/wizard/bin/wizard-setup-start').read_text()
+        self.assertIn('/home/wizard/.local/share/wizard-setup/current', launcher)
 
     def test_fallback_uses_index_not_unrouted_root(self):
         source = (ROOT / 'mac/App/main.swift').read_text()

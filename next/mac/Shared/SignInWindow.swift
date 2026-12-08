@@ -7,7 +7,7 @@ import Foundation
 public enum WizardSignInRules {
     public enum Provider: String { case claude, chatgpt }
 
-    /// The pages each provider's sign-in starts on (the setup server's and EarlySetup's links).
+    /// The pages each provider's sign-in starts on (the setup server's links).
     static let startHosts: [Provider: Set<String>] = [
         .claude: ["claude.com", "claude.ai", "platform.claude.com", "console.anthropic.com"],
         .chatgpt: ["auth.openai.com"],
