@@ -1214,9 +1214,15 @@ def draft_view() -> dict[str, Any]:
 _route_kick: dict[str, Any] = {"at": 0.0, "task": None}
 
 
+# Mac setup has no phone step any more (Miguel, 8 Dec 2026): the phone comes after setup, from the chat's "Get Wizard on
+# your phone" banner, so this page is no longer published on the private address for a phone to follow (try-wizard#342
+# two-device setup). WIZARD_SETUP_SERVE_ROUTE=1 brings it back; a route left by an older version is taken off.
+SERVE_SETUP_ROUTE = os.environ.get("WIZARD_SETUP_SERVE_ROUTE", "0") == "1"
+
+
 def kick_setup_route() -> None:
     """Publish the page now (at most every few seconds): the phone step is showing, a phone is about to come."""
-    if os.environ.get("WIZARD_SETUP_SERVE_ROUTE", "1") == "0" or load_state().get("done"):
+    if not SERVE_SETUP_ROUTE or load_state().get("done"):
         return
     now = time.monotonic()
     task = _route_kick.get("task")
@@ -1279,15 +1285,19 @@ async def settle_done_setup() -> bool:
 
 
 async def keep_setup_route(_: web.Application) -> None:
-    """While setup runs, keep the page on the private address (Tailscale may be signed in at any step)."""
+    """While setup runs, keep the page on the private address (Tailscale may be signed in at any step); then give the
+    Agent Service the name. Without SERVE_SETUP_ROUTE only the name, and an older version's route is taken off once."""
+    unpublished = SERVE_SETUP_ROUTE
     while True:
         await asyncio.sleep(SERVE_ROUTE_EVERY_S)
         try:
             state = load_state()
             done = bool(state.get("done"))
+            if not unpublished:
+                unpublished = await asyncio.to_thread(serve_setup_route, False) is not False
             if done and await settle_done_setup():
                 return
-            if done:
+            if done or not SERVE_SETUP_ROUTE:
                 continue
             await asyncio.to_thread(serve_setup_route, True)
         except asyncio.CancelledError:
@@ -1298,8 +1308,7 @@ async def keep_setup_route(_: web.Application) -> None:
 
 async def start_route_keeper(app: web.Application) -> None:
     app["finish_lock"] = asyncio.Lock()
-    if os.environ.get("WIZARD_SETUP_SERVE_ROUTE", "1") != "0":
-        app["route_keeper"] = asyncio.create_task(keep_setup_route(app))
+    app["route_keeper"] = asyncio.create_task(keep_setup_route(app))
 
 
 async def stop_route_keeper(app: web.Application) -> None:
