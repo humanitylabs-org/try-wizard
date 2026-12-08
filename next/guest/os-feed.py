@@ -11,7 +11,9 @@
       Which disk this run builds (try-wizard#338), written as version=<x.y.z or empty> to GITHUB_OUTPUT. The nightly
       schedule and a manual `next` take the next free version: one above os/ and os-beta/latest.json, skipping any
       version already published on os/, os-beta/ or os-dryrun/. A typed version must be 0.6.0+ and unpublished.
-      Any other run (the 6-hourly train) builds nothing.
+      The 6-hourly train also builds one when WizardOS releases/stable (its public mirror, WIZARDOS_STABLE_URL) is
+      above the wizardosRelease of both os/ and os-beta/latest.json: a new Mac gets the current WizardOS and its
+      first-setup update has next to nothing to do. An empty manual run builds nothing.
 
   os-feed.py promote --public-build <build of the live mac/appcast.xml>
       The release train for the disk, like mac/: takes os-beta/latest.json when its version is above os/latest.json and
@@ -39,6 +41,9 @@ DOWNLOADS = os.environ.get("DOWNLOADS", "https://downloads.aiwizards.com").rstri
 BUCKET = os.environ.get("BUCKET", "aiwizards-downloads")
 IMMUTABLE = "public, max-age=2592000, immutable"
 CHANNELS = ("os-beta", "os-dryrun")
+# WizardOS releases/stable, mirrored publicly (os.sh's RELEASE_BASE): the release a fresh os.sh install gets today.
+STABLE_URL = os.environ.get("WIZARDOS_STABLE_URL",
+                            "https://raw.githubusercontent.com/humanitylabs-org/wizard-app-manager/main/releases/stable")
 SUMMARY = os.environ.get("GITHUB_STEP_SUMMARY")
 # The first Mac app whose bundled guest update installs on a 0.6.0+ disk (try-wizard#295). Mac app 354 accepts the
 # disk, but its guest update rolls back there and setup never finishes, so os/ waits for this build to be public
@@ -317,8 +322,39 @@ def plan(event: str, schedule: str, nightly: str, wanted: str, tmp: Path) -> str
         say(f"Building WizardOS disk {version} for Mac from today's WizardOS "
             f"({'nightly' if event == 'schedule' else 'next free version'}).")
         return version
+    if event == "schedule":
+        behind = disk_behind_stable(tmp)
+        if behind:
+            version = next_version(tmp)
+            say(f"Building WizardOS disk {version} for Mac: WizardOS stable is {behind[0]}, the disks carry "
+                f"{behind[1] or 'no release'} (a new Mac should not need an update at first setup).")
+            return version
     say("No disk to build in this run: only the release train.")
     return ""
+
+
+def disk_behind_stable(tmp: Path):
+    """(stable, newest disk release) when WizardOS releases/stable is above the wizardosRelease of os/ and os-beta/
+    latest.json; None when the disks are current, or stable cannot be read (the train still runs)."""
+    out = tmp / "wizardos-stable"
+    r = subprocess.run(["curl", "-sS", "-L", "--retry", "3", "-o", str(out), "-w", "%{http_code}",
+                        f"{STABLE_URL}?v={os.environ.get('GITHUB_RUN_ID', 'local')}-{int(time.time())}"],
+                       capture_output=True, text=True)
+    stable = out.read_text().strip() if r.stdout.strip() == "200" and out.exists() else ""
+    if not re.fullmatch(r"\d+\.\d+\.\d+", stable):
+        say(f"Could not read WizardOS stable from {STABLE_URL} (HTTP {r.stdout.strip() or 'none'}): no disk this run.")
+        return None
+    newest = ""
+    for channel in ("os", "os-beta"):
+        feed, _ = fetch_json(f"{channel}/latest.json", tmp)
+        release = (feed or {}).get("wizardosRelease", "")
+        if isinstance(release, str) and re.fullmatch(r"\d+\.\d+\.\d+", release):
+            if not newest or version_tuple(release) > version_tuple(newest):
+                newest = release
+    if newest and version_tuple(newest) >= version_tuple(stable):
+        say(f"The disks already carry WizardOS {newest} (stable {stable}).")
+        return None
+    return stable, newest
 
 
 def main() -> int:
