@@ -122,4 +122,46 @@ final class FirstInstallProgressTests: XCTestCase {
         p.check(5, total: 10, now: at(12))
         XCTAssertEqual(p.stage, .upgrade)
     }
+
+    // A first-setup WizardOS update (the Host's os-updates journal) holds setup after the first start: the bar must
+    // keep an honest slope and the time left must come from the update's phases, not sit at the end for 10 minutes.
+    func testAFirstSetupWizardOSUpdateCountsByItsPhases() {
+        let now = at(1000)
+        let epoch = now.timeIntervalSince1970
+        XCTAssertNil(WizardFirstInstall.osUpdateLeft(journal: [:], now: now))
+        XCTAssertNil(WizardFirstInstall.osUpdateLeft(journal: ["phase": "done"], now: now))
+        XCTAssertNil(WizardFirstInstall.osUpdateLeft(journal: ["phase": "restoring", "phaseAt": epoch], now: now))
+        // Just started updating: the whole updating phase, the verify and the restart are still ahead.
+        let fresh = WizardFirstInstall.osUpdateLeft(journal: ["phase": "updating", "phaseAt": epoch], now: now)!
+        XCTAssertEqual(fresh, 600 + 60 + 90, accuracy: 0.5)
+        // Four minutes in: four minutes fewer. A quick release (no new images) is much shorter.
+        let later = WizardFirstInstall.osUpdateLeft(journal: ["phase": "updating", "phaseAt": epoch - 240], now: now)!
+        XCTAssertEqual(later, 360 + 60 + 90, accuracy: 0.5)
+        let quick = WizardFirstInstall.osUpdateLeft(journal: ["phase": "updating", "phaseAt": epoch, "quick": true], now: now)!
+        XCTAssertEqual(quick, 180 + 60 + 90, accuracy: 0.5)
+        // Past its typical time the phase fades out but never claims done.
+        let late = WizardFirstInstall.osUpdateLeft(journal: ["phase": "updating", "phaseAt": epoch - 900], now: now)!
+        XCTAssertGreaterThan(late, 150)
+        XCTAssertLessThan(late, 160)
+        // The copy at the start counts every later phase too; an older Host without phaseAt uses updatedAt.
+        let copying = WizardFirstInstall.osUpdateLeft(journal: ["phase": "copying", "updatedAt": epoch], now: now)!
+        XCTAssertEqual(copying, 30 + 90 + 600 + 60 + 90, accuracy: 0.5)
+        // On the bar: the held seconds add to the start stage, so the fraction has room to move and the text says so.
+        let p = feed()
+        p.skipDownload(now: at(1))
+        p.enter(.start, now: at(500))
+        _ = p.fraction(now: at(700))
+        let before = p.fraction(now: at(701))
+        XCTAssertGreaterThan(before, 0.9)
+        p.heldSeconds = 600
+        XCTAssertEqual(p.remaining(now: at(701)), 600 + p.timed(90, 201), accuracy: 0.5)
+        var f = before
+        for s in stride(from: 702.0, to: 1300.0, by: 1) {
+            let next = p.fraction(now: at(s))
+            XCTAssertGreaterThanOrEqual(next, f)
+            f = next
+        }
+        XCTAssertLessThan(f, 0.999)
+        XCTAssertTrue(p.timeLeftText(now: at(1300)).hasPrefix("About"), p.timeLeftText(now: at(1300)))
+    }
 }

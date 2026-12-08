@@ -1772,7 +1772,9 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         if let p = firstInstall {
             // One bar across download, unpack, update and start; the page puts what happens now and the time left
             // (from the bar's own pace) on the one line under it (try-wizard#376).
-            early.install = (p.fraction(), Self.holdForTesterUpdate() ? "Updating \(WizardOSName.text)" : Self.stageWords(p.stage))
+            let held = Self.holdForTesterUpdate()
+            if !held { p.heldSeconds = 0 }   // the update is over (WizardOS restarts): only the start stage is left
+            early.install = (p.fraction(), held ? Self.firstSetupUpdateLine(p) : Self.stageWords(p.stage))
         }
         guard showingEarlySetup else { return }
         let line = early.applying ?? early.install.line
@@ -2031,9 +2033,28 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     private func waitForTesterUpdate(_ generation: UUID) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self, Store.active?.kind == .thisMac, self.voiceConnectionGeneration == generation else { return }
+            if let p = self.firstInstall { self.firstInstallLine = Self.firstSetupUpdateLine(p) }   // the overlay's line; the page gets it below
             self.pushEarlyInstall()
             if Self.holdForTesterUpdate() { self.waitForTesterUpdate(generation) } else { self.connectLocal() }
         }
+    }
+
+    /// The line while the Host's first-setup update holds setup, with an honest time left (Miguel, 8 Dec 2026: a fresh
+    /// Mac sat on "Updating WizardOS" for 10+ minutes with no estimate). The Host's journal (os-updates/journal.json)
+    /// says which phase the update is in; WizardFirstInstall.osUpdateLeft turns that into seconds by its phases and the
+    /// bar counts them (heldSeconds), so the setup page's own estimate (from the bar's pace) comes out right too.
+    static var osUpdateJournalURL: URL { WizardShared.supportDir.appendingPathComponent("os-updates/journal.json") }
+    static func firstSetupUpdateLine(_ p: WizardFirstInstall, journal: [String: Any]? = nil, now: Date = Date()) -> String {
+        let name = WizardOSName.text
+        let state = WizardUpdate.json(testerFirstSetupURL)["state"] as? String
+        if state == "page" { p.heldSeconds = 0; return "Starting \(name)" }
+        guard let left = WizardFirstInstall.osUpdateLeft(journal: journal ?? WizardUpdate.json(osUpdateJournalURL), now: now) else {
+            p.heldSeconds = 0
+            return "Checking for a \(name) update"
+        }
+        p.heldSeconds = left
+        let words = WizardFirstInstall.timeLeft(left)
+        return "Updating \(name) · \(words.prefix(1).lowercased())\(words.dropFirst())"
     }
 
     func load(_ url: URL) {

@@ -64,7 +64,9 @@ final class OSUpdates {
         }
         onChange()
     }
-    private func phase(_ p: String) { log("WizardOS update: \(p)"); save(["phase": p]) }
+    /// `phaseAt`: when this phase began (updatedAt moves on every save), so the window can say how long is left at
+    /// first setup (WizardFirstInstall.osUpdateLeft).
+    private func phase(_ p: String) { log("WizardOS update: \(p)"); save(["phase": p, "phaseAt": Date().timeIntervalSince1970]) }
 
     /// Every device shows the update from the App Manager's `host_update` (wizard-ctl update-phase writes it in the
     /// guest). Only possible while WizardOS runs; the web keeps the last step it saw while it is away.
