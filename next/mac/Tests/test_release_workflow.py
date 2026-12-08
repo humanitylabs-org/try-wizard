@@ -695,7 +695,7 @@ class EarlyPromotion(unittest.TestCase):
         promote = js['promote']
         self.assertIn('Promoted early by @$GITHUB_ACTOR (skipped the 72h soak)', promote)
         self.assertLess(promote.index('put mac/appcast.xml'), promote.index('Promoted early by'))
-        self.assertIn('Make a Mac tester build public now', (ROOT / 'next/mac/DOWNLOADS.md').read_text())
+        self.assertIn('**Actions › Mac promote › Run workflow** with a build number', (ROOT / 'next/mac/DOWNLOADS.md').read_text())
 
 
 class StageRelease(unittest.TestCase):
