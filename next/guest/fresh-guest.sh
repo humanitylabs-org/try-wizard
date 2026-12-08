@@ -80,7 +80,7 @@ wait_up() {   # the control channel (wizard-ctl ping) and the developer root she
   local s=$(date +%s) p r
   while :; do
     kill -0 "$VM" 2>/dev/null || { echo "VM stopped"; tail -40 "$W/vmrun.log"; return 1; }
-    p=$(ctl ping 10 2>/dev/null | tr -d '\r\n'); r=$(echo 'echo up' | GSH_TIMEOUT=10 gsh 2>/dev/null | tr -d '\r\n')
+    p=$(ctl ping 10 2>/dev/null | tr -d '\r\n' || true); r=$(echo 'echo up' | GSH_TIMEOUT=10 gsh 2>/dev/null | tr -d '\r\n' || true)
     [ "$p" = pong ] && [ "$r" = up ] && break
     (( $(date +%s) - s < ${1:-1800} )) || { echo "after ${1:-1800}s: control channel '${p:0:40}', root shell '${r:0:40}'"; return 1; }
     sleep 10
