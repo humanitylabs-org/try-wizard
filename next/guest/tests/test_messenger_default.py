@@ -205,6 +205,22 @@ class FreshMacAfterTheSetupMove(unittest.TestCase):
         self.assertIn('wizard-messenger wizard-messenger.path ', (ROOT / 'build-image.sh').read_text())
 
 
+class PhoneBannerDoor(unittest.TestCase):
+    """wizard-ux phone-banner.js on a fresh Mac: the window's door relays the setup page's phone status and start."""
+    def test_window_door_relays_setup_phone_as_loopback_caller(self):
+        conf = (ROOT / 'overlay/opt/wizard/local-proxy.conf').read_text()
+        window = conf[conf.index('listen unix:/run/wizard-local-proxy/window.sock;'):conf.index('listen 127.0.0.1:8924;')]
+        self.assertIn('location = /wizard/mac-setup/phone {', window)
+        self.assertIn('proxy_pass http://127.0.0.1:8930/api/phone;', window)
+        self.assertIn('location = /wizard/mac-setup/phone/start {', window)
+        self.assertIn('proxy_pass http://127.0.0.1:8930/api/phone/start;', window)
+        self.assertIn('proxy_set_header Origin http://127.0.0.1:8930;', window)
+        self.assertIn('proxy_set_header X-Forwarded-For "";', window)
+        # Never on the guest-loopback listener any VM program can reach.
+        self.assertEqual(conf.count('/wizard/mac-setup/phone'), 2 + conf[:conf.index('location = /wizard/mac-setup')].count('/wizard/mac-setup/phone'))
+        self.assertIn('opt/wizard/local-proxy.conf', (ROOT / 'code-update.py').read_text())
+
+
 class WamInstall(unittest.TestCase):
     def test_runs_the_owners_wam_install_and_raises_on_failure(self):
         seen = []
