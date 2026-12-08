@@ -48,6 +48,8 @@ CODE = (
     'opt/wizard/bin/wizard-update-to',
     # Messenger on a new Mac (try-wizard#308): installed once at first launch; a Mac already set up gets nothing.
     'etc/systemd/system/wizard-messenger.service',
+    # ...and checked again whenever setup.json changes (a Mac whose setup finishes on this boot gets it too).
+    'etc/systemd/system/wizard-messenger.path',
     # Apps installed before the Tailscale sign-in trust the tailnet name after it (try-wizard#325): `wizard-apps
     # trust-hosts` at boot and on every App Manager publish.
     'etc/systemd/system/wizard-app-trust.service',

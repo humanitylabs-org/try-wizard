@@ -372,13 +372,44 @@ def write_json(path: Path, doc: dict) -> None:
     tmp.replace(path)
 
 
+MESSENGER_UNIT = Path("/etc/systemd/system/wizard-messenger.service")
+
+
+def set_up_before_messenger() -> bool:
+    """True only on a Mac whose setup finished before this disk had Messenger's install (an existing Mac that got it in
+    a guest update, try-wizard#308). Not "setup.json says done": on a fresh Mac the first run can come after setup is
+    done (8 Dec, 0.8.71: the first-setup WizardOS update and WizardOS's setup page, try-wizard#369/#374/#376, moved
+    setup ahead of it; a run cut short before it decided, an App Manager swapped under it), and that Mac is new. The
+    unit file is on a fresh disk from the factory (or the first install's bundled guest update, before setup), and an
+    existing Mac gets it from a guest update after its setup. A done setup with no finish time is from before those."""
+    setup = read_json(SETUP_STATE)
+    if not setup.get("done"):
+        return False
+    finished = setup.get("finishedAt")
+    if not isinstance(finished, (int, float)):
+        return True
+    try:
+        arrived = MESSENGER_UNIT.stat().st_mtime
+    except OSError:
+        return False
+    return finished < arrived
+
+
 def messenger_decision() -> dict:
-    """Decided once per Mac: due on a new Mac (its setup not done yet), skipped on one already set up."""
+    """Decided once per Mac: due on a new Mac (setup not done, or done after this disk had Messenger's install),
+    skipped on one set up before. A 'skipped' made by the older rule (setup.json done) on a new Mac is decided again."""
     doc = read_json(MESSENGER_STATUS)
-    if doc.get("state") in ("due", "done", "skipped"):
+    if doc.get("state") in ("due", "done"):
         return doc
-    new = not read_json(SETUP_STATE).get("done")
-    doc = {"app": MESSENGER, "new_box": new, "decided": int(time.time()), "state": "due" if new else "skipped"}
+    if doc.get("state") == "skipped" and (doc.get("rule") == 2 or set_up_before_messenger()):
+        return doc
+    new = not set_up_before_messenger()
+    was = doc.get("state")
+    doc = {"app": MESSENGER, "new_box": new, "decided": int(time.time()), "state": "due" if new else "skipped",
+           "rule": 2}
+    if was:
+        doc["was"] = was
+        say("messenger: decided again (was", was + "): this Mac's setup finished after Messenger's install arrived")
     write_json(MESSENGER_STATUS, doc)
     return doc
 
@@ -535,12 +566,25 @@ def wam_install(ref: str) -> None:
         raise RuntimeError(((r.stderr or "") + (r.stdout or "")).strip()[-300:] or f"wam install exited {r.returncode}")
 
 
+def messenger_containers_up() -> bool:
+    """Messenger's own containers run (compose project messenger_<store>). Stock Runtipi (WizardOS 0.3.711, For
+    testers) can read an app with a finished one-shot job as 'stopped' while it serves: never reinstall that."""
+    try:
+        return bool(docker("ps", "-q", "--filter", "status=running",
+                           "--filter", f"label=com.docker.compose.project={MESSENGER}_{cli.STORE}").stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def messenger_running(c, wait: int = 1) -> str:
     """Runtipi's status of Messenger ('running', 'installing', 'stopped', 'missing', ...)."""
     try:
-        return c.runtipi().wait_status(f"{MESSENGER}:{cli.STORE}", {"running"}, wait)
+        status = c.runtipi().wait_status(f"{MESSENGER}:{cli.STORE}", {"running"}, wait)
     except Exception as e:  # noqa: BLE001 - App Manager not answering yet
-        return f"unknown ({type(e).__name__})"
+        status = f"unknown ({type(e).__name__})"
+    if status != "running" and messenger_containers_up():
+        return "running"
+    return status
 
 
 def ensure_messenger_up(c) -> None:

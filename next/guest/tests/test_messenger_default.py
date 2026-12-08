@@ -2,7 +2,9 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 import sys
+import time
 import tempfile
 import types
 import unittest
@@ -27,11 +29,17 @@ class FreshApps:
 
 
 class Box:
-    def __init__(self, td, installed=(), fail=0, setup_done=False, record=None):
+    def __init__(self, td, installed=(), fail=0, setup_done=False, record=None, setup=None, unit_at=None):
         self.td = Path(td); self.have = set(installed); self.fail = fail; self.calls = []
-        (self.td / 'setup.json').write_text(json.dumps({'done': True}) if setup_done else '{}')
+        self.setup(setup if setup is not None else ({'done': True} if setup_done else {}))
+        unit = self.td / 'wizard-messenger.service'; unit.write_text('[Unit]\n')
+        if unit_at is not None:
+            os.utime(unit, (unit_at, unit_at))
         self.fresh = FreshApps(record)
         self.ups = []
+
+    def setup(self, doc):
+        (self.td / 'setup.json').write_text(json.dumps(doc))
 
     def install(self, ref):
         self.calls.append(ref)
@@ -46,6 +54,7 @@ class Box:
         with patch.dict(sys.modules, mods), patch.object(wam, 'fresh_apps', self.fresh, create=True), \
                 patch.object(apps, 'MESSENGER_STATUS', self.td / 'messenger.json'), \
                 patch.object(apps, 'SETUP_STATE', self.td / 'setup.json'), \
+                patch.object(apps, 'MESSENGER_UNIT', self.td / 'wizard-messenger.service'), \
                 patch.object(apps, 'MESSENGER_IMAGES', self.td / 'messenger-images.json'), \
                 patch.object(cli, 'Config', return_value=config, create=True), \
                 patch.object(apps, 'wam_install', side_effect=self.install), \
@@ -61,7 +70,7 @@ class Box:
 class MessengerRunsAndIsOnTheRail(unittest.TestCase):
     """Miguel's 0.8.58 Mac (8 Dec): setup ended with only Wizard in the app rail. Listed as installed is not enough:
     Messenger must run and be in apps.json (wam links) before it is marked done."""
-    def up(self, statuses, start_ok=True):
+    def up(self, statuses, start_ok=True, containers_up=False):
         seq = list(statuses); calls = []
         rt = types.SimpleNamespace(
             wait_status=lambda urn, want, t: seq.pop(0) if len(seq) > 1 else seq[0],
@@ -70,6 +79,7 @@ class MessengerRunsAndIsOnTheRail(unittest.TestCase):
         def run(cmd, **kw):
             calls.append(tuple(cmd[1:])); return types.SimpleNamespace(returncode=0, stdout='', stderr='')
         with patch.object(cli, 'STORE', 'wizardapps', create=True), patch.object(apps.subprocess, 'run', side_effect=run), \
+                patch.object(apps, 'messenger_containers_up', return_value=containers_up), \
                 patch.object(apps, 'wam_install', side_effect=lambda ref: calls.append(('install', ref))):
             apps.ensure_messenger_up(c)
         return calls
@@ -85,6 +95,10 @@ class MessengerRunsAndIsOnTheRail(unittest.TestCase):
         self.assertIn(('uninstall', 'messenger', '--force'), calls)
         self.assertIn(('install', 'humanitylabs-org/wizard-messenger'), calls)
         self.assertEqual(calls[-1], ('links',))
+
+    def test_serving_messenger_that_stock_runtipi_reads_stopped_is_never_reinstalled(self):
+        # WizardOS 0.3.711 (stock Runtipi, For testers): a finished one-shot job reads the app as stopped.
+        self.assertEqual(self.up(['stopped'], containers_up=True), [('links',)])
 
     def test_a_new_mac_is_marked_done_only_after_messenger_is_up(self):
         with tempfile.TemporaryDirectory() as td:
@@ -135,6 +149,60 @@ class MessengerOnANewMac(unittest.TestCase):
             box = Box(td, record=None)
             self.assertEqual(box.run()['state'], 'done')
             self.assertIsNone(box.fresh.doc)
+
+
+class FreshMacAfterTheSetupMove(unittest.TestCase):
+    """8 Dec, Try Wizard 0.8.71 / WizardOS 0.3.707 -> 0.3.711: a fresh Mac had no Messenger. Since try-wizard#369/#374/
+    #376 setup runs on WizardOS's setup page after a first-setup WizardOS update, so the owner can finish setup before
+    fetch-messenger first decides; the old rule (setup.json done = an existing Mac) then skipped it for good."""
+    def test_fresh_disk_early_handoff_first_setup_update_then_setup_done(self):
+        with tempfile.TemporaryDirectory() as td:
+            factory = time.time() - 3600
+            # Fresh disk: unit from the factory; the Mac window hands over name and brain (done: false).
+            box = Box(td, unit_at=factory, setup={'name': 'Bob', 'verified': False, 'done': False}, fail=10 ** 6)
+            box.fail = 0
+            # First-setup WizardOS update + `wam setup-page` happen; fetch-messenger's first runs are cut short (App
+            # Manager swapped under it) before it decides, and the owner finishes setup on WizardOS's page meanwhile.
+            box.setup({'name': 'Bob', 'verified': True, 'done': True, 'finishedAt': time.time() - 60})
+            self.assertEqual(box.run()['state'], 'done')
+            self.assertEqual(box.calls, ['humanitylabs-org/wizard-messenger'])
+            self.assertTrue(box.status()['new_box'])
+
+    def test_a_skipped_fresh_mac_is_decided_again(self):
+        # The Mac Miguel set up tonight: messenger.json 'skipped' by the old rule, setup finished after the unit came.
+        with tempfile.TemporaryDirectory() as td:
+            box = Box(td, unit_at=time.time() - 7200, setup={'done': True, 'finishedAt': time.time() - 1200})
+            (Path(td) / 'messenger.json').write_text(json.dumps(
+                {'app': 'messenger', 'new_box': False, 'decided': int(time.time() - 1100), 'state': 'skipped'}))
+            doc = box.run()
+            self.assertEqual(doc['state'], 'done')
+            self.assertEqual(box.status()['was'], 'skipped')
+            self.assertEqual(box.calls, ['humanitylabs-org/wizard-messenger'])
+
+    def test_an_existing_mac_updated_after_its_setup_still_gets_nothing(self):
+        # Set up in November, the unit arrived with a guest update today: not a new Wizard, skipped and stays so.
+        with tempfile.TemporaryDirectory() as td:
+            box = Box(td, unit_at=time.time() - 600, setup={'done': True, 'finishedAt': time.time() - 30 * 86400})
+            self.assertEqual(box.run()['state'], 'skipped')
+            self.assertEqual(box.run()['state'], 'skipped')
+            self.assertEqual(box.calls, [])
+            # An old 'skipped' (no rule) on such a Mac is kept, not decided again.
+            (Path(td) / 'messenger.json').write_text(json.dumps({'state': 'skipped', 'new_box': False}))
+            self.assertEqual(box.run()['state'], 'skipped')
+            self.assertEqual(box.calls, [])
+
+    def test_setup_done_on_this_boot_before_the_first_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            box = Box(td, unit_at=time.time() - 300, setup={'done': True, 'finishedAt': time.time() - 5})
+            self.assertEqual(box.run()['state'], 'done')
+
+    def test_path_unit_starts_it_again_when_setup_changes(self):
+        unit = (ROOT / 'overlay/etc/systemd/system/wizard-messenger.path').read_text()
+        self.assertIn('PathChanged=/var/lib/wizard/setup.json', unit)
+        self.assertIn('Unit=wizard-messenger.service', unit)
+        self.assertIn("'etc/systemd/system/wizard-messenger.path'", (ROOT / 'build-code-payload.py').read_text())
+        self.assertIn("run(['systemctl', 'enable', 'wizard-messenger.path']", (ROOT / 'code-update.py').read_text())
+        self.assertIn('wizard-messenger wizard-messenger.path ', (ROOT / 'build-image.sh').read_text())
 
 
 class WamInstall(unittest.TestCase):
@@ -308,7 +376,7 @@ class FactoryAndImage(unittest.TestCase):
         self.assertIn('User=wizard', unit)
         self.assertIn('ExecStart=/opt/wizard/bin/wizard-apps fetch-messenger', unit)
         self.assertIn('WantedBy=multi-user.target', unit)
-        self.assertRegex((ROOT / 'build-image.sh').read_text(), r'wizard-provision wizard-messenger wizard-voice ')
+        self.assertRegex((ROOT / 'build-image.sh').read_text(), r'wizard-provision wizard-messenger wizard-messenger.path wizard-voice ')
 
     def test_guest_update_carries_and_enables_the_unit(self):
         self.assertIn("'etc/systemd/system/wizard-messenger.service'", (ROOT / 'build-code-payload.py').read_text())
