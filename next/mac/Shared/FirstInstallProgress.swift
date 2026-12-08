@@ -59,6 +59,10 @@ public final class WizardFirstInstall {
     private var downloadRate = Rate()
     private var unpackRate = Rate()
     private var checkRate = Rate()
+    /// A wait this install does not measure itself: the Host's first-setup WizardOS update (OSUpdates), seconds it
+    /// still needs by its phases (`osUpdateLeft`), set by the window while that update holds setup; 0 otherwise. It
+    /// counts on top of the stages, so the bar keeps an honest slope instead of sitting at the end for ten minutes.
+    public var heldSeconds: Double = 0
     private var lastFraction = 0.0
     private var lastAt: Date?
     private var shownLeft: Double?
@@ -129,7 +133,29 @@ public final class WizardFirstInstall {
             left += stage == .upgrade ? timed(typical.upgradeSeconds, now.timeIntervalSince(stageStarted)) : typical.upgradeSeconds
         }
         left += stage == .start ? timed(typical.startSeconds, now.timeIntervalSince(stageStarted)) : typical.startSeconds
-        return left
+        return left + max(0, heldSeconds)
+    }
+
+    /// The Host's first-setup WizardOS update (os-updates/journal.json), by its phases: how long it typically takes
+    /// from here, the WizardOS restart after it included. Only its phases are known (no byte count); each is on the
+    /// long side, like the stages. Measured: the live copy takes seconds, a release update 5-10 minutes (0.3.707 ->
+    /// 0.3.716 on 8 Dec sat past 10), "quick" releases (no new images) 2-3. nil: no update is running (the journal
+    /// is at another phase, or there is none).
+    public static let osUpdatePhases: [(name: String, seconds: Double)] = [
+        ("stopping", 60), ("copying", 30), ("booting", 90), ("updating", 600), ("verifying", 60)]
+    public static let osUpdateQuickSeconds = 180.0
+    public static func osUpdateLeft(journal: [String: Any], now: Date = Date(), typical: Typical = Typical()) -> Double? {
+        guard let phase = journal["phase"] as? String,
+              let i = osUpdatePhases.firstIndex(where: { $0.name == phase }) else { return nil }
+        let at = (journal["phaseAt"] as? Double) ?? (journal["updatedAt"] as? Double) ?? now.timeIntervalSince1970
+        let elapsed = max(0, now.timeIntervalSince1970 - at)
+        func seconds(_ j: Int) -> Double {
+            osUpdatePhases[j].name == "updating" && journal["quick"] as? Bool == true ? osUpdateQuickSeconds : osUpdatePhases[j].seconds
+        }
+        let probe = WizardFirstInstall(now: now, typical: typical)
+        var left = probe.timed(seconds(i), elapsed)
+        for j in (i + 1)..<osUpdatePhases.count { left += seconds(j) }
+        return left + typical.startSeconds
     }
 
     /// Time left in a stage known only by its typical length: counts down, then (in its last `overrunSeconds`) fades
