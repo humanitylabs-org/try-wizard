@@ -84,6 +84,84 @@ class HostWiring(unittest.TestCase):
         self.assertIn("'opt/wizard/bin/wizard-ctl',", (ROOT / 'next/guest/build-code-payload.py').read_text())
 
 
+class FirstSetupEndsOnTheShownRelease(unittest.TestCase):
+    """A fresh install ends on exactly the WizardOS release whose setup page the Mac showed (Miguel, 8 Dec 2026: the
+    page was 0.3.710's, the Wizard stayed on the disk's 0.3.707)."""
+    app = (MAC / 'App/main.swift').read_text()
+    host = (MAC / 'Host/OSUpdates.swift').read_text()
+    shared = (MAC / 'Shared/EarlySetup.swift').read_text()
+
+    def test_page_fetch_records_the_release_it_resolved(self):
+        f = self.shared.split('public static func fetch(', 1)[1].split('\n    }\n', 1)[0]
+        self.assertIn('recordShown(cache, version: version, commit: commit)', f)
+        self.assertLess(f.index('recordShown('), f.index('if let page = cached('))   # cached pages count too
+        self.assertIn('static let shownFile = ".shown-release.json"', self.shared)   # dot: kept by install()'s clean-up
+
+    def test_request_carries_the_shown_release(self):
+        b = self.app.split('static func markTesterFirstSetupUpdate() {', 1)[1].split('\n    }\n', 1)[0]
+        self.assertIn('WizardSetupPageSource.shownRelease(WizardEarlySetup.pageCache) { f["release"] = shown }', b)
+
+    def test_target_rule(self):
+        b = self.host.split('static func firstSetupTarget(', 1)[1].split('\n    }\n', 1)[0]
+        self.assertIn('guard let want = shown ?? channel, isVersion(want) else { return nil }', b)
+        self.assertIn('return installed.isEmpty || newer(want, than: installed) ? want : nil', b)
+
+    def test_install_asks_for_exactly_the_target(self):
+        b = self.host.split('private func install(kind: String) {', 1)[1].split('\n    }\n', 1)[0]
+        self.assertIn('kind == "first-setup" && Self.isVersion(target) ? "update-to \\(target)" : "update-now"', b)
+        self.assertIn('== "unknown"', b)   # a guest without update-to: Update now instead
+
+
+class WizardUpdateTo(unittest.TestCase):
+    """wizard-ctl update-to <version> -> wizard-update-to: the App Manager's updates.apply(target=<version>)."""
+    script = ROOT / 'next/guest/overlay/opt/wizard/bin/wizard-update-to'
+
+    def run_it(self, version, installed='0.3.707', mirror_has=True):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            pkg = d / 'wam'; pkg.mkdir()
+            (pkg / '__init__.py').write_text('')
+            (pkg / 'updates.py').write_text(
+                'import json, os\n'
+                f'def _key(v): return tuple(int(x) for x in v.split("."))\n'
+                f'def status(fresh=False): return {{"installed": {installed!r}}}\n'
+                'def apply(target=None, anyway=False):\n'
+                '    open(os.environ["CALLS"], "a").write(f"{target} {anyway}\\n"); return {"started": True}\n')
+            launcher = d / 'wam-launcher'
+            launcher.write_text(f'#!/usr/bin/env bash\ncd "{d}" && exec "python3" -m wam "$@"\n')
+            b = d / 'bin'; b.mkdir()
+            (b / 'curl').write_text('#!/bin/bash\n' + ('exit 0\n' if mirror_has else 'exit 22\n')); (b / 'curl').chmod(0o755)
+            env = {**os.environ, 'PATH': f'{b}:{os.environ["PATH"]}', 'WAM_LAUNCHER': str(launcher),
+                   'CALLS': str(d / 'calls'), 'UPDATE_TO_WAIT': '0'}
+            out = subprocess.run(['bash', str(self.script), version], capture_output=True, text=True, env=env, timeout=30).stdout
+            calls = (d / 'calls').read_text() if (d / 'calls').exists() else ''
+            return json.loads(out.strip().splitlines()[-1]), calls
+
+    def test_installs_exactly_the_version(self):
+        out, calls = self.run_it('0.3.710')
+        self.assertTrue(out['started'])
+        self.assertEqual(calls, '0.3.710 True\n')
+
+    def test_never_backwards(self):
+        out, calls = self.run_it('0.3.700')
+        self.assertFalse(out['started'])
+        self.assertEqual(calls, '')
+
+    def test_waits_for_the_mirror(self):
+        out, calls = self.run_it('0.3.710', mirror_has=False)
+        self.assertIn('not in the release mirror', out['error'])
+        self.assertEqual(calls, '')
+
+    def test_rejects_non_versions(self):
+        out, _ = self.run_it('0.3.710; rm -rf /')
+        self.assertIn('error', out)
+
+    def test_wizard_ctl_routes_it(self):
+        ctl = CTL.read_text()
+        self.assertIn('/opt/wizard/bin/wizard-update-to "$arg1"', ctl)
+        self.assertIn("'opt/wizard/bin/wizard-update-to',", (ROOT / 'next/guest/build-code-payload.py').read_text())
+
+
 class TesterFirstSetupUpdate(unittest.TestCase):
     """Every fresh install: the newest WizardOS of the guest's channel goes on before first setup (the phone joins it)."""
     app = (MAC / 'App/main.swift').read_text()
@@ -116,7 +194,11 @@ class TesterFirstSetupUpdate(unittest.TestCase):
         self.assertIn('guard f["state"] as? String == "wanted" else { return false }', b)
         self.assertNotIn('c == "latest"', b)   # no longer needs the For testers channel
         self.assertIn('if Self.testersChannel, Self.journal()["testersChannel"] == nil, now - seen < 2 * 60 { return true }', b)
-        self.assertIn('self.run(kind: "manual", target: target)', b)
+        self.assertIn('self.run(kind: "first-setup", target: target)', b)
+        # Not Automatic's question (a fresh box is on Ask me, so it never named a release: Miguel's Mac, 8 Dec).
+        self.assertNotIn('vm.control("update-check"', b)
+        self.assertIn('vm.control("update-status"', b)
+        self.assertIn('let shown = (f["release"] as? String)', b)
         self.assertIn('now - seen > 10 * 60', b)
         self.assertIn('setFirstSetup("wanted", extra: ["seen": now])', b)
         tick = self.body(self.host, 'private func tick()')

@@ -44,6 +44,8 @@ CODE = (
     'opt/wizard/bin/wizard-apps',
     # The Mac's control channel: a tester install (mac.sh beta) moves the guest to the For testers channel with it.
     'opt/wizard/bin/wizard-ctl',
+    # First setup ends on exactly the release whose setup page the Mac showed (wizard-ctl update-to).
+    'opt/wizard/bin/wizard-update-to',
     # Messenger on a new Mac (try-wizard#308): installed once at first launch; a Mac already set up gets nothing.
     'etc/systemd/system/wizard-messenger.service',
     # Apps installed before the Tailscale sign-in trust the tailnet name after it (try-wizard#325): `wizard-apps

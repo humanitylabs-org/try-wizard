@@ -2017,7 +2017,9 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     static func markTesterFirstSetupUpdate() {
         try? FileManager.default.createDirectory(at: testerFirstSetupURL.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
-        let f: [String: Any] = ["state": "wanted", "at": Date().timeIntervalSince1970]
+        var f: [String: Any] = ["state": "wanted", "at": Date().timeIntervalSince1970]
+        // The release whose setup page this install showed: setup ends on exactly it (never on an older one).
+        if let shown = WizardSetupPageSource.shownRelease(WizardEarlySetup.pageCache) { f["release"] = shown }
         if let d = try? JSONSerialization.data(withJSONObject: f) { try? d.write(to: testerFirstSetupURL, options: .atomic) }
     }
     /// Setup waits while the Host's first-setup update is wanted or running, at most 40 minutes (never stuck).
