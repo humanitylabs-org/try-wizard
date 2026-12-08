@@ -277,22 +277,35 @@ final class OSUpdates {
         if Self.testersChannel, Self.journal()["testersChannel"] == nil, now - seen < 2 * 60 { return true }
         guard !firstSetupAsked else { return true }
         firstSetupAsked = true
-        vm.control("update-check", timeout: 120) { [weak self] data in
+        // Not `update-check`: that is Automatic's question and a fresh box is on Ask me, so it never named a release
+        // and setup stayed on the disk's WizardOS (Miguel's Mac, 8 Dec: 0.3.707 with 0.3.710's setup page shown).
+        // The target is the release whose setup page this install showed (`release`, resolved once by Wizard.app),
+        // else the channel's current release; never older than what is installed.
+        let shown = (f["release"] as? String).flatMap { Self.isVersion($0) ? $0 : nil }
+        vm.control("update-status", timeout: 120) { [weak self] data in
             guard let self else { return }
             self.firstSetupAsked = false
             guard let st = Self.object(data), st["error"] == nil else { return }   // asked again on the next tick
             let installed = st["installed"] as? String ?? ""
-            guard self.blocked == nil, st["installing"] as? Bool != true, let target = st["latest"] as? String,
-                  Self.isVersion(target), st["update_available"] as? Bool == true || Self.newer(target, than: installed) else {
-                log("WizardOS update: first setup, nothing newer than \(installed)")
+            let channel = (st["latest"] as? String).flatMap { Self.isVersion($0) ? $0 : nil }
+            guard self.blocked == nil, st["installing"] as? Bool != true,
+                  let target = Self.firstSetupTarget(shown: shown, channel: channel, installed: installed) else {
+                log("WizardOS update: first setup, nothing newer than \(installed) (setup page \(shown ?? "-"), channel \(channel ?? "-"))")
                 self.finishFirstSetup("up to date"); return
             }
-            log("WizardOS update: first setup, updating \(installed) to \(target) before setup")
-            self.setFirstSetup("running")
-            self.run(kind: "manual", target: target)
+            log("WizardOS update: first setup, updating \(installed) to \(target) before setup (setup page \(shown ?? "-"))")
+            self.setFirstSetup("running", extra: ["target": target])
+            self.run(kind: "first-setup", target: target)
             if !self.busy { self.finishFirstSetup("update did not start") }
         }
         return true
+    }
+
+    /// The release a fresh install's first setup updates to: the one whose setup page it showed, else the channel's;
+    /// nil when that is not newer than the installed one (never backwards).
+    static func firstSetupTarget(shown: String?, channel: String?, installed: String) -> String? {
+        guard let want = shown ?? channel, isVersion(want) else { return nil }
+        return installed.isEmpty || newer(want, than: installed) ? want : nil
     }
 
     // MARK: Automatic: only at night, only on Automatic, with a 5-minute heads-up
@@ -673,20 +686,33 @@ final class OSUpdates {
     private func install(kind: String) {
         phase("updating")
         save(["updateStartedAt": Date().timeIntervalSince1970])
-        vm.control(kind == "auto" ? "update-auto" : "update-now", timeout: 600) { [weak self] data in
+        // First setup installs exactly its target (wizard-ctl update-to); a guest without update-to answers "unknown"
+        // and gets Update now (the channel's release) instead.
+        let target = Self.journal()["target"] as? String ?? ""
+        let command = kind == "auto" ? "update-auto" : kind == "first-setup" && Self.isVersion(target) ? "update-to \(target)" : "update-now"
+        vm.control(command, timeout: 900) { [weak self] data in
             guard let self else { return }
-            let res = Self.object(data) ?? [:]
-            guard res["started"] as? Bool == true else {
-                try? FileManager.default.removeItem(at: Self.copyURL)
-                let why = (res["error"] as? String) ?? (res["note"] as? String) ?? (res["skipped"] as? String)
-                    ?? (res["update_available"] as? Bool == false ? "already up to date" : "the App Manager didn't start it")
-                self.finish(result: "skipped", reason: "The update didn't start: \(why).")
+            if command.hasPrefix("update-to"),
+               data.map({ String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }) == "unknown" {
+                log("WizardOS update: this guest has no update-to; Update now instead")
+                self.vm.control("update-now", timeout: 600) { [weak self] data in self?.started(Self.object(data) ?? [:]) }
                 return
             }
-            if let quick = res["quick"] as? Bool { self.save(["quick": quick]) }
-            self.tellGuest(phase: "updating")
-            self.monitor(started: Date())
+            self.started(Self.object(data) ?? [:])
         }
+    }
+
+    private func started(_ res: [String: Any]) {
+        guard res["started"] as? Bool == true else {
+            try? FileManager.default.removeItem(at: Self.copyURL)
+            let why = (res["error"] as? String) ?? (res["note"] as? String) ?? (res["skipped"] as? String)
+                ?? (res["update_available"] as? Bool == false ? "already up to date" : "the App Manager didn't start it")
+            finish(result: "skipped", reason: "The update didn't start: \(why).")
+            return
+        }
+        if let quick = res["quick"] as? Bool { save(["quick": quick]) }
+        tellGuest(phase: "updating")
+        monitor(started: Date())
     }
 
     /// Poll the App Manager until the installer is done; then read back what is installed and served.

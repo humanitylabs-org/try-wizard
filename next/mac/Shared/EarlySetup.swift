@@ -412,6 +412,7 @@ public enum WizardSetupPageSource {
             guard let version = stableVersion(data) else { done(nil); return }
             get(manifestURL(version)) { manifest in
                 guard let commit = pinnedCommit(manifest) else { done(nil); return }
+                recordShown(cache, version: version, commit: commit)
                 if let page = cached(cache, commit: commit) { done(page); return }
                 get(archiveURL(commit)) { archive in
                     guard let archive, !archive.isEmpty else { done(nil); return }
@@ -419,6 +420,26 @@ public enum WizardSetupPageSource {
                 }
             }
         }
+    }
+
+    /// The WizardOS release whose setup page this install showed (Miguel, 8 Dec 2026: a fresh Mac ended on its disk's
+    /// 0.3.707 while the page it showed was 0.3.710's). Resolved once, here; the first-setup update installs exactly
+    /// this release (Host/OSUpdates.swift firstSetupUpdateOnce via first-setup-update.json `release`).
+    static let shownFile = ".shown-release.json"
+    public static func recordShown(_ cache: URL, version: String, commit: String) {
+        try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        let doc: [String: Any] = ["version": version, "commit": commit, "at": Date().timeIntervalSince1970]
+        if let d = try? JSONSerialization.data(withJSONObject: doc) {
+            try? d.write(to: cache.appendingPathComponent(shownFile), options: .atomic)
+        }
+    }
+    /// The release recorded by `recordShown` within `maxAge` seconds, or nil.
+    public static func shownRelease(_ cache: URL, maxAge: TimeInterval = 12 * 3600, now: Date = Date()) -> String? {
+        guard let d = try? Data(contentsOf: cache.appendingPathComponent(shownFile)),
+              let doc = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              let v = doc["version"] as? String, let at = doc["at"] as? Double,
+              now.timeIntervalSince1970 - at < maxAge, stableVersion(Data(v.utf8)) == v else { return nil }
+        return v
     }
 
     /// Unpacks the archive next to the cache and swaps it in as `<cache>/<commit>`; older commits are removed.
