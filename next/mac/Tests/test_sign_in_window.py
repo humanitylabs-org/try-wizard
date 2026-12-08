@@ -21,9 +21,8 @@ class SignInWindow(unittest.TestCase):
 
     def test_reached_through_the_native_bridge_only(self):
         self.assertIn('NativeBridge.shared.register("signin.")', MAIN)
-        # Only trusted documents (WizardOS's setup page among them) reach it; the app's own copy of the page is gone.
-        self.assertIn('let admitted = owner?.web === web && owner?.allowsNative(message.frameInfo) == true', MAIN)
-        self.assertNotIn('allowsSetupSignIn', MAIN)
+        # WizardOS's setup page shown during the download (wizard-setup://, fetched at the release pin) may ask too.
+        self.assertIn('method.hasPrefix("signin.") && owner?.allowsSetupSignIn(message.frameInfo) == true', MAIN)
         self.assertNotIn("WKScriptMessageHandler", SIGNIN)
 
     def test_window_is_private_and_google_goes_to_the_browser(self):
