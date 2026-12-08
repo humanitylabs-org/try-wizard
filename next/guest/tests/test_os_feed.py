@@ -90,7 +90,9 @@ class OSFeed(unittest.TestCase):
         self.env = {**os.environ, 'PATH': f'{bin_dir}:{os.environ["PATH"]}', 'STUB_BUCKET_DIR': str(self.bucket),
                     'DOWNLOADS': f'http://127.0.0.1:{server.server_address[1]}', 'BUCKET': 'aiwizards-downloads',
                     'CLOUDFLARE_ACCOUNT_ID': 'acct', 'ENDPOINT': 'http://stub', 'GITHUB_STEP_SUMMARY': '',
-                    'GITHUB_OUTPUT': str(self.dir / 'output')}
+                    'GITHUB_OUTPUT': str(self.dir / 'output'),
+                    # WizardOS releases/stable (public mirror), served by the same stub site; absent until a test puts it.
+                    'WIZARDOS_STABLE_URL': f'http://127.0.0.1:{server.server_address[1]}/wizardos-stable'}
         self.env.pop('GITHUB_STEP_SUMMARY')
         # The public disk today: os/latest.json = 0.4.0.
         (self.bucket / 'os').mkdir()
@@ -240,6 +242,30 @@ class OSFeed(unittest.TestCase):
             r, v = self.plan(event, schedule)
             self.assertEqual((r.returncode, v), (0, ''), r.stderr)
             self.assertIn('only the release train', r.stdout)
+
+    def test_the_train_builds_a_disk_when_wizardos_stable_moved_past_the_disks(self):
+        # A new Mac should not need a WizardOS update at first setup: os/ carries 0.3.707, os-beta/ 0.3.710, stable is
+        # 0.3.716 -> the 6-hourly train builds the next free disk. Equal or older stable: train only.
+        self.put('os/latest.json', json.dumps({'version': '0.6.5', 'wizardosRelease': '0.3.707'}).encode())
+        self.put('os-beta/latest.json', json.dumps({'version': '0.6.6', 'wizardosRelease': '0.3.710'}).encode())
+        self.put('wizardos-stable', b'0.3.716\n')
+        r, v = self.plan('schedule', '17 */6 * * *')
+        self.assertEqual((r.returncode, v), (0, '0.6.7'), r.stderr + r.stdout)
+        self.assertIn('stable is 0.3.716', r.stdout)
+        for stable in (b'0.3.710\n', b'0.3.709\n'):
+            self.put('wizardos-stable', stable)
+            r, v = self.plan('schedule', '17 */6 * * *')
+            self.assertEqual((r.returncode, v), (0, ''), r.stderr + r.stdout)
+            self.assertIn('already carry WizardOS 0.3.710', r.stdout)
+        # Stable unreadable or not a version: the train still runs, nothing is built, nothing fails.
+        self.put('wizardos-stable', b'<html>')
+        r, v = self.plan('schedule', '17 */6 * * *')
+        self.assertEqual((r.returncode, v), (0, ''), r.stderr + r.stdout)
+        self.assertIn('Could not read WizardOS stable', r.stdout)
+        # An empty manual run never builds, however far behind.
+        self.put('wizardos-stable', b'0.3.716\n')
+        r, v = self.plan('workflow_dispatch', '')
+        self.assertEqual((r.returncode, v), (0, ''), r.stderr)
 
     def test_a_typed_version_is_checked(self):
         self.put('os-beta/0.6.0/wizard-os-0.6.0.tar.xz.part00')

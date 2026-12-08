@@ -22,11 +22,12 @@ name: WizardOS disk for Mac
 #
 # Every night (try-wizard#338, Miguel 7 Dec: a new Mac's first update should have next to nothing to do) the plan job
 # picks the next free disk version by itself and the run builds, boot-tests, publishes and promotes a disk from that
-# day's WizardOS; nobody starts it. By hand: Actions > WizardOS disk for Mac > Run workflow on main, with `next` or a
+# day's WizardOS; nobody starts it. The 6-hourly train does the same whenever WizardOS releases/stable has moved past
+# the wizardosRelease of os/ and os-beta/latest.json (os-feed.py plan), so the disk lags stable by hours, not days. By hand: Actions > WizardOS disk for Mac > Run workflow on main, with `next` or a
 # new version (0.6.0 or higher, never reused). Promotion needs no person.
 on:
   schedule:
-    # The release train only.
+    # The release train; builds a disk too when WizardOS stable is newer than the disks.
     - cron: '17 */6 * * *'
     # The nightly disk (NIGHTLY below must be this same line): done (about 3 h) before the European morning.
     - cron: '23 1 * * *'
