@@ -85,7 +85,7 @@ class HostWiring(unittest.TestCase):
 
 
 class TesterFirstSetupUpdate(unittest.TestCase):
-    """mac.sh beta: the newest For testers WizardOS goes on before first setup (the phone joins that setup)."""
+    """Every fresh install: the newest WizardOS of the guest's channel goes on before first setup (the phone joins it)."""
     app = (MAC / 'App/main.swift').read_text()
     host = (MAC / 'Host/OSUpdates.swift').read_text()
 
@@ -93,9 +93,9 @@ class TesterFirstSetupUpdate(unittest.TestCase):
         i = src.index(sig)
         return src[i:src.index('\n    }\n', i)]
 
-    def test_only_the_tester_key_writes_the_request(self):
+    def test_every_fresh_install_writes_the_request(self):
         b = self.body(self.app, 'static func markTesterFirstSetupUpdate()')
-        self.assertIn('guard (UserDefaults(suiteName: WizardShared.appBundleID) ?? .standard).bool(forKey: "testersChannel") else { return }', b)
+        self.assertNotIn('testersChannel', b)
         self.assertIn('"state": "wanted"', b)
         # Written in one place only: right after a fresh disk is installed.
         self.assertEqual(self.app.count('Self.markTesterFirstSetupUpdate()'), 1)
@@ -114,9 +114,11 @@ class TesterFirstSetupUpdate(unittest.TestCase):
     def test_host_acts_only_on_the_request(self):
         b = self.body(self.host, 'private func firstSetupUpdateOnce()')
         self.assertIn('guard f["state"] as? String == "wanted" else { return false }', b)
-        self.assertIn('guard c == "latest" else { setFirstSetup("done"); return false }', b)
+        self.assertNotIn('c == "latest"', b)   # no longer needs the For testers channel
+        self.assertIn('if Self.testersChannel, Self.journal()["testersChannel"] == nil, now - seen < 2 * 60 { return true }', b)
         self.assertIn('self.run(kind: "manual", target: target)', b)
-        self.assertIn('> 10 * 60 { setFirstSetup("done")', b)
+        self.assertIn('now - seen > 10 * 60', b)
+        self.assertIn('setFirstSetup("wanted", extra: ["seen": now])', b)
         tick = self.body(self.host, 'private func tick()')
         self.assertIn('joinTestersOnce()\n        if firstSetupUpdateOnce() { return }', tick)
         fin = self.body(self.host, 'private func finish(result: String, reason: String?)')

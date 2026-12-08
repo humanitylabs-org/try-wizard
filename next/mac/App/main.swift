@@ -1929,17 +1929,16 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         })
     }
 
-    /// Tester installs only (mac.sh beta writes the testersChannel default): ask the Host (OSUpdates.firstSetupUpdateOnce)
-    /// to put the newest For testers WizardOS on before first setup. Every other install writes nothing.
+    /// Every fresh install (Miguel, 8 Dec 2026; was mac.sh beta only): ask the Host (OSUpdates.firstSetupUpdateOnce) to put
+    /// the newest WizardOS of the guest's channel on before first setup, so the phone joins the current shared setup.
     static var testerFirstSetupURL: URL { WizardShared.supportDir.appendingPathComponent("os-updates/first-setup-update.json") }
     static func markTesterFirstSetupUpdate() {
-        guard (UserDefaults(suiteName: WizardShared.appBundleID) ?? .standard).bool(forKey: "testersChannel") else { return }
         try? FileManager.default.createDirectory(at: testerFirstSetupURL.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
         let f: [String: Any] = ["state": "wanted", "at": Date().timeIntervalSince1970]
         if let d = try? JSONSerialization.data(withJSONObject: f) { try? d.write(to: testerFirstSetupURL, options: .atomic) }
     }
-    /// Setup waits while the Host's tester update is wanted or running, at most 40 minutes.
+    /// Setup waits while the Host's first-setup update is wanted or running, at most 40 minutes (never stuck).
     static func holdForTesterUpdate() -> Bool {
         let f = WizardUpdate.json(testerFirstSetupURL)
         guard let s = f["state"] as? String, s == "wanted" || s == "running", let at = f["at"] as? Double else { return false }
