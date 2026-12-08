@@ -220,28 +220,32 @@ final class OSUpdates {
         }
     }
 
-    /// A tester install's first setup (mac.sh beta): Wizard.app writes first-setup-update.json {"state": "wanted"}
-    /// after the disk is installed and holds the setup page (where the phone joins) until this says "done". Once the
-    /// guest follows For testers, the newest For testers WizardOS installs now, through the same disk copy as Update
-    /// now, so setup runs on it. No file (every other install): nothing happens here.
+    /// Every fresh install's first setup (Miguel, 8 Dec 2026; was mac.sh beta only): Wizard.app writes
+    /// first-setup-update.json {"state": "wanted"} after the disk is installed and holds the setup page (where the phone
+    /// joins) until this says "done". The newest WizardOS of the guest's channel (For everyone; For testers on a tester
+    /// install) installs now, through the same disk copy as Update now, so setup runs on it. Any failure or timeout:
+    /// "done", and setup goes on with the WizardOS on the disk. No file: nothing happens here.
     static var firstSetupURL: URL { dir.appendingPathComponent("first-setup-update.json") }
     private var firstSetupAsked = false
-    private func setFirstSetup(_ state: String) {
+    private func setFirstSetup(_ state: String, extra: [String: Any] = [:]) {
         var f = WizardUpdate.json(Self.firstSetupURL)
         guard f["state"] != nil else { return }
         f["state"] = state
+        for (k, v) in extra { f[k] = v }
         try? FileManager.default.createDirectory(at: Self.dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         if let d = try? JSONSerialization.data(withJSONObject: f) { try? d.write(to: Self.firstSetupURL, options: .atomic) }
     }
-    /// True while it owns the tick (waiting for the channel or the check).
+    /// True while it owns the tick (waiting for the check).
     private func firstSetupUpdateOnce() -> Bool {
         let f = WizardUpdate.json(Self.firstSetupURL)
         guard f["state"] as? String == "wanted" else { return false }
-        let j = Self.journal()
-        // An older guest that never answers testers-channel, or a channel that isn't For testers: setup goes on.
-        if Date().timeIntervalSince1970 - (f["at"] as? Double ?? 0) > 10 * 60 { setFirstSetup("done"); return false }
-        guard let c = j["testersChannel"] as? String else { return true }
-        guard c == "latest" else { setFirstSetup("done"); return false }
+        // The clock starts when the guest first answers here (tick runs only once WizardOS is up and no upgrade is
+        // open), so a slow first boot or the bundled guest update never eats the window.
+        let now = Date().timeIntervalSince1970
+        guard let seen = f["seen"] as? Double else { setFirstSetup("wanted", extra: ["seen": now]); return true }
+        if now - seen > 10 * 60 { log("WizardOS update: first setup, no answer in 10 min; setup goes on"); setFirstSetup("done"); return false }
+        // A tester install (marker) gives its channel switch up to 2 minutes first, then checks whatever channel it has.
+        if Self.testersChannel, Self.journal()["testersChannel"] == nil, now - seen < 2 * 60 { return true }
         guard !firstSetupAsked else { return true }
         firstSetupAsked = true
         vm.control("update-check", timeout: 120) { [weak self] data in
@@ -251,10 +255,10 @@ final class OSUpdates {
             let installed = st["installed"] as? String ?? ""
             guard self.blocked == nil, st["installing"] as? Bool != true, let target = st["latest"] as? String,
                   Self.isVersion(target), st["update_available"] as? Bool == true || Self.newer(target, than: installed) else {
-                log("WizardOS update: tester first setup, nothing newer than \(installed)")
+                log("WizardOS update: first setup, nothing newer than \(installed)")
                 self.setFirstSetup("done"); return
             }
-            log("WizardOS update: tester first setup, updating \(installed) to \(target) before setup")
+            log("WizardOS update: first setup, updating \(installed) to \(target) before setup")
             self.setFirstSetup("running")
             self.run(kind: "manual", target: target)
             if !self.busy { self.setFirstSetup("done") }
