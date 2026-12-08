@@ -1,0 +1,38 @@
+name: Fresh Mac guest check
+# A new Mac's guest, reproduced on the build Mac (next/guest/fresh-guest.sh): the published WizardOS disk for Mac,
+# booted in a real VM, then one scenario (next/guest/fresh-guest-scenarios/<name>.sh). Manual, on main only (the
+# build Mac's runner takes main's jobs only).
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: 'Scenario (next/guest/fresh-guest-scenarios/<name>.sh)'
+        default: diagnose
+permissions:
+  contents: read
+concurrency:
+  group: fresh-guest
+jobs:
+  check:
+    runs-on: [self-hosted, macOS, ARM64, thales, try-wizard]
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Boot a fresh guest and run the scenario
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+        run: |
+          set -euo pipefail
+          S=${SCENARIO:-diagnose}
+          [[ "$S" =~ ^[a-z0-9-]+$ ]] || { echo "::error::scenario name"; exit 1; }
+          W="$RUNNER_TEMP/fresh-guest"; rm -rf "$W"; echo "W=$W" >> "$GITHUB_ENV"
+          bash next/guest/fresh-guest.sh "next/guest/fresh-guest-scenarios/$S.sh" "$W"
+      - name: Keep the evidence
+        if: always() && env.W != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fresh-guest
+          path: ${{ env.W }}
+          retention-days: 14
