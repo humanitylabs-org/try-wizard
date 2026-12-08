@@ -315,6 +315,38 @@ class CodeOnlyInstall(unittest.TestCase):
         self.assertIn('wizard-setup', receipt['restarted'])
         self.assertIn('systemctl enable wizard-zram.service', [' '.join(c) for c in stub.calls])
 
+    def test_turns_the_hourly_disk_trim_on_for_a_mac_whose_disk_masked_it(self):
+        # try-wizard#377: disks built before it mask fstrim.timer, so space freed in the guest never went back to the
+        # Mac's disk.img. The update brings the hourly drop-in and unmasks, enables and starts the timer.
+        stub = Stub()
+        self.assertEqual(installer.apply(self.payload, root=self.root, run=stub.run, check_output=stub.check_output), 0)
+        drop_in = self.root / installer.TRIM
+        self.assertEqual(stat.S_IMODE(drop_in.stat().st_mode), 0o644)
+        self.assertIn('OnCalendar=hourly', drop_in.read_text())
+        calls = [' '.join(c) for c in stub.calls]
+        order = ['systemctl daemon-reload', 'systemctl unmask fstrim.timer', 'systemctl enable fstrim.timer',
+                 'systemctl start fstrim.timer']
+        self.assertEqual([calls.index(c) for c in order], sorted(calls.index(c) for c in order))
+        self.assertIn('fstrim.timer', self.receipt()['restarted'])
+
+    def test_a_guest_that_cannot_turn_the_trim_on_still_gets_the_update(self):
+        stub = Stub(fail='unmask fstrim.timer')
+        self.assertEqual(installer.apply(self.payload, root=self.root, run=stub.run, check_output=stub.check_output), 0)
+        receipt = self.receipt()
+        self.assertNotIn('fstrim.timer', receipt['restarted'])
+        self.assertIn('wizard-setup', receipt['restarted'])
+
+    def test_only_the_wizard_trim_drop_in_may_go_to_fstrim(self):
+        payload = self.payload
+        bom = json.loads((payload / 'runtime-bom.json').read_text())
+        self.assertIn('overlay/' + installer.TRIM, bom['files'])
+        other = payload / 'overlay/etc/systemd/system/fstrim.service'
+        other.write_text('[Service]\nExecStart=/bin/sh\n')
+        bom['files']['overlay/etc/systemd/system/fstrim.service'] = builder.sha(other)
+        (payload / 'runtime-bom.json').write_text(json.dumps(bom))
+        with self.assertRaisesRegex(SystemExit, 'may not write'):
+            installer.verify(payload)
+
     def test_zram_is_in_ram_only_sized_to_the_vm_and_enabled_in_the_image(self):
         text = (GUEST / 'overlay/opt/wizard/bin/wizard-zram').read_text()
         subprocess.run(['sh', '-n', str(GUEST / 'overlay/opt/wizard/bin/wizard-zram')], check=True)
