@@ -94,11 +94,20 @@ class Launcher(unittest.TestCase):
 
     def test_old_disk_never_switches_mid_setup(self):
         self.make_disk()
-        self.setup_state(name="Merlin", step="2")     # just saved: the owner is on it
+        self.setup_state(name="Merlin", step="5", bring="done")     # just saved, past the early answers: the owner is on it
         self.start(idle=600)
         time.sleep(0.8)
         self.make_current()
         self.assertEqual(self.runs(2.0), [str(self.disk / "server.py")])
+
+    def test_old_disk_switches_while_only_early_answers_are_in(self):
+        # try-wizard#376: the Mac handed over name and brain while WizardOS installed; nothing done in the VM yet.
+        self.make_disk()
+        self.setup_state(name="Merlin", step="3", brain={"kind": "private"}, verified=True)
+        self.start(idle=600)
+        time.sleep(0.8)
+        self.make_current()
+        self.assertEqual(self.runs(2.5), [str(self.disk / "server.py"), str(self.current / "server.py")])
 
     def test_old_disk_switches_after_setup_went_idle(self):
         self.make_disk()

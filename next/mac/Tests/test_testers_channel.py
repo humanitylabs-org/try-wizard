@@ -122,7 +122,7 @@ class TesterFirstSetupUpdate(unittest.TestCase):
         tick = self.body(self.host, 'private func tick()')
         self.assertIn('joinTestersOnce()\n        if firstSetupUpdateOnce() { return }', tick)
         fin = self.body(self.host, 'private func finish(result: String, reason: String?)')
-        self.assertIn('["state"] as? String == "running" { setFirstSetup("done") }', fin)
+        self.assertIn('["state"] as? String == "running" { finishFirstSetup(', fin)
         s = self.body(self.host, 'private func setFirstSetup(')
         self.assertIn('guard f["state"] != nil else { return }', s)   # never creates the file
 

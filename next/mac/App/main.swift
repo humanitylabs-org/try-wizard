@@ -1342,6 +1342,10 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
 
     /// The one place the strip changes; what it shows is WizardLocalVoiceBar's rule.
     private func showLocalVoice(_ view: WizardLocalVoiceBar.View) {
+        // Under setup the page's own status line shows local voice getting ready (try-wizard#376); the strip shows
+        // there only when something failed (its Retry).
+        var view = view
+        if !view.showsRetry, showsLocalSetup || web.url?.scheme == WizardEarlySetup.scheme { view = .hidden }
         voiceBar.isHidden = !view.visible; voiceHeight.constant = CGFloat(view.height)
         voiceLabel.stringValue = view.text; voiceLabel.toolTip = view.text.isEmpty ? nil : view.text
         voiceRetry.isHidden = !view.showsRetry; voiceRetry.isEnabled = view.showsRetry
@@ -1766,14 +1770,25 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     func pushEarlyInstall() {
         guard let early = earlySetup else { return }
         if let p = firstInstall {
-            // One bar across download, unpack, update and start, with no time left under it (Miguel, 8 Dec: "maybe just
-            // the loading bar is enough"; the estimate said 7 min for a 2 min install).
-            early.install = (p.fraction(), "")
+            // One bar across download, unpack, update and start; the page puts what happens now and the time left
+            // (from the bar's own pace) on the one line under it (try-wizard#376).
+            early.install = (p.fraction(), Self.holdForTesterUpdate() ? "Updating \(WizardOSName.text)" : Self.stageWords(p.stage))
         }
         guard showingEarlySetup else { return }
         let line = early.applying ?? early.install.line
         let text = (try? JSONSerialization.data(withJSONObject: line, options: .fragmentsAllowed)).map { String(decoding: $0, as: UTF8.self) } ?? "\"\""
         web.evaluateJavaScript("window.wizardInstall && window.wizardInstall(\(early.install.fraction), \(text))")
+    }
+
+    /// What the line under the bar says for each stage of a first install.
+    static func stageWords(_ stage: WizardFirstInstall.Stage) -> String {
+        switch stage {
+        case .download: return "Downloading \(WizardOSName.text)"
+        case .unpack: return "Unpacking \(WizardOSName.text)"
+        case .check: return "Checking \(WizardOSName.text)"
+        case .upgrade: return "Updating \(WizardOSName.text)"
+        case .start: return "Starting \(WizardOSName.text)"
+        }
     }
 
     /// WizardOS is up: its setup gets the answers, then the window opens it (it goes on to waking the Wizard).
@@ -1782,7 +1797,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     func openSetupAfterInstall() {
         if let early = earlySetup, showingEarlySetup, early.brain == nil {
             NSLog("Wizard: WizardOS is ready; waiting for the owner to finish Name and Connect brain")
-            early.applying = "Ready"
+            early.applying = "\(WizardOSName.text) is ready"
             pushEarlyInstall()
             early.onAnswered = { [weak self, weak early] in
                 guard let self, let early, self.earlySetup === early else { return }
@@ -1792,18 +1807,69 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             return
         }
         earlySetupFetch = nil
-        guard let early = earlySetup, early.hasAnswers else {
-            earlySetup = nil
-            load(WizardPrivateFirstSetup.setupURL)
-            return
-        }
-        early.onAnswered = nil
-        early.applying = "Almost ready"
+        earlySetup?.onAnswered = nil
+        earlySetup?.applying = "Starting \(WizardOSName.text)"
         pushEarlyInstall()
-        early.handOver(to: WizardPrivateFirstSetup.setupURL) { [weak self] target in
+        // WizardOS's own setup page first (try-wizard#376): the guest switches from an older disk's copy (with the old
+        // phone step) to WizardOS's once it is installed; the answers and the window wait for that, at most 2 minutes.
+        waitForWizardOSSetupPage(until: Date().addingTimeInterval(120)) { [weak self] in
             guard let self else { return }
-            if self.earlySetup === early { self.earlySetup = nil }
-            self.load(target)
+            guard let early = self.earlySetup, early.hasAnswers else {
+                self.earlySetup = nil
+                self.load(WizardPrivateFirstSetup.setupURL)
+                self.watchSetupCopy()
+                return
+            }
+            early.handOver(to: WizardPrivateFirstSetup.setupURL) { [weak self] target in
+                guard let self else { return }
+                if self.earlySetup === early { self.earlySetup = nil }
+                self.load(target)
+                self.watchSetupCopy()
+            }
+        }
+    }
+
+    /// Which setup page the guest serves: "wizardos:<commit>" for WizardOS's copy, "disk" for an older disk's own copy
+    /// (no /api/version there), nil when nothing answers.
+    static func setupCopy(_ done: @escaping (String?) -> Void) {
+        guard let url = URL(string: "/api/version", relativeTo: WizardPrivateFirstSetup.setupURL)?.absoluteURL else { done(nil); return }
+        URLSession.shared.dataTask(with: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)) { data, resp, _ in
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] ?? [:]
+            let copy: String? = status == 200 && json["from"] as? String == "wizardos" ? "wizardos:\(json["commit"] as? String ?? "")"
+                : status == 0 ? nil : "disk"
+            DispatchQueue.main.async { done(copy) }
+        }.resume()
+    }
+
+    private func waitForWizardOSSetupPage(until deadline: Date, _ go: @escaping () -> Void) {
+        Self.setupCopy { [weak self] copy in
+            guard let self else { return }
+            if copy?.hasPrefix("wizardos:") == true || Date() > deadline {
+                NSLog("Wizard: setup page served by %@", copy ?? "nothing yet")
+                go(); return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.waitForWizardOSSetupPage(until: deadline, go) }
+        }
+    }
+
+    /// While this Mac's setup shows, a switch of the guest to another setup copy (WizardOS's, after an older disk's)
+    /// reloads the window, so the page and its server are always the same copy (try-wizard#376).
+    private var setupCopyTimer: Timer?
+    private var setupCopySeen: String?
+    func watchSetupCopy() {
+        setupCopyTimer?.invalidate(); setupCopySeen = nil
+        setupCopyTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            guard self.showsLocalSetup else { timer.invalidate(); self.setupCopyTimer = nil; return }
+            Self.setupCopy { [weak self] copy in
+                guard let self, let copy, self.showsLocalSetup else { return }
+                if let seen = self.setupCopySeen, seen != copy, copy.hasPrefix("wizardos:"), let url = self.web.url {
+                    NSLog("Wizard: the setup page is now %@ (was %@); reloading it", copy, seen)
+                    self.load(url)
+                }
+                self.setupCopySeen = copy
+            }
         }
     }
 
@@ -1957,7 +2023,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     /// Setup waits while the Host's first-setup update is wanted or running, at most 40 minutes (never stuck).
     static func holdForTesterUpdate() -> Bool {
         let f = WizardUpdate.json(testerFirstSetupURL)
-        guard let s = f["state"] as? String, s == "wanted" || s == "running", let at = f["at"] as? Double else { return false }
+        guard let s = f["state"] as? String, s == "wanted" || s == "running" || s == "page", let at = f["at"] as? Double else { return false }
         return Date().timeIntervalSince1970 - at < 40 * 60
     }
     private func waitForTesterUpdate(_ generation: UUID) {

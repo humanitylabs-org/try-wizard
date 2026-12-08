@@ -17,16 +17,22 @@ CHECK=${SETUP_CHECK:-30}; IDLE=${SETUP_IDLE:-600}
 
 wizardos_copy() { [ -f "$CURRENT/wizard-setup.json" ] && [ -f "$CURRENT/server.py" ] && [ -f "$CURRENT/static/index.html" ]; }
 
-setup_idle() {   # setup done, or nothing saved for IDLE seconds
+setup_idle() {   # setup done, nothing saved for IDLE seconds, or nothing done in WizardOS's setup yet
   "$PY" - "${WIZARD_ROOT:-/var/lib/wizard}/setup.json" "$IDLE" <<'PY'
 import json, os, sys, time
 path, idle = sys.argv[1], float(sys.argv[2])
 try:
     st = os.stat(path)
-    done = bool(json.load(open(path)).get("done"))
+    state = json.load(open(path))
 except (OSError, ValueError):
     sys.exit(0)                     # no setup started yet
-sys.exit(0 if done or time.time() - st.st_mtime >= idle else 1)
+if not isinstance(state, dict) or state.get("done") or time.time() - st.st_mtime >= idle:
+    sys.exit(0)
+# Only the answers a Mac gave while WizardOS installed (name, brain, its wake-up check): the owner has not moved past
+# them in this copy yet, so WizardOS's copy carries on from setup.json (try-wizard#376: a fresh Mac kept the disk's old
+# copy, with its phone step, because the handed-over answers counted as setup in progress).
+past = ("bring", "firstSessionId", "firstSessionOpened", "finishedAt")
+sys.exit(1 if any(state.get(k) for k in past) else 0)
 PY
 }
 
