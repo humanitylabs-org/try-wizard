@@ -678,9 +678,8 @@ final class NativeBridge: NSObject, WKScriptMessageHandler {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let web = message.webView, let body = message.body as? [String: Any],
               let method = body["method"] as? String else { return }
-        // Setup's sign-in window is also asked for by the setup page this app carries (wizard-setup://, App/WizardSignIn.swift).
-        let admitted = owner?.web === web && (owner?.allowsNative(message.frameInfo) == true
-            || (method.hasPrefix("signin.") && owner?.allowsSetupSignIn(message.frameInfo) == true))
+        // Setup's sign-in window (App/WizardSignIn.swift) is asked for by WizardOS's setup page, a trusted document.
+        let admitted = owner?.web === web && owner?.allowsNative(message.frameInfo) == true
         // The committed main document that sent this message. A reply is delivered only while that same document is
         // still the one on screen: a reload or same-origin navigation in between drops it (wizard-os issue 387).
         let generation = owner?.documentGeneration
@@ -1120,8 +1119,6 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         // Connect brain's Claude/ChatGPT sign-in opens in a window of this app and its code is filled in
         // (App/WizardSignIn.swift, NativeBridge "signin."); the setup page looks for this flag.
         cfg.userContentController.addUserScript(WKUserScript(source: "window.wizardSignInWindow = 1", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        // The setup page this app carries, answered by the app while WizardOS still installs (try-wizard#341).
-        cfg.setURLSchemeHandler(WizardSetupSchemeHandler.shared, forURLScheme: WizardEarlySetup.scheme)
         web = WKWebView(frame: .zero, configuration: cfg)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -1693,18 +1690,15 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     func showFirstInstall(_ line: String? = nil) {
         guard let p = firstInstall else { return }
         if let line { firstInstallLine = line }
-        // With the setup page up (try-wizard#341) the bar is its slim install line, not a screen over it.
-        if earlySetup != nil { overlay.isHidden = true; pushEarlyInstall() }
         // Only the bar, no minutes (Miguel, 8 Dec): the estimate leaned on fixed upgrade/start times and said 7 min for a
-        // 2 min install. The bar itself never moves back.
-        else { showOverlay(Self.firstInstallTitle, firstInstallLine, progress: p.fraction()) }
+        // 2 min install. The bar itself never moves back. Setup itself is WizardOS's: it opens once WizardOS answers.
+        showOverlay(Self.firstInstallTitle, firstInstallLine, progress: p.fraction())
         if firstInstallTimer == nil {
             firstInstallTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tickFirstInstall() }
         }
     }
 
     private func tickFirstInstall() {
-        if earlySetup != nil, overlay.isHidden { pushEarlyInstall(); return }
         // Only while the bar is what the window shows: an error or another screen stays as it is.
         guard let p = firstInstall, !overlay.isHidden, title.stringValue == Self.firstInstallTitle, !progress.isHidden else { return }
         subtitle.stringValue = firstInstallLine
@@ -1729,71 +1723,17 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         }
     }
 
-    // MARK: Name and brain while WizardOS installs (try-wizard#341)
+    // MARK: Setup is WizardOS's (wizard-setup, pinned in the WizardOS release)
 
-    /// The answers given on the setup page this app carries, until WizardOS's own setup has them.
-    var earlySetup: WizardEarlySetup? {
-        get { WizardSetupSchemeHandler.shared.session }
-        set { WizardSetupSchemeHandler.shared.session = newValue }
-    }
-    var showingEarlySetup: Bool { web.url?.scheme == WizardEarlySetup.scheme }
-
-    /// Shows Name your Wizard and Connect brain right away, from the app; answers already given are kept (a retried
-    /// download shows them again). Without the page in the app (a developer build) the bar stays as before.
-    func beginEarlySetup() {
-        guard Store.active?.kind == .thisMac else { return }
-        if earlySetup == nil { earlySetup = WizardEarlySetup.forThisInstall() }
-        guard earlySetup != nil else { return }
-        if !showingEarlySetup { load(WizardEarlySetup.home) }
-    }
-
-    /// The install bar, as the page's slim line.
-    func pushEarlyInstall() {
-        guard let early = earlySetup else { return }
-        if let p = firstInstall {
-            // One bar across download, unpack, update and start, with no time left under it (Miguel, 8 Dec: "maybe just
-            // the loading bar is enough"; the estimate said 7 min for a 2 min install).
-            early.install = (p.fraction(), "")
-        }
-        guard showingEarlySetup else { return }
-        let line = early.applying ?? early.install.line
-        let text = (try? JSONSerialization.data(withJSONObject: line, options: .fragmentsAllowed)).map { String(decoding: $0, as: UTF8.self) } ?? "\"\""
-        web.evaluateJavaScript("window.wizardInstall && window.wizardInstall(\(early.install.fraction), \(text))")
-    }
-
-    /// WizardOS is up: its setup gets the answers, then the window opens it (it goes on to waking the Wizard).
-    /// While the owner is still answering on the page the app carries, the hand-over waits for the brain, so setup
-    /// never asks again and a Claude sign-in in progress is not lost (try-wizard#341).
+    /// WizardOS is up: the window opens its setup page (the guest's front door). Onboarding (name, brain, private AI,
+    /// Bring, first job) is WizardOS's own, so onboarding fixes ship as WizardOS updates; this app only downloads,
+    /// starts and permits. (The copy of the page this app used to carry for answering during the download, #341, is gone.)
     func openSetupAfterInstall() {
-        if let early = earlySetup, showingEarlySetup, early.brain == nil {
-            NSLog("Wizard: WizardOS is ready; waiting for the owner to finish Name and Connect brain")
-            early.applying = "Ready"
-            pushEarlyInstall()
-            early.onAnswered = { [weak self, weak early] in
-                guard let self, let early, self.earlySetup === early else { return }
-                early.onAnswered = nil
-                DispatchQueue.main.async { self.openSetupAfterInstall() }
-            }
-            return
-        }
-        guard let early = earlySetup, early.hasAnswers else {
-            earlySetup = nil
-            load(WizardPrivateFirstSetup.setupURL)
-            return
-        }
-        early.onAnswered = nil
-        early.applying = "Almost ready"
-        pushEarlyInstall()
-        early.handOver(to: WizardPrivateFirstSetup.setupURL) { [weak self] target in
-            guard let self else { return }
-            if self.earlySetup === early { self.earlySetup = nil }
-            self.load(target)
-        }
+        load(WizardPrivateFirstSetup.setupURL)
     }
 
     func installOnThisMac() {
         beginFirstInstall()
-        beginEarlySetup()
         showFirstInstall("Downloading \(WizardOSName.text). This happens once.")
         installer.onProgress = { [weak self] msg, _ in
             guard let self else { return }
@@ -1869,7 +1809,6 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                 try? panel.urls.map(\.path).joined(separator: "\n").write(toFile: "/tmp/wizard-mvp-qa-picker.txt", atomically: true, encoding: .utf8)
             }
             self.beginFirstInstall()
-            self.beginEarlySetup()
             self.showFirstInstall("Checking \(panel.urls.count == 1 ? panel.urls[0].lastPathComponent : "\(panel.urls.count) files")…")
             self.installer.install(from: panel.urls)
         }
@@ -1947,7 +1886,6 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     private func waitForTesterUpdate(_ generation: UUID) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self, Store.active?.kind == .thisMac, self.voiceConnectionGeneration == generation else { return }
-            self.pushEarlyInstall()
             if Self.holdForTesterUpdate() { self.waitForTesterUpdate(generation) } else { self.connectLocal() }
         }
     }
@@ -1978,11 +1916,11 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         WizardUpdater.shared.pageLoadStarted()   // a new document shows the bar until it claims the notice again
         WizardNowPlayingCenter.shared.reset()
         // Setup keeps its window size; the Wizard it finishes on opens filling the screen, once (WizardWindowFill).
-        let onSetup = web.url?.scheme == WizardEarlySetup.scheme || showsLocalSetup
+        let onSetup = showsLocalSetup
         if committedSetup, !onSetup, isTrustedDocument, let window { WizardWindowFill.afterSetup(window) }
         committedSetup = onSetup
     }
-    /// The last committed page was setup (the page this app carries, or this Mac's setup front door).
+    /// The last committed page was setup (this Mac's setup front door).
     private var committedSetup = false
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -2004,7 +1942,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         loadedAt = Date()
         localRetries = 0
         overlay.isHidden = true
-        if firstInstall?.stage == .start, Store.active?.kind == .thisMac, !showingEarlySetup { endFirstInstall(reachedSetup: true) }   // try-wizard#328
+        if firstInstall?.stage == .start, Store.active?.kind == .thisMac { endFirstInstall(reachedSetup: true) }   // try-wizard#328
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -2318,10 +2256,6 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         guard let actual = web.url.flatMap(NativeOrigin.init), !actual.isInstalledApp else { return false }
         return selectedControlOrigins.contains(actual)
     }
-    /// The setup page this app carries (try-wizard#341) may ask for the sign-in window only: main frame, own scheme.
-    func allowsSetupSignIn(_ frame: WKFrameInfo) -> Bool {
-        frame.isMainFrame && frame.securityOrigin.protocol == WizardEarlySetup.scheme && web.url?.scheme == WizardEarlySetup.scheme
-    }
     func allowsNative(_ frame: WKFrameInfo) -> Bool {
         guard frame.isMainFrame, isTrustedDocument, let origin = NativeOrigin(frame.securityOrigin),
               !origin.isInstalledApp, let actual = web.url.flatMap(NativeOrigin.init) else { return false }
@@ -2434,9 +2368,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         WizardUpdater.shared.onFreeze = { [weak self] frozen in
             self?.controller.setUpdateFrozen(frozen)
-            // The setup page the app carries stays up while the fresh install's guest update runs (try-wizard#341).
-            guard let controller = self?.controller else { return }
-            controller.web.isHidden = frozen && !controller.showingEarlySetup
+            self?.controller.web.isHidden = frozen
         }
         WizardUpdater.shared.onGuestFinished = { [weak self] in self?.controller.begin() }
         WizardUpdater.shared.onHostHandover = { [weak self] trouble in

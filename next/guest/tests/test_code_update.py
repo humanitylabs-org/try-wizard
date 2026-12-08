@@ -68,12 +68,12 @@ class CodeOnlyPayload(unittest.TestCase):
         self.payload = self.tmpdir / 'payload'
         self.bom = builder.build(self.payload, 'f' * 40)
 
-    def test_carries_the_setup_page_and_the_window_door_only(self):
+    def test_carries_the_setup_launcher_and_the_window_door_only(self):
         files = set(self.bom['files'])
         self.assertEqual(self.bom['kind'], 'code-only')
         for need in ('source/next/guest/upgrade-mvp-stack.py', 'source/next/guest/code-update.py',
                      'source/next/guest/stack-preservation.py',
-                     'overlay/opt/wizard/setup/server.py', 'overlay/opt/wizard/setup/static/index.html',
+                     'overlay/opt/wizard/bin/wizard-setup-start',
                      'overlay/opt/wizard/local-proxy.conf', 'overlay/opt/wizard/local-proxy-owner.inc',
                      'overlay/opt/wizard/bin/wizard-local-routes', 'overlay/opt/wizard/bin/wizard-shell-port',
                      'overlay/etc/systemd/system/wizard-local-proxy.service',
@@ -83,6 +83,8 @@ class CodeOnlyPayload(unittest.TestCase):
                      'overlay/etc/systemd/system/wizard-agent-runtime.service.d/50-wizard-store-access.conf',
                      'overlay/opt/wizard/host-capabilities.json'):
             self.assertIn(need, files)
+        # The setup page itself is WizardOS's (wizard-setup, `wam setup-page`): never in a Mac app update.
+        self.assertFalse([p for p in files if p.startswith('overlay/opt/wizard/setup/')])
         for path in files:
             self.assertNotIn('/tests/', path)
             self.assertNotIn('/testing/', path)

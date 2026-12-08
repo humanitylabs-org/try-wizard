@@ -76,6 +76,15 @@ PY
   sleep 10
 done
 stamp apps_installed
+# The setup page is WizardOS's (humanitylabs-org/wizard-setup, pinned in the release, installed by `wam setup-page` on
+# every install and update); this disk no longer carries its own copy, so a disk without it must not ship.
+as_wizard /home/wizard/.local/bin/wam setup-page || fail "wam setup-page (the setup page is not installed)"
+S=/home/wizard/.local/share/wizard-setup/current
+[ -f "$S/wizard-setup.json" ] && [ -f "$S/static/index.html" ] || fail "no setup page at $S"
+python3 -m py_compile "$S/server.py" || fail "the setup page does not compile"
+find "$S/" -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+echo "setup page $(readlink "$S")"
+stamp setup_page
 # try-wizard#266: the disk carries today's WizardOS (the release os.sh pinned, which the box then follows like any
 # Linux Wizard), never the October Mac shell image that could not update.
 WIZARDOS_RELEASE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("version",""))' \

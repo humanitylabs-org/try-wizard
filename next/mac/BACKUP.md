@@ -82,7 +82,7 @@ WAM's installer documents that rerunning its installation command updates the in
 refresh the stack, but a full installer/stack rerun is unnecessary for these endpoint changes and has
 broader effects. Do not rotate keys during an update.
 
-Install **both** `next/guest/overlay/opt/wizard/setup/server.py` and its adjacent `backup_frontdoor.py`
+Install **both** wizard-setup's `server.py` and its adjacent `backup_frontdoor.py` (humanitylabs-org/wizard-setup; WizardOS installs it with `wam setup-page`)
 into `/opt/wizard/setup/` using the normal approved guest patch mechanism, then restart
 `wizard-setup.service`. Existing `wizard-env` provides the Runtipi root, service-user home and WAM
 launcher. Python aiohttp/PyYAML and system OpenSSL are already part of the shipped stack; the backup
