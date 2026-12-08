@@ -196,7 +196,7 @@
 <main class="card">
   <div class="top">
     <img class="logo" src="static/wizard-mark-white.png" alt="Wizard" width="40" height="48">
-    <div class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i></div>
+    <div class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i></div>
   </div>
   <!-- try-wizard#341: shown only while the Mac app still installs WizardOS and answers this page itself. -->
   <div class="installline hidden" id="installLine" role="status"><div class="bar"><i id="installBar"></i></div><span id="installText"></span></div>
@@ -386,11 +386,12 @@ let followedAt = 0         // the newest step move (stepAt) this page has shown
 function show(step, opts = {}) {
   // On the phone the phone step is already done (it is this phone): forward goes on to Start chatting, Back goes to
   // the step before it.
-  if (viaPhone && step === 4) step = opts.back ? (bringOn ? 'bring' : 3) : 5
+  // No phone step in setup: the chat offers the phone afterwards. Forward goes on to Start chatting, Back before it.
+  if (step === 4) step = opts.back ? (bringOn ? 'bring' : 3) : 5
   current = step
   $$('section').forEach((s) => s.classList.toggle('hidden', s.dataset.step !== String(step)))
   // The Bring step sits between Waking (3) and Phone (4), only with its switch on: one more dot then.
-  const lit = step === 'bring' ? 4 : bringOn && step >= 4 ? step + 1 : step
+  const lit = step === 'bring' ? 4 : step === 5 ? (bringOn ? 5 : 4) : step
   $$('.dot').forEach((d, i) => d.classList.toggle('on', i < lit))
   // Say where the owner is, so the other device follows (try-wizard#342). A step this page only followed is not news.
   if (!opts.follow && !preboot) api('/api/step', { method: 'POST', body: JSON.stringify({ step: String(step), by: ME }) }).then((s) => { followedAt = Math.max(followedAt, s.stepAt || 0) }).catch(() => {})
@@ -864,7 +865,7 @@ function brainRefused(message, brain) {
 // Behind the core switch wizard/bring-old-ai-onboarding (the server reads it from the Look: state.bringOffered).
 let bringOn = false
 // After Waking: this step until it was done or skipped, then the phone.
-const afterWake = () => (bringOn && !state.bring ? 'bring' : 4)
+const afterWake = () => (bringOn && !state.bring ? 'bring' : 5)
 const BRING_MARK = { hermes: '/wizard-os-home/brand/apps/hermes.svg', 'claude-code': '/wizard-os-home/brand/apps/claude.svg' }
 let bring = { found: [], ticked: new Set(), phase: 'intro', timer: null, seen: false, queue: [], started: new Set(), current: null, doneAt: 0, more: false, openAt: null, misses: 0 }
 // Every place the Importer can bring from (its own list), one tap each: it opens straight at that place's steps.
@@ -1049,7 +1050,7 @@ $('#bringSkip').addEventListener('click', async () => {
   $('#bringSkip').disabled = true
   try { state = await api('/api/bring/done', { method: 'POST', body: JSON.stringify({ skipped }) }) } catch {}
   clearTimeout(bring.timer); $('#bringFrame').replaceChildren(); bring.phase = 'intro'
-  show(4)
+  show(5)
 })
 
 // 4. Phone: the shared phone-connect component (vendor/phone-connect.js, a copy of wizard-ux web/core/phone-connect.js,

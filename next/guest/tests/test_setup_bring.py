@@ -322,7 +322,8 @@ class BringPage(unittest.TestCase):
     def test_steps_in_order(self):
         # Six dots from the first screen (the Bring step is on by default), so the count never changes mid-setup;
         # Phone is step 4, the first chat 5. The Bring step is its own section between Waking and Phone.
-        self.assertEqual(self.html.count('<i class="dot"></i>'), 6)
+        # No phone step any more (Miguel, 8 Dec): five dots; the phone section stays but is never shown.
+        self.assertEqual(self.html.count('<i class="dot"></i>'), 5)
         for n, heading in (("bring", "Bring what your old AI knows"), ("4", "Use <span"), ("5", "Give it its first job")):
             section = self.html.split(f'<section data-step="{n}"', 1)[1].split("</section>", 1)[0]
             self.assertIn(heading, section)
@@ -330,7 +331,7 @@ class BringPage(unittest.TestCase):
         self.assertEqual(order, sorted(order))
 
     def test_resume_skips_a_finished_bring_step(self):
-        self.assertIn("const afterWake = () => (bringOn && !state.bring ? 'bring' : 4)", self.html)
+        self.assertIn("const afterWake = () => (bringOn && !state.bring ? 'bring' : 5)", self.html)
         self.assertIn("show(state.brain && state.verified ? afterWake()", self.html)
         self.assertIn("show(afterWake())", self.html)
 
@@ -339,7 +340,8 @@ class BringPage(unittest.TestCase):
         # Switch off: one dot goes before the first step shows (never added later).
         self.assertIn("if (!bringOn && !preboot) $('.dots .dot:last-child').remove()", self.html)
         self.assertNotIn("$('.dots').append(", self.html)
-        self.assertIn("const lit = step === 'bring' ? 4 : bringOn && step >= 4 ? step + 1 : step", self.html)
+        self.assertIn("const lit = step === 'bring' ? 4 : step === 5 ? (bringOn ? 5 : 4) : step", self.html)
+        self.assertIn("if (step === 4) step = opts.back ? (bringOn ? 'bring' : 3) : 5", self.html)
         # Back from the phone goes to Waking, or to the Bring step when it is on.
         self.assertIn("dataset.step === '4' && bringOn ? 'bring' : Number(b.dataset.back)", self.html)
 

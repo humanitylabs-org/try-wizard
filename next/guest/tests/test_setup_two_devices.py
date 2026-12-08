@@ -95,6 +95,8 @@ class TwoDevices(unittest.TestCase):
         (self.runtipi / "app-data/wizardapps/wizard-agent-service/data").mkdir(parents=True)
         self.routes = []
         self.patches = [
+            # The two-device setup is opt-in since Mac setup lost its phone step (WIZARD_SETUP_SERVE_ROUTE=1).
+            patch.object(server, "SERVE_SETUP_ROUTE", True),
             patch.object(server, "ROOT", self.root),
             patch.object(server, "STATE_PATH", self.root / "setup.json"),
             patch.object(server, "PORTRAIT_PATH", self.root / "portrait"),
@@ -254,6 +256,18 @@ class TwoDevices(unittest.TestCase):
                 await asyncio.wait_for(task, 3)
         self.run_with(keeper)
         self.assertNotIn(False, self.routes)
+
+    def test_by_default_the_page_is_never_published_and_an_old_route_comes_off(self):
+        server.save_state(name="Merlin", brain={"kind": "apikey"}, verified=True, done=True, firstSessionId="wizard_1",
+                          nameSynced=True)
+
+        async def keeper(_c):
+            with patch.object(server, "SERVE_ROUTE_EVERY_S", 0.01), patch.object(server, "SERVE_SETUP_ROUTE", False):
+                task = asyncio.ensure_future(server.keep_setup_route(None))
+                await asyncio.wait_for(task, 3)
+                server.kick_setup_route()
+        self.run_with(keeper)
+        self.assertEqual(self.routes, [False])
 
     def test_typing_on_one_device_shows_on_the_other(self):
         server.save_state(name="", step="1")
