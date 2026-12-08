@@ -1671,7 +1671,9 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         if let line { firstInstallLine = line }
         // With the setup page up (try-wizard#341) the bar is its slim install line, not a screen over it.
         if earlySetup != nil { overlay.isHidden = true; pushEarlyInstall() }
-        else { showOverlay(Self.firstInstallTitle, firstInstallLine + "\n\n" + p.timeLeftText(), progress: p.fraction()) }
+        // Only the bar, no minutes (Miguel, 8 Dec): the estimate leaned on fixed upgrade/start times and said 7 min for a
+        // 2 min install. The bar itself never moves back.
+        else { showOverlay(Self.firstInstallTitle, firstInstallLine, progress: p.fraction()) }
         if firstInstallTimer == nil {
             firstInstallTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tickFirstInstall() }
         }
@@ -1681,7 +1683,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         if earlySetup != nil, overlay.isHidden { pushEarlyInstall(); return }
         // Only while the bar is what the window shows: an error or another screen stays as it is.
         guard let p = firstInstall, !overlay.isHidden, title.stringValue == Self.firstInstallTitle, !progress.isHidden else { return }
-        subtitle.stringValue = firstInstallLine + "\n\n" + p.timeLeftText()
+        subtitle.stringValue = firstInstallLine
         progress.isIndeterminate = false; progress.doubleValue = p.fraction() * 100
     }
 
@@ -1725,8 +1727,9 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     func pushEarlyInstall() {
         guard let early = earlySetup else { return }
         if let p = firstInstall {
-            // One bar and one short line across download, unpack, update and start: only the time left (Miguel, 7 Dec).
-            early.install = (p.fraction(), p.timeLeftText())
+            // One bar across download, unpack, update and start, with no time left under it (Miguel, 8 Dec: "maybe just
+            // the loading bar is enough"; the estimate said 7 min for a 2 min install).
+            early.install = (p.fraction(), "")
         }
         guard showingEarlySetup else { return }
         let line = early.applying ?? early.install.line

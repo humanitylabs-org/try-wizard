@@ -1791,8 +1791,21 @@ FIRST_TASK = (
 )
 
 
-async def post_finish(_: web.Request) -> web.Response:
+def first_message(body, name: str) -> str:
+    """The first run's words: the owner's own when he changed the message on the page (always in view, Miguel 8 Dec),
+    else FIRST_TASK."""
+    text = body.get("message") if isinstance(body, dict) else None
+    if isinstance(text, str) and text.strip():
+        return text.strip()[:2000]
+    return FIRST_TASK.format(name=name)
+
+
+async def post_finish(request: web.Request) -> web.Response:
     """Open the first chat the way Wizard UX does (through the Agent Service) and start its first run."""
+    try:
+        body = await request.json() if request.can_read_body else {}
+    except ValueError:
+        body = {}
     state = load_state()
     name = state.get("name") or "Wizard"
     if not state.get("verified"):
@@ -1824,7 +1837,7 @@ async def post_finish(_: web.Request) -> web.Response:
         return json_error(f"Could not open your first chat ({status}).", 502)
     await shell("PATCH", f"/wizard/hermes/api/sessions/{session_id}", {"title": f"Meet {name}", **pin})
     status, run = await shell("POST", "/wizard/hermes/v1/runs", {
-        "session_id": session_id, "input": FIRST_TASK.format(name=name), **pin},
+        "session_id": session_id, "input": first_message(body, name), **pin},
         headers={"Idempotency-Key": uuid.uuid4().hex})
     if status >= 300:
         return json_error(f"Your Wizard could not start its first task ({status}).", 502)

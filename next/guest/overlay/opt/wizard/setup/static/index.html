@@ -118,6 +118,9 @@
   details.more summary { cursor: pointer; width: max-content; }
   details.more[open] summary { margin-bottom: 6px; }
   details.more p { margin: 0 0 6px; }
+  .firstlabel { display: block; color: var(--dim); font-size: 13px; margin: 14px 0 6px; }
+  textarea.firsttask { display: block; width: 100%; box-sizing: border-box; resize: vertical; min-height: 92px; color: inherit; font: inherit; line-height: 1.5; outline: none; }
+  textarea.firsttask:focus { border-color: #8b6cff; }
   .why summary { cursor: pointer; display: inline; }
   .why p { margin: 8px 0 0; line-height: 1.5; overflow-wrap: anywhere; }
   .orb { width: 72px; height: 72px; border-radius: 50%; margin: 6px auto 22px;
@@ -325,7 +328,9 @@
   <section data-step="5" class="hidden">
     <h1>Give it its first job</h1>
     <p class="lead"><span class="wname">Your Wizard</span> says hello and shows what it can do.</p>
-    <details class="more"><summary>More</summary><p>Your first message:</p><div class="bubble" id="firstTask">I'm new to Wizard. Say hello, show me three things I can try right now, and ask if I'd like a quick tip each day for five days.</div></details>
+    <!-- Always in view, never under More (Miguel, 8 Dec): the first message is the owner's to read and change. -->
+    <label class="firstlabel" for="firstTask">Your first message:</label>
+    <textarea class="bubble firsttask" id="firstTask" rows="3" maxlength="2000">I'm new to Wizard. Say hello, show me three things I can try right now, and ask if I'd like a quick tip each day for five days.</textarea>
     <div class="err" id="err4"></div>
     <div class="actions"><button class="ghost" data-back="4">Back</button><button class="primary" id="next4">Start chatting</button></div>
   </section>
@@ -355,7 +360,7 @@ window.wizardInstall = (fraction, line) => {
   // One bar across download, unpack, update and start: it only ever moves forward.
   installShown = Math.max(installShown, Math.max(0, Math.min(1, Number(fraction) || 0)))
   $('#installBar').style.width = `${Math.round(installShown * 1000) / 10}%`
-  if (line) $('#installText').textContent = line
+  $('#installText').textContent = line || ''   // only the bar while it installs; words only when the Mac hands over
 }
 
 async function api(path, opts = {}) {
@@ -1009,7 +1014,10 @@ $('#nextPhone').addEventListener('click', () => show(5))
 $('#next4').addEventListener('click', async () => {
   const btn = $('#next4'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>Opening'
   try {
-    const data = await api('/api/finish', { method: 'POST' })
+    // The first message as shown (and maybe changed) on this page; an untouched one keeps the server's own words.
+    const task = $('#firstTask')
+    const message = task.value.trim() && task.value !== task.defaultValue ? task.value.trim() : ''
+    const data = await api('/api/finish', { method: 'POST', body: JSON.stringify(message ? { message } : {}) })
     location.replace(data.target)
   } catch (err) { $('#err4').textContent = err.message; btn.disabled = false; btn.textContent = 'Start chatting' }
 })
