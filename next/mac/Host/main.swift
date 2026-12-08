@@ -207,7 +207,12 @@ enum WizardBringFromMacHost {
     static let job = WizardBringJob(
         home: FileManager.default.homeDirectoryForCurrentUser,
         work: WizardShared.supportDir.appendingPathComponent("bring-from-mac", isDirectory: true),
-        inbox: { WizardShared.activeSharedFolder?.appendingPathComponent("Inbox", isDirectory: true) })
+        inbox: { WizardShared.activeSharedFolder?.appendingPathComponent("Inbox", isDirectory: true) },
+        // The ChatGPT and Claude apps, by bundle id (Launch Services), only from /Applications or ~/Applications.
+        appAt: { bundle in
+            NSWorkspace.shared.urlsForApplications(withBundleIdentifier: bundle)
+                .compactMap { WizardBringFromMac.inApplications($0, home: FileManager.default.homeDirectoryForCurrentUser) }.first
+        })
 }
 
 // MARK: - WizardOS virtual machine
