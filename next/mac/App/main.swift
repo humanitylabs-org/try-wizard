@@ -678,7 +678,9 @@ final class NativeBridge: NSObject, WKScriptMessageHandler {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let web = message.webView, let body = message.body as? [String: Any],
               let method = body["method"] as? String else { return }
-        let admitted = owner?.web === web && owner?.allowsNative(message.frameInfo) == true
+        // Setup's sign-in window is also asked for by the setup page this app carries (wizard-setup://, App/WizardSignIn.swift).
+        let admitted = owner?.web === web && (owner?.allowsNative(message.frameInfo) == true
+            || (method.hasPrefix("signin.") && owner?.allowsSetupSignIn(message.frameInfo) == true))
         // The committed main document that sent this message. A reply is delivered only while that same document is
         // still the one on screen: a reload or same-origin navigation in between drops it (wizard-os issue 387).
         let generation = owner?.documentGeneration
@@ -1020,6 +1022,21 @@ enum WizardTitleBarInset {
     }
 }
 
+/// Setup finished: the Wizard opens filling the screen's visible area (zoomed, not a separate full-screen Space), the
+/// first time only (Miguel, sprint mode). Setup itself keeps the window's size. After that the owner's own size is kept:
+/// the window's frame autosave ("WizardMainWindow") stores every resize, and this never runs again on this Mac.
+enum WizardWindowFill {
+    static let doneKey = "WizardFilledScreenAfterSetup"
+    static func afterSetup(_ window: NSWindow) {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: doneKey) else { return }
+        defaults.set(true, forKey: doneKey)
+        guard !window.styleMask.contains(.fullScreen), let screen = window.screen ?? NSScreen.main else { return }
+        window.setFrame(screen.visibleFrame, display: true, animate: true)
+        window.saveFrame(usingName: "WizardMainWindow")
+    }
+}
+
 // MARK: - Zoom
 
 /// Page zoom for the main window (View › Zoom In / Zoom Out / Actual Size), kept across launches.
@@ -1100,6 +1117,9 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         cfg.userContentController.addUserScript(WKUserScript(source: WizardDockApps.portJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         // Music and Podcasts in Now Playing (try-wizard#142, on for everyone).
         WizardNowPlayingCenter.install(into: cfg.userContentController)
+        // Connect brain's Claude/ChatGPT sign-in opens in a window of this app and its code is filled in
+        // (App/WizardSignIn.swift, NativeBridge "signin."); the setup page looks for this flag.
+        cfg.userContentController.addUserScript(WKUserScript(source: "window.wizardSignInWindow = 1", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         // The setup page this app carries, answered by the app while WizardOS still installs (try-wizard#341).
         cfg.setURLSchemeHandler(WizardSetupSchemeHandler.shared, forURLScheme: WizardEarlySetup.scheme)
         web = WKWebView(frame: .zero, configuration: cfg)
@@ -1119,6 +1139,10 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         super.init(window: window)
         NativeBridge.shared.owner = self
         WizardNowPlayingCenter.shared.owner = self
+        WizardSignIn.shared.owner = self
+        NativeBridge.shared.register("signin.") { method, params, reply in
+            WizardSignIn.shared.handle(method, params); reply(nil)
+        }
         // files.save: the shell's Save button (photo viewer, file cards) hands over the bytes it holds (try-wizard#139).
         NativeBridge.shared.register("files.") { [weak self] method, params, reply in
             guard method == "files.save", let self else { reply(["status": "failed", "error": "unsupported"]); return }
@@ -1922,7 +1946,13 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         documentGeneration &+= 1
         WizardUpdater.shared.pageLoadStarted()   // a new document shows the bar until it claims the notice again
         WizardNowPlayingCenter.shared.reset()
+        // Setup keeps its window size; the Wizard it finishes on opens filling the screen, once (WizardWindowFill).
+        let onSetup = web.url?.scheme == WizardEarlySetup.scheme || showsLocalSetup
+        if committedSetup, !onSetup, isTrustedDocument, let window { WizardWindowFill.afterSetup(window) }
+        committedSetup = onSetup
     }
+    /// The last committed page was setup (the page this app carries, or this Mac's setup front door).
+    private var committedSetup = false
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         nativeHandoff = nil
@@ -2256,6 +2286,10 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     var isTrustedDocument: Bool {
         guard let actual = web.url.flatMap(NativeOrigin.init), !actual.isInstalledApp else { return false }
         return selectedControlOrigins.contains(actual)
+    }
+    /// The setup page this app carries (try-wizard#341) may ask for the sign-in window only: main frame, own scheme.
+    func allowsSetupSignIn(_ frame: WKFrameInfo) -> Bool {
+        frame.isMainFrame && frame.securityOrigin.protocol == WizardEarlySetup.scheme && web.url?.scheme == WizardEarlySetup.scheme
     }
     func allowsNative(_ frame: WKFrameInfo) -> Bool {
         guard frame.isMainFrame, isTrustedDocument, let origin = NativeOrigin(frame.securityOrigin),

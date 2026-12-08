@@ -1243,7 +1243,10 @@ async def _post_brain(request: web.Request) -> web.Response:
 
 
 async def post_codex_start(request: web.Request) -> web.Response:
-    attempt = (await request.json()).get("attempt")
+    body = await request.json()
+    attempt = body.get("attempt")
+    # `open: false`: the Mac app opens the device page in its own sign-in window, so the browser isn't opened too.
+    open_browser = body.get("open") is not False
     if not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt):
         return json_error("A valid sign-in attempt ID is required.")
     refused = await refuse_if_private_first()
@@ -1259,6 +1262,8 @@ async def post_codex_start(request: web.Request) -> web.Response:
                 return json_error("Cancel the previous sign-in before starting another.", 409)
             _codex.clear()
             _codex.update(status="starting", attempt=attempt)
+            if not open_browser:
+                _codex["openRequested"] = True
             threading.Thread(target=_codex_worker, args=(attempt,), daemon=True).start()
         return web.json_response({"status": "starting", "attempt": attempt})
 
@@ -1341,7 +1346,8 @@ def claude_pasted(text: Any) -> tuple[str, str]:
 
 
 async def post_claude_start(request: web.Request) -> web.Response:
-    attempt = _attempt_id((await request.json()).get("attempt"))
+    body = await request.json()
+    attempt = _attempt_id(body.get("attempt"))
     if not attempt:
         return json_error("A valid sign-in attempt ID is required.")
     refused = await refuse_if_private_first()
@@ -1357,7 +1363,8 @@ async def post_claude_start(request: web.Request) -> web.Response:
         url = claude_sign_in_link(challenge, state)
         _claude.clear()
         _claude.update(attempt=attempt, verifier=verifier, state=state, url=url)
-    opened = await asyncio.to_thread(open_on_mac, url)
+    # `open: false`: the Mac app opens the sign-in in its own window and fills the code in (App/WizardSignIn.swift).
+    opened = await asyncio.to_thread(open_on_mac, url) if body.get("open") is not False else False
     return web.json_response({"status": "waiting", "attempt": attempt, "url": url, "openedOnMac": opened},
                              headers={"Cache-Control": "no-store"})
 

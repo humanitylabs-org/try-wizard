@@ -165,7 +165,9 @@ public final class WizardEarlySetup {
             let challenge = Self.base64url(sha256(Data(verifier.utf8)))
             let link = Self.claudeLink(challenge: challenge, state: state)
             claude = (attempt, verifier, state, link)
-            reply(.json(["status": "waiting", "attempt": attempt, "url": link.absoluteString, "openedOnMac": open(link)]))
+            // `open: false`: the page opens it in the app's own sign-in window (App/WizardSignIn.swift), not the browser.
+            let opened = json["open"] as? Bool == false ? false : open(link)
+            reply(.json(["status": "waiting", "attempt": attempt, "url": link.absoluteString, "openedOnMac": opened]))
         case "/api/brain/claude/open":
             guard let attempt = Self.attempt(json["attempt"]), let c = claude, c.attempt == attempt else {
                 reply(.error("This sign-in is no longer current. Sign in with Claude again.", status: 409)); return
