@@ -353,6 +353,7 @@ case "$1 $2" in
   "api repos/o/r/git/refs") echo '{}'; exit 0 ;;
   "release view") exit 1 ;;
   "release create") exit 0 ;;
+  "release edit") exit 0 ;;
 esac
 exit 3
 """
@@ -388,12 +389,14 @@ class TagStep(unittest.TestCase):
         self.assertNotIn('git/refs -f', log)
         self.assertIn('release create v1.2.3', log)
 
-    def test_every_release_is_a_tester_prerelease(self):
-        # wizard-os#720 (on for everyone): the GitHub release is a prerelease, never latest, with or without a channel.
+    def test_every_release_is_the_latest_release(self):
+        # One release line (8 Dec 2026): the GitHub release is a normal latest release, with or without a channel.
         for channel in ('mac-beta', ''):
             done, log = self.run_step(channel=channel)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            self.assertIn('--prerelease --latest=false', log)
+            self.assertIn('--latest', log)
+            self.assertNotIn('--prerelease', log)
+            self.assertNotIn('--latest=false', log)
             self.assertIn('/mac-beta/400/Wizard-1.2.3.dmg', log)
 
     def test_tag_at_another_commit_stops(self):
@@ -422,10 +425,22 @@ class ReleaseLanes(unittest.TestCase):
         # The app always reads the public feed, so promoted bytes update installed apps.
         self.assertIn('SPARKLE_FEED="$DOWNLOADS/mac/appcast.xml"', build)
 
-    def test_tester_build_never_writes_mac(self):
+    def test_release_writes_mac_last_with_the_same_bytes(self):
+        """One release line (8 Dec 2026): a real release also writes mac/ (the feed installed apps read), last."""
         publish = jobs()['publish']
         self.assertNotIn('"$CHANNEL" == mac ]]', publish)
-        self.assertNotRegex(publish, r'(?m)^\s+put mac/')
+        self.assertEqual(re.findall(r'(?m)^\s+put (mac/\S+) ', publish), ['mac/index.html', 'mac/appcast.xml'])
+        self.assertIn("put mac/index.html stage/index.html 'text/html; charset=utf-8' no-cache no", publish)
+        self.assertIn('put mac/appcast.xml signed/appcast.xml application/xml no-cache no', publish)
+        public = publish.rsplit('if [[ "$MODE" == release ]]; then', 1)[1]
+        self.assertIn('put mac/appcast.xml', public, 'only a real release, never a dry run, writes mac/')
+        self.assertLess(publish.index('put "$CHANNEL/appcast.xml"'), publish.index('put mac/index.html'))
+        self.assertLess(publish.index('put mac/index.html'), publish.index('put mac/appcast.xml'))
+        self.assertTrue(publish.rstrip().endswith('fi'))
+        self.assertLess(publish.index('did not read back byte for byte'), publish.index('put mac/index.html'))
+
+    def test_tester_build_keeps_its_own_files(self):
+        publish = jobs()['publish']
         tester = publish.split('if [[ "$MODE" == release ]]; then\n            # A tester build', 1)[1].split('\n          fi\n', 1)[0]
         keys = re.findall(r'(?m)^\s+put (\S+) ', tester)
         self.assertEqual(len(keys), 3)
@@ -437,9 +452,11 @@ class ReleaseLanes(unittest.TestCase):
         self.assertLess(publish.index('put "$CHANNEL/$BUILD/appcast.xml"'), publish.index('put "$CHANNEL/appcast.xml"'))
         self.assertIn("tester appcast's", publish)
 
-    def test_tester_release_is_a_prerelease(self):
+    def test_release_is_the_latest_release(self):
         tag = jobs()['tag']
-        self.assertIn('--notes "$notes" --prerelease --latest=false', tag)
+        self.assertIn('--notes "$notes" --latest', tag)
+        self.assertIn('--prerelease=false --latest', tag)
+        self.assertNotIn('--latest=false', tag)
 
     def test_no_human_approval_file(self):
         # Miguel, 21 Nov 2026: no human approval step for releases; the train promotes.
@@ -478,7 +495,10 @@ class ReleaseLanes(unittest.TestCase):
 
     def test_promote_workflow(self):
         text = PROMOTE.read_text()
-        self.assertIn("    - cron: '47 */6 * * *'\n", text)
+        # One release line (8 Dec 2026): release.yml writes mac/ itself; the train is manual repair only.
+        self.assertNotIn('schedule:', text)
+        self.assertNotIn('cron:', text)
+        self.assertIn('workflow_dispatch:', text)
         self.assertNotIn('push:', text)
         self.assertIn('release-train-pick.py', text)
         self.assertIn('label:release-blocker state:open', text)

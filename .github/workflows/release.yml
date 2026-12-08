@@ -14,7 +14,7 @@ name: Mac release
 #              CLOUDFLARE_ACCOUNT_ID: temporary R2 S3 credentials scoped to mac/, mac-beta/ and mac-dryrun/ (7 days at most,
 #              try-wizard#115). Uploads with the runner's aws CLI to downloads.aiwizards.com/<channel>/<build>/,
 #              never overwrites a versioned key, checks every file byte for byte through the public URL, then
-#              switches the appcast last (a real release writes only mac-beta/; promote.yml writes mac/). No checkout, no project code.
+#              switches the appcast last (a real release writes mac-beta/, then mac/ with the same bytes). No checkout, no project code.
 #  upgrade-test (try-wizard#129) macos-15, no secrets, no environment. Every real and dry-run release, before publish:
 #              the app the live mac/appcast.xml offers is installed and updates to the candidate, then the installed
 #              candidate updates itself to a test-only copy with the build raised by one (built by build, signed by
@@ -37,10 +37,11 @@ name: Mac release
 # key that does not match the app's public key (next/mac/release/sparkle-public-key.txt) is a warning there and an
 # error in a real release. Pull requests that touch next/mac run the build job only, as a native compile check.
 #
-# Release lanes (wizard-os#720, on for everyone): a real release is a tester build. It publishes to downloads.aiwizards.com/mac-beta/ (its signed feed and landing page also kept immutable
-# under mac-beta/<build>/), never touches mac/, and its GitHub release is a prerelease. Installed apps read only
-# mac/appcast.xml, so nobody is updated to it until the release train (promote.yml, every 6h, no person) finds it soaked
-# 72h with no release-blocker open and copies that build's signed feed to mac/ with the same bytes, no rebuild.
+# One release line (Miguel, 8 Dec 2026: no For testers / For everyone split for the Mac app): a real release goes to
+# everyone at once. It publishes to downloads.aiwizards.com/mac-beta/ (its signed feed and landing page also kept
+# immutable under mac-beta/<build>/, and mac-beta/index.html + appcast.xml so old links keep working), then writes the
+# same bytes to mac/index.html and mac/appcast.xml (the feed every installed app reads) last, and its GitHub release is
+# the latest release. promote.yml no longer runs on a schedule; it stays as a manual repair for an older build.
 on:
   push:
     branches: [main]
@@ -125,7 +126,7 @@ jobs:
           else
             mode=release
           fi
-          # Release lanes (wizard-os#720): a real release is a tester build on mac-beta/, made public by promote.yml after 72h.
+          # One release line (8 Dec 2026): a real release is published under mac-beta/<build>/ and made public on mac/ at once.
           channel=$([[ "$mode" == dry-run ]] && echo mac-dryrun || echo mac-beta)
           if [[ "$mode" == release ]]; then
             live=$(curl -fsS "$DOWNLOADS/mac/appcast.xml?check=$GITHUB_RUN_ID" \
@@ -622,6 +623,12 @@ jobs:
             put "$CHANNEL/index.html" stage/index.html 'text/html; charset=utf-8' no-cache no
           fi
           put "$CHANNEL/appcast.xml" signed/appcast.xml application/xml no-cache no
+          if [[ "$MODE" == release ]]; then
+            # One release line (Miguel, 8 Dec 2026): every release is public at once. The same signed bytes as
+            # mac-beta/<build>/, landing page first, the feed every installed app reads last.
+            put mac/index.html stage/index.html 'text/html; charset=utf-8' no-cache no
+            put mac/appcast.xml signed/appcast.xml application/xml no-cache no
+          fi
 
   tag:
     name: Tag v<version>
@@ -642,7 +649,7 @@ jobs:
           CHANNEL: ${{ needs.build.outputs.channel }}
         run: |
           set -euo pipefail
-          # A real release is always a tester build on mac-beta/ (wizard-os#720).
+          # A real release's files live under mac-beta/<build>/; mac/appcast.xml points at them (one release line).
           CHANNEL="${CHANNEL:-mac-beta}"
           tag="v$VERSION"
           # gh prints GitHub's 404 body on stdout, so only its output on success is a tag (try-wizard#182).
@@ -658,8 +665,10 @@ jobs:
           Download: $DOWNLOADS/$CHANNEL/$BUILD/Wizard-$VERSION.dmg
           In-app update feed: $DOWNLOADS/mac/appcast.xml (Sparkle-signed)
           Ad-hoc signed and not notarised until the Apple Developer ID exists."
-          # A tester build (wizard-os#720): a prerelease until promote.yml makes it public after its 72h soak.
-          notes="$notes
-          Tester build: installed apps are offered it once it has soaked 72h with no release-blocker open (promote.yml)."
-          gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 || gh release create "$tag" -R "$GITHUB_REPOSITORY" \
-            --verify-tag --title "WizardOS $VERSION for Mac (build $BUILD)" --notes "$notes" --prerelease --latest=false
+          # One release line (Miguel, 8 Dec 2026): every release is public at once, so it is the latest release.
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release edit "$tag" -R "$GITHUB_REPOSITORY" --prerelease=false --latest
+          else
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" \
+              --verify-tag --title "WizardOS $VERSION for Mac (build $BUILD)" --notes "$notes" --latest
+          fi
