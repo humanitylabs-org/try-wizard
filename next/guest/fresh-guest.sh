@@ -8,7 +8,8 @@
 #
 # The scenario is sourced with these helpers: gsh (root shell in the guest: script on stdin, prints its output),
 # ctl "<wizard-ctl line>" (the Host's control channel, prints the answer), door <path> (GET through the Mac window's
-# door, as the window asks), setup_api <path> (GET on the setup page), and $W (artifacts). The parts are cached
+# door, as the window asks), setup_api <path> (GET on the setup page), put_overlay <path> (this checkout's guest file
+# into the guest, as the Mac's bundled code-only update would), and $W (artifacts). The parts are cached
 # in ~/fresh-guest-cache/<disk version> so a rerun does not download 3 GB again.
 set -euo pipefail
 SCENARIO=${1:?scenario}; W=${2:?work dir}
@@ -82,6 +83,9 @@ wait_up() {   # the guest's root shell and the setup page
   done
   echo "root shell after $(( $(date +%s) - s ))s"
 }
-export -f _sock gsh ctl door setup_api
+put_overlay() {   # copy next/guest/overlay/<path> into the guest at /<path> (what this repo's code-only update installs)
+  local rel=$1 mode; mode=$(stat -f %Lp "$HERE/overlay/$rel" 2>/dev/null || stat -c %a "$HERE/overlay/$rel")
+  { echo "mkdir -p \"\$(dirname /$rel)\"; base64 -d > /$rel <<'B64'"; base64 < "$HERE/overlay/$rel"; echo B64; echo "chmod $mode /$rel; echo put /$rel"; } | gsh
+}
 echo "== scenario $SCENARIO"
 . "$SCENARIO"

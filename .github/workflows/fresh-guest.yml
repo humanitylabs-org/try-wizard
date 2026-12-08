@@ -1,15 +1,13 @@
 name: Fresh Mac guest check
 # A new Mac's guest, reproduced on the build Mac (next/guest/fresh-guest.sh): the published WizardOS disk for Mac,
-# booted in a real VM, then one scenario (next/guest/fresh-guest-scenarios/<name>.sh). Manual, or a push to a
-# qa/fresh-guest-* branch (runs `diagnose`, or the scenario named in the branch after the last `--`).
+# booted in a real VM, then one scenario (next/guest/fresh-guest-scenarios/<name>.sh). Manual, on main only (the
+# build Mac's runner takes main's jobs only).
 on:
   workflow_dispatch:
     inputs:
       scenario:
         description: 'Scenario (next/guest/fresh-guest-scenarios/<name>.sh)'
         default: diagnose
-  push:
-    branches: ['qa/fresh-guest-**']
 permissions:
   contents: read
 concurrency:
@@ -25,11 +23,9 @@ jobs:
       - name: Boot a fresh guest and run the scenario
         env:
           SCENARIO: ${{ inputs.scenario }}
-          REF: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          S=${SCENARIO:-}
-          [ -n "$S" ] || { case "$REF" in *--*) S=${REF##*--} ;; *) S=diagnose ;; esac; }
+          S=${SCENARIO:-diagnose}
           [[ "$S" =~ ^[a-z0-9-]+$ ]] || { echo "::error::scenario name"; exit 1; }
           W="$RUNNER_TEMP/fresh-guest"; rm -rf "$W"; echo "W=$W" >> "$GITHUB_ENV"
           bash next/guest/fresh-guest.sh "next/guest/fresh-guest-scenarios/$S.sh" "$W"
