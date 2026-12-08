@@ -57,6 +57,22 @@ class ImagePackages(unittest.TestCase):
         for unit in ("wizard-local-proxy.service", "wizard-local-routes.service"):
             self.assertIn("ConditionKernelCommandLine=!wizard.provision=1", (UNITS / unit).read_text())
 
+    def test_freed_space_goes_back_to_the_mac_every_hour(self):
+        # try-wizard#377: the image masked fstrim.timer and / has no `discard`, so nothing ever sent TRIM and the
+        # Mac's sparse disk.img only grew. The timer is enabled, never masked, and runs hourly instead of weekly.
+        build = (GUEST / "build-image.sh").read_text()
+        enabled = build[build.index("for u in systemd-networkd"):build.index("systemctl enable $u")]
+        self.assertIn("fstrim.timer", enabled.replace(";", " ").split())
+        masked = build[build.index("for u in apt-daily.timer"):build.index("systemctl mask $u")]
+        self.assertNotIn("fstrim.timer", masked.replace(";", " ").split())
+        drop_in = (UNITS / "fstrim.timer.d/50-wizard-hourly.conf").read_text().splitlines()
+        timer = [l for l in drop_in if l and not l.startswith("#")]
+        self.assertEqual(timer[0], "[Timer]")
+        # An empty OnCalendar= first clears Debian's weekly schedule; without it the timer would run on both.
+        self.assertEqual(timer[1:3], ["OnCalendar=", "OnCalendar=hourly"])
+        self.assertIn("Persistent=true", timer)
+        self.assertNotIn("discard", (GUEST / "overlay/etc/fstab").read_text())
+
     def test_the_build_scripts_parse(self):
         # build-image.sh runs its chroot steps inside one single-quoted `sh -c '...'`: an apostrophe in a comment
         # there ("Debian's") ended the quote and the disk build died at once with a syntax error (run 47549894373).

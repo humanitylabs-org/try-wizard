@@ -74,6 +74,8 @@ CODE = (
     # The agent runtime may write new agents (the private Tinfoil agent setup makes) into the store (try-wizard#254).
     # It takes effect when the VM restarts at the end of the update; the runtime holds the update's lease meanwhile.
     'etc/systemd/system/wizard-agent-runtime.service.d',
+    # Freed space goes back to the Mac's disk.img (try-wizard#377): hourly fstrim, unmasked and enabled on install.
+    'etc/systemd/system/fstrim.timer.d/50-wizard-hourly.conf',
 )
 # Files only a Mac app's own guest update installs, never the guest image (build-image.sh copies overlay/ whole, and an
 # older Mac app may boot a newer image). host-capabilities.json says what this Mac app does for the guest: its own

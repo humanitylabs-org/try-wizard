@@ -20,7 +20,8 @@ from pathlib import Path
 
 PATCH = 'mac-stack-v1'
 # The only places a code-only payload may write (relative to the guest's /).
-ALLOWED = ('opt/wizard/', 'etc/systemd/system/wizard-', 'etc/systemd/resolved.conf.d/50-wizard-dns.conf')
+ALLOWED = ('opt/wizard/', 'etc/systemd/system/wizard-', 'etc/systemd/resolved.conf.d/50-wizard-dns.conf',
+           'etc/systemd/system/fstrim.timer.d/50-wizard-hourly.conf')
 UNITS = 'etc/systemd/system/'
 BIN = 'opt/wizard/bin/'
 DNS = 'etc/systemd/resolved.conf.d/50-wizard-dns.conf'
@@ -48,6 +49,10 @@ SHELL_SERVICES = ('wizard-shell', 'wizard-ux')
 # without restarting the runtime (it holds this update's maintenance lease).
 STORE_ACCESS = 'etc/systemd/system/wizard-agent-runtime.service.d/50-wizard-store-access.conf'
 STORE_APPS = 'home/wizard/runtipi/repos/wizardapps/apps'
+# Freed space goes back to the Mac (try-wizard#377): disks built before it mask Debian's fstrim.timer, so disk.img
+# only grew. The drop-in makes it hourly; the update unmasks, enables and starts the timer. Best effort: a guest that
+# cannot is no worse than before, never a reason to roll the whole update back.
+TRIM = 'etc/systemd/system/fstrim.timer.d/50-wizard-hourly.conf'
 
 
 def _sha(path):
@@ -199,6 +204,14 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
             zram_started = True
         except (subprocess.CalledProcessError, OSError) as exc:
             print('Compressed swap (wizard-zram) did not start; the update goes on without it: %s' % exc)
+    trim_on = False
+    if TRIM in targets:
+        try:
+            for verb in ('unmask', 'enable', 'start'):
+                run(['systemctl', verb, 'fstrim.timer'], check=True, stdout=subprocess.DEVNULL)
+            trim_on = True
+        except (subprocess.CalledProcessError, OSError) as exc:
+            print('Hourly disk trim (fstrim.timer) could not be turned on; the update goes on without it: %s' % exc)
     if STORE_ACCESS in targets and (root / STORE_APPS).is_dir() and not (root / STORE_APPS).is_symlink():
         run(['chgrp', 'wizard', str(root / STORE_APPS)], check=True)
         run(['chmod', 'g+w', str(root / STORE_APPS)], check=True)
@@ -237,7 +250,7 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
     report = {'patch': PATCH, 'kind': 'code-only', 'at': int(time.time()), 'source_pins': bom.get('sources', {}),
               'runtime_bom_sha256': _sha(payload / 'runtime-bom.json'), 'installed': targets,
               'restarted': (['wizard-net-mss'] if NET_MSS in targets else []) + (['wizard-zram'] if zram_started else []) + (['systemd-resolved'] if DNS in targets else [])
-              + ['wizard-local-proxy', 'wizard-setup'], 'service_image': service_image,
+              + ['wizard-local-proxy', 'wizard-setup'] + (['fstrim.timer'] if trim_on else []), 'service_image': service_image,
               'protected_files_byte_unchanged': before == after, 'protected_before_sha256': before,
               'protected_after_sha256': after, 'env': env_report, 'auth': auth_report,
               'permanent_identity_credentials_preserved': auth_report['stable_identity_credentials_preserved']}
