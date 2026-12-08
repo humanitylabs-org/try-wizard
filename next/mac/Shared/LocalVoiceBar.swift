@@ -1,6 +1,6 @@
 import Foundation
 
-/// What the guest's setup server answers on `/api/voice/status` (next/guest/overlay/opt/wizard/setup/server.py
+/// What the guest's setup server answers on `/api/voice/status` (humanitylabs-org/wizard-setup server.py
 /// `voice_status`): an allowlisted state and stage label plus model bytes.
 struct LocalVoiceStatus: Decodable, Equatable {
     let state: String

@@ -97,7 +97,8 @@ for rel in ('product-plugin','bin/wizard-product-configure','setup/hermes_brain.
             # Phone access: the private-access helper (wizard-agent-service ops/private-access) and its installer.
             'private-access','bin/wizard-phone-access'):
  src=a.payload/'overlay/opt/wizard'/rel; dst=Path('/opt/wizard')/rel
- if not src.exists() and rel.startswith(('bin/wizard-import','bin/wizard-agent-ssh','bin/wizard-apps','setup/server','setup/backup_frontdoor')): continue
+ # setup/*: the setup page is WizardOS's now (humanitylabs-org/wizard-setup, `wam setup-page`); this repo no longer has it.
+ if not src.exists() and rel.startswith(('bin/wizard-import','bin/wizard-agent-ssh','bin/wizard-apps','setup/')): continue
  if src.is_dir(): install_public_package(src,dst)
  else:
   reject_symlink_components(src); reject_symlink_components(dst)

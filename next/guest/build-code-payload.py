@@ -4,7 +4,7 @@
 Since the Mac release moved to GitHub Actions (try-wizard#102) a release had no guest update, so fixes in
 next/guest/overlay never reached a Mac that updates. The full mac-stack-v1 payload (build-runtime-payload.py:
 Service image, managed Hermes image, WAM) can only be built on the owned arm64 build machine. This one is code
-only: this repo's guest files for the setup page (front door) and the Mac window door, a few hundred KB, no
+only: this repo's guest files for the setup launcher (front door) and the Mac window door, a few hundred KB, no
 images and no agent changes. The app's existing guest update installs it (next/mac/UPDATER.md, Bounded guest
 activation): stopped-disk copy first, put back on failure.
 
@@ -33,8 +33,10 @@ INSTALLER = ('upgrade-mvp-stack.py', 'code-update.py', 'stack-preservation.py')
 # Left out on purpose: the agent side (product-plugin, wizard-product-configure, wizard-runtime-configure,
 # wizard-agent-ssh-migrate, agent-runtime) needs configure runs and image changes that only the full payload makes.
 CODE = (
-    # The setup page and front door (wizard-setup.service) and the tools it calls.
-    'opt/wizard/setup',
+    # The setup page's launcher (wizard-setup.service) and the tools it calls. The page itself is WizardOS's
+    # (humanitylabs-org/wizard-setup, pinned in the WizardOS release, installed by `wam setup-page`): this payload no
+    # longer carries it, so onboarding fixes ship as WizardOS updates. A disk that has no WizardOS copy yet keeps
+    # running the copy it carried (/opt/wizard/setup) until WizardOS installs one (wizard-setup-start).
     'opt/wizard/bin/wizard-setup-start',
     'opt/wizard/bin/wizard-env',
     'opt/wizard/bin/wizard-open-url',
@@ -143,7 +145,7 @@ def build(out, source_rev=None):
         files['overlay/' + rel] = sha(dst)
     bom = {'schema': 1, 'kind': 'code-only', 'architecture': 'arm64',
            'sources': {'source': source_rev or revision()},
-           'recipe': 'try-wizard guest files only (setup page and Mac window door); no images, no agent changes',
+           'recipe': 'try-wizard guest files only (setup launcher and Mac window door); no images, no agent changes',
            'files': dict(sorted(files.items()))}
     (out / 'runtime-bom.json').write_text(json.dumps(bom, indent=2, sort_keys=True) + '\n')
     return bom

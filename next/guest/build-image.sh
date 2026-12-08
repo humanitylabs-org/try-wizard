@@ -80,7 +80,7 @@ for u in apt-daily.timer apt-daily-upgrade.timer e2scrub_all.timer e2scrub_reap.
   chroot $R /usr/bin/systemctl mask $u >/dev/null 2>&1 || true
 done
 chroot $R /usr/bin/systemctl set-default multi-user.target >/dev/null
-chroot $R python3 -m py_compile /opt/wizard/setup/server.py && echo setup-compiles
+# The setup page is not part of this base: WizardOS installs it during provisioning (wam setup-page, wizard-provision).
 for f in $R/opt/wizard/bin/*; do head -1 $f | grep -q bash && { chroot $R bash -n /opt/wizard/bin/$(basename $f) || exit 1; }; done; echo scripts-parse
 mkdir -p /w/boot
 cp $R/boot/initrd.img-$KV /w/boot/initrd
