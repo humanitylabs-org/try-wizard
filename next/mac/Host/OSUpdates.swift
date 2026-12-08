@@ -153,6 +153,7 @@ final class OSUpdates {
     private func tick() {
         dropOldCopy()
         guard blocked == nil else { return }
+        joinTestersOnce()
         // What the owner said from any device: Update now (Settings, confirmed there) or Not tonight (the heads-up).
         vm.control("update-inbox") { [weak self] data in
             guard let self, self.blocked == nil else { return }
@@ -196,6 +197,25 @@ final class OSUpdates {
                 self.clearHeadsUp()
             }
             if self.headsUp != nil { self.headsUpTick() } else { self.autoTick() }
+        }
+    }
+
+    // MARK: Testers' Macs follow the For testers channel (Miguel, 8 Dec 2026)
+
+    /// Set only by the tester installer (`curl -fsSL https://aiwizards.com/mac | bash -s reset beta` writes
+    /// `defaults write org.humanitylabs.wizard.mvp testersChannel -bool YES`). Every other Mac never has it.
+    static var testersChannel: Bool {
+        (UserDefaults(suiteName: WizardShared.appBundleID) ?? .standard).bool(forKey: "testersChannel")
+    }
+    /// Once per Wizard: the guest follows the For testers (`latest`) channel unless its owner already chose one
+    /// (wizard-ctl testers-channel). Done when the guest answers with its channel; an older guest that doesn't
+    /// know the command is asked again on the next tick.
+    private func joinTestersOnce() {
+        guard Self.testersChannel, Self.journal()["testersChannel"] == nil else { return }
+        vm.control("testers-channel", timeout: 60) { [weak self] data in
+            guard let self, let st = Self.object(data), let c = st["channel"] as? String else { return }
+            log("WizardOS update: tester install, channel \(c)")
+            self.save(["testersChannel": c, "channel": c])
         }
     }
 
@@ -439,6 +459,7 @@ final class OSUpdates {
                                     "startedAt": Date().timeIntervalSince1970]
         if let f = old["failedTarget"] { fresh["failedTarget"] = f }
         if let c = old["channel"] { fresh["channel"] = c }
+        if let t = old["testersChannel"] { fresh["testersChannel"] = t }
         try? FileManager.default.removeItem(at: Self.journalURL)
         save(fresh)
         vm.control("update-status", timeout: 120) { [weak self] data in
