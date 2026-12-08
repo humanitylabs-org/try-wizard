@@ -42,6 +42,9 @@ class AndroidApp(unittest.TestCase):
         self.patches = [
             patch.object(server, "ROOT", root),
             patch.object(server, "STATE_PATH", root / "setup.json"),
+            # Hermetic: never the test machine's own Tailscale (its phones would count as "the phone came").
+            patch.object(server, "phone_that_opened_wizard", return_value=None),
+            patch.object(server, "warm_certificate", return_value=None),
             patch.object(server, "PHONE_APPS", {"ios": "", "android": ""}),
             patch.object(server, "_android_release", {"at": 0.0, "app": None}),
             patch.object(server, "open_on_mac", side_effect=lambda url: self.opened.append(url) or True),

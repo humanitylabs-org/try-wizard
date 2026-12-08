@@ -105,6 +105,9 @@ class TwoDevices(unittest.TestCase):
             patch.object(server, "serve_setup_route", side_effect=lambda on: self.routes.append(on) or on),
             patch.object(server, "private_first", side_effect=self._pf),
             patch.object(server, "bring_offered", side_effect=self._no),
+            # Hermetic: never the test machine's own Tailscale (its phones would count as "the phone came").
+            patch.object(server, "phone_that_opened_wizard", return_value=None),
+            patch.object(server, "warm_certificate", return_value=None),
             patch.dict(server._route_kick, {"at": 0.0, "task": None}),
             patch.dict(server._draft, clear=True),
         ]
