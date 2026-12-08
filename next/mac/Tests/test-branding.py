@@ -134,7 +134,7 @@ class BrandTests(unittest.TestCase):
         static = ROOT/'next/guest/overlay/opt/wizard/setup/static'
         html = (static/'index.html').read_text()
         for name in ('wizard-mark-white.png','wizard-icon-32.png'):
-            self.assertIn('/static/'+name,html)
+            self.assertIn('"static/'+name,html)   # relative: the page also loads under /wizard-setup/ (try-wizard#342)
             self.assertEqual((static/name).read_bytes(),(ASSETS/name).read_bytes())
         self.assertIn('data-kind="chatgpt"><span class="ico">✦</span>',html)
 
