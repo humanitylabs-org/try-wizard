@@ -1,10 +1,12 @@
 <!doctype html>
 <html lang="en">
 <head>
+<!-- Under /wizard-setup on the private address the page needs its trailing slash: its assets are relative (try-wizard#342). -->
+<script>if (location.pathname === '/wizard-setup') location.replace('/wizard-setup/' + location.search)</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Wizard</title>
-<link rel="icon" type="image/png" href="/static/wizard-icon-32.png">
+<link rel="icon" type="image/png" href="static/wizard-icon-32.png">
 <style>
   :root {
     --bg: #0b0b12; --panel: #14131f; --line: #26243a; --text: #ece9fb; --dim: #9a96b5;
@@ -187,13 +189,13 @@
     text-decoration: underline; text-underline-offset: 3px; }
   .wait .spinner { border-color: #9a96b555; border-top-color: var(--accent2); margin: 0; }
 </style>
-<link rel="stylesheet" href="/static/vendor/controls.css">
-<link rel="stylesheet" href="/static/vendor/phone-connect.css">
+<link rel="stylesheet" href="static/vendor/controls.css">
+<link rel="stylesheet" href="static/vendor/phone-connect.css">
 </head>
 <body>
 <main class="card">
   <div class="top">
-    <img class="logo" src="/static/wizard-mark-white.png" alt="Wizard" width="40" height="48">
+    <img class="logo" src="static/wizard-mark-white.png" alt="Wizard" width="40" height="48">
     <div class="dots"><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="dot"></i></div>
   </div>
   <!-- try-wizard#341: shown only while the Mac app still installs WizardOS and answers this page itself. -->
@@ -304,6 +306,9 @@
     </div>
     <button class="bringmore hidden" id="bringMoreBtn" type="button" aria-expanded="false" aria-controls="bringMore"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg><span>All the places you can bring from</span></button>
     <div class="choices hidden" id="bringMore" style="margin-top:10px"></div>
+    <!-- On the phone (try-wizard#342): the Mac reads its own files and shows the Importer; the phone shows the step
+         and can skip it, and follows the Mac when it is done. -->
+    <p class="note hidden" id="bringPhone">Your Mac brings these in. Use your Mac, or skip.</p>
     <p class="wait hidden" id="bringWait"><span class="spinner"></span><span id="bringWaitText"></span></p>
     <div class="bringframe hidden" id="bringFrame"></div>
     <div class="err" id="errBring"></div>
@@ -336,8 +341,8 @@
   </section>
 </main>
 
-<script src="/static/vendor/qrcode.js"></script>
-<script src="/static/vendor/phone-connect.js"></script>
+<script src="static/vendor/qrcode.js"></script>
+<script src="static/vendor/phone-connect.js"></script>
 <script>
 const $ = (s) => document.querySelector(s)
 const $$ = (s) => [...document.querySelectorAll(s)]
@@ -363,19 +368,35 @@ window.wizardInstall = (fraction, line) => {
   $('#installText').textContent = line || ''   // only the bar while it installs; words only when the Mac hands over
 }
 
+// One onboarding on two devices (try-wizard#342): the owner's phone opens this same page on the Wizard's private
+// address under /wizard-setup/ (the Mac at the root), so every call goes under the path the page was opened at.
+const BASE = location.pathname.startsWith('/wizard-setup/') ? '/wizard-setup' : ''
+// This page, so the step the other device moves to can be told from the one this page moved to.
+const ME = (() => { try { return sessionStorage.getItem('wizardSetupPage') || (sessionStorage.setItem('wizardSetupPage', Math.random().toString(36).slice(2)), sessionStorage.getItem('wizardSetupPage')) } catch { return Math.random().toString(36).slice(2) } })() || 'page'
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts })
+  const res = await fetch(BASE + path, { headers: { 'Content-Type': 'application/json' }, ...opts })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) { const error = new Error(data.error || `Your Wizard could not do that (error ${res.status}). Try again.`); error.status = res.status; error.data = data; throw error }
   return data
 }
 
-function show(step) {
+let current = null         // the step this page shows
+let followedAt = 0         // the newest step move (stepAt) this page has shown
+function show(step, opts = {}) {
+  // On the phone the phone step is already done (it is this phone): forward goes on to Start chatting, Back goes to
+  // the step before it.
+  if (viaPhone && step === 4) step = opts.back ? (bringOn ? 'bring' : 3) : 5
+  current = step
   $$('section').forEach((s) => s.classList.toggle('hidden', s.dataset.step !== String(step)))
   // The Bring step sits between Waking (3) and Phone (4), only with its switch on: one more dot then.
   const lit = step === 'bring' ? 4 : bringOn && step >= 4 ? step + 1 : step
   $$('.dot').forEach((d, i) => d.classList.toggle('on', i < lit))
-  if (step === 3) verify()
+  // Say where the owner is, so the other device follows (try-wizard#342). A step this page only followed is not news.
+  if (!opts.follow && !preboot) api('/api/step', { method: 'POST', body: JSON.stringify({ step: String(step), by: ME }) }).then((s) => { followedAt = Math.max(followedAt, s.stepAt || 0) }).catch(() => {})
+  // Following the other device to Waking: that device runs the check; this one shows it and its answer.
+  if (step === 3 && opts.follow) wakingElsewhere()
+  else if (step === 3) verify()
   if (step === 'bring') bringEnter(); else bringLeave()
   if (step === 4) phoneEnter(); else phoneLeave()
 }
@@ -387,7 +408,10 @@ function setName(name) {
 }
 
 // 1. Name
-$('#name').addEventListener('input', (e) => { $('#next1').disabled = !e.target.value.trim() })
+$('#name').addEventListener('input', (e) => {
+  $('#next1').disabled = !e.target.value.trim()
+  typedAt = Date.now(); shareDraft({ name: e.target.value })
+})
 $('#name').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !$('#next1').disabled) $('#next1').click() })
 $('#portrait').addEventListener('click', () => $('#portraitFile').click())
 $('#portraitFile').addEventListener('change', async (e) => {
@@ -398,8 +422,8 @@ $('#portraitFile').addEventListener('change', async (e) => {
       // The Mac app keeps the picture until WizardOS is ready (sent as text: a file body may not reach it).
       const b64 = await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1] || ''); r.onerror = no; r.readAsDataURL(file) })
       await api('/api/portrait', { method: 'POST', body: JSON.stringify({ base64: b64 }) })
-    } else await fetch('/api/portrait', { method: 'POST', body: file }).then(async (r) => { if (!r.ok) throw new Error((await r.json()).error) })
-    $('#portrait').innerHTML = `<img src="/api/portrait?t=${Date.now()}" alt="">`
+    } else await fetch(BASE + '/api/portrait', { method: 'POST', body: file }).then(async (r) => { if (!r.ok) throw new Error((await r.json()).error) })
+    $('#portrait').innerHTML = `<img src="${BASE}/api/portrait?t=${Date.now()}" alt="">`
   } catch (err) { $('#err1').textContent = err.message }
 })
 $('#next1').addEventListener('click', async () => {
@@ -430,6 +454,7 @@ function applyPrivateFirst() {
 }
 $$('.choice:not([data-app])').forEach((btn) => btn.addEventListener('click', () => {
   brainKind = btn.dataset.kind
+  shareDraft({ brain: brainKind })
   signIn('close')   // another brain (or this one again) closes a sign-in window still open
   $$('.choice:not([data-app])').forEach((b) => b.classList.toggle('sel', b === btn))
   // The chosen brain's card holds its details (try-wizard#317); the other cards close.
@@ -621,7 +646,7 @@ async function pollCodex(attempt, generation) {
     } else if (!signInWindow) {
       $('#codexHelp').innerHTML = s.openedOnMac
         ? 'Enter this code at <b>auth.openai.com/codex/device</b> (we opened it).'
-        : 'Open <b>auth.openai.com/codex/device</b> on your Mac and enter this code.'
+        : `Open <a href="https://auth.openai.com/codex/device" target="_blank" rel="noopener">auth.openai.com/codex/device</a>${viaPhone ? '' : ' on your Mac'} and enter this code.`
     }
   } else if (s.status === 'signed-in') {
     codexTimer = null
@@ -751,6 +776,24 @@ async function verify() {
   }
 }
 $('#next3').addEventListener('click', () => { if (!$('#next3').onclick) show(afterWake()) })
+// Waking, while the other device runs the check (try-wizard#342): its answer shows here once the Wizard has it.
+let wakingAway = false
+function wakingElsewhere() {
+  wakingAway = true
+  $('#orb3').className = 'orb busy'; $('#reply').classList.add('hidden'); $('#err3').textContent = ''
+  $('#why3').classList.add('hidden'); $('#back3').classList.remove('hidden')
+  $('#h3').textContent = `Waking ${state.name || 'your Wizard'}…`; $('#l3').textContent = 'Checking on your other device that its brain answers.'
+  $('#next3').textContent = 'Continue'; $('#next3').onclick = null; $('#next3').disabled = true
+  if (state.verified) wokeElsewhere()
+}
+function wokeElsewhere() {
+  wakingAway = false
+  $('#orb3').className = 'orb ok'
+  $('#h3').textContent = `${state.name || 'Your Wizard'} is awake`
+  $('#l3').textContent = 'Its first words:'
+  $('#reply').textContent = state.verifyReply || ''; $('#reply').classList.toggle('hidden', !state.verifyReply)
+  $('#next3').disabled = false
+}
 
 // While WizardOS still installs (try-wizard#341): the answers are kept; the Mac app opens the real wake-up check
 // as soon as WizardOS is ready. The brain can still be changed meanwhile.
@@ -859,6 +902,7 @@ function bringPaint() {
   $('#bringFound').classList.toggle('hidden', p !== 'intro' || !found.length)
   $('#bringLead').classList.toggle('hidden', p === 'importer')
   $('#bringFrame').classList.toggle('hidden', p !== 'importer')
+  $('#bringPhone').classList.toggle('hidden', p !== 'phone')
   // Every other place the owner may have used AI, behind one button (open when this Mac has nothing to offer).
   const more = bring.more || !found.length
   $('#bringMoreBtn').classList.toggle('hidden', p !== 'intro' || !found.length)
@@ -873,7 +917,7 @@ function bringPaint() {
     b.addEventListener('click', () => { bring.openAt = pl.id; bringStart([]) })
     return b
   }))
-  $('#bringGo').classList.toggle('hidden', p === 'importer' || p === 'waiting' || !found.length)
+  $('#bringGo').classList.toggle('hidden', p === 'importer' || p === 'waiting' || p === 'phone' || !found.length)
   if (p === 'intro') {
     $('#bringGo').textContent = found.length ? (bring.ticked.size === 1 ? 'Bring it in' : 'Bring them in') : 'Bring my AI'
     $('#bringGo').disabled = !!found.length && !bring.ticked.size
@@ -902,6 +946,12 @@ function importerView() {
 }
 async function bringEnter() {
   $('#errBring').textContent = ''
+  if (viaPhone) {
+    // The phone shows what the Mac found, never the Importer or the Mac's packing (those run on the Mac).
+    bring.phase = 'phone'; bringPaint()
+    try { bring.found = (await api('/api/bring')).found || []; bringPaint() } catch (err) {}
+    return
+  }
   if (bring.phase === 'importer') { bringPaint(); bringWatch(); return }
   bring.phase = 'intro'; bringPaint()
   try {
@@ -1005,6 +1055,7 @@ $('#bringSkip').addEventListener('click', async () => {
 // 4. Phone: the shared phone-connect component (vendor/phone-connect.js, a copy of wizard-ux web/core/phone-connect.js,
 // the same one Settings › Phones & devices and the Setup app show). The Agent Service's phone setup is relayed by
 // /api/phone*; Tailscale pages open in the Mac's browser through /api/phone/open.
+let phoneMovedOn = false
 const phoneApi = async (action) => {
   const path = { status: '/api/phone', start: '/api/phone/start' }[action]
   if (!path) return { kind: 'missing' }
@@ -1026,6 +1077,8 @@ const phone = WizPhoneConnect.create({
     const done = pc.view?.step === 'phone_seen', next = $('#nextPhone'), apps = pc.raw?.apps || {}
     next.textContent = done ? 'Continue' : 'Skip for now'
     next.className = done ? 'primary' : 'ghost'
+    // The phone opened this Wizard: the Mac moves on by itself (try-wizard#342), once; Back here still stays.
+    if (done && current === 4 && !phoneMovedOn) { phoneMovedOn = true; setTimeout(() => { if (current === 4) show(5) }, 1500) }
     $('#appIos').disabled = !apps.ios
     $('#appIosNote').textContent = apps.ios ? 'App Store' : 'Coming soon'
     showApk(pc.raw?.android_app)
@@ -1063,6 +1116,7 @@ $('#appIos').addEventListener('click', () => api('/api/phone/open', { method: 'P
 $('#nextPhone').addEventListener('click', () => show(5))
 
 // 5. First chat
+$('#firstTask').addEventListener('input', (e) => { typedAt = Date.now(); shareDraft({ message: e.target.value }) })
 $('#next4').addEventListener('click', async () => {
   const btn = $('#next4'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>Opening'
   try {
@@ -1079,7 +1133,7 @@ $$('[data-back]').forEach((b) => b.addEventListener('click', () => {
   if (b.dataset.back === '3' && phone.back?.()) return
   stopCodex()
   // Back from the phone goes to the Bring step when it is on.
-  show(b.dataset.back === '3' && b.closest('section')?.dataset.step === '4' && bringOn ? 'bring' : Number(b.dataset.back))
+  show(b.dataset.back === '3' && b.closest('section')?.dataset.step === '4' && bringOn ? 'bring' : Number(b.dataset.back), { back: true })
 }))
 
 ;(async () => {
@@ -1088,7 +1142,7 @@ $$('[data-back]').forEach((b) => b.addEventListener('click', () => {
   pf = state.privateFirst || { on: false }
   applyPrivateFirst()
   if (state.name) { $('#name').value = state.name; $('#next1').disabled = false; setName(state.name) }
-  if (state.hasPortrait) $('#portrait').innerHTML = '<img src="/api/portrait" alt="">'
+  if (state.hasPortrait) $('#portrait').innerHTML = `<img src="${BASE}/api/portrait" alt="">`
   bringOn = state.bringOffered === true
   preboot = state.preboot === true
   // Six dots from the first screen (the Bring step is on by default); only a box with it switched off drops one, so
@@ -1103,10 +1157,103 @@ $$('[data-back]').forEach((b) => b.addEventListener('click', () => {
     const choice = $(`.choice[data-kind="${pick}"]`)
     if (choice && !choice.closest('.brainopt')?.classList.contains('hidden')) choice.click()
     if (asked.get('setup_error')) $('#err2').textContent = asked.get('setup_error')
+    if (!preboot) setInterval(follow, FOLLOW_MS)
     return
   }
-  show(state.brain && state.verified ? afterWake() : state.brain ? 3 : state.name ? 2 : 1)
+  // One onboarding on two devices (try-wizard#342): open at the step the owner is on, on whichever device moved it
+  // there, as far as the answers on the Wizard allow. The phone has opened this page, so its own step is done.
+  // (While WizardOS still installs, the Mac app answers this page itself: no other device can join yet.)
+  viaPhone = state.viaPhone === true
+  followedAt = state.stepAt || 0
+  startedDone = state.done === true
+  const shared = state.step === 'bring' ? 'bring' : Number(state.step)
+  if (!preboot && state.step && reachable(shared)) show(shared, { here: true })
+  else show(state.brain && state.verified ? afterWake() : state.brain ? 3 : state.name ? 2 : 1, { here: true })
+  if (!preboot) setInterval(follow, FOLLOW_MS)
 })()
+
+// Follow the other device (try-wizard#342): every FOLLOW_MS this page reads the Wizard's setup and goes to the step the
+// other device moved to; once setup is done (on either device) it lands in the first chat.
+const FOLLOW_MS = 1000, SETUP_KIND = 'wizard-mac-setup/1'
+let viaPhone = false, startedDone = false, following = false
+function reachable(step) {
+  if (step === 'bring' || step === 4 || step === 5) return !!(state.brain && state.verified)
+  if (step === 3) return !!state.brain
+  if (step === 2) return !!state.name
+  return step === 1
+}
+async function follow() {
+  if (following || document.hidden) return
+  following = true
+  try {
+    const s = await api('/api/state')
+    misses = 0
+    // On the phone, the setup having left the private address means it is done: into the Wizard.
+    if (viaPhone && s.setup !== SETUP_KIND) { leave('/wizard-os-home/'); return }
+    if (s.done && !startedDone && s.target) { leave(s.target); return }
+    if (s.name && s.name !== state.name) { setName(s.name); if (document.activeElement !== $('#name')) $('#name').value = s.name }
+    state = { ...state, ...s }
+    if (current === 3 && wakingAway && s.verified) wokeElsewhere()
+    // The phone opened this Wizard: the Mac's phone step is done and it moves on by itself, once (Back here stays).
+    if (!viaPhone && current === 4 && s.phoneSeen && !phoneMovedOn) { phoneMovedOn = true; setTimeout(() => { if (current === 4) show(5) }, 1500) }
+    followDraft(s.draft || {})
+    const step = s.step === 'bring' ? 'bring' : Number(s.step)
+    if (s.step && s.stepBy !== ME && (s.stepAt || 0) > followedAt) {
+      followedAt = s.stepAt
+      if (String(step) !== String(current) && reachable(step)) {
+        if (viaPhone && step === 4) show(5, { follow: true })   // this phone is the device the phone step waits for
+        else show(step, { follow: true })
+      }
+    }
+  } catch (err) {
+    // On the phone: the page gone from the private address, or the Wizard not answering it for a while, is never a
+    // stuck screen: back into the Wizard (its own Welcome then decides, as before this page existed).
+    misses = err.status === 404 ? 99 : misses + 1
+    if (viaPhone && misses >= 15) leave('/wizard-os-home/')
+  } finally { following = false }
+}
+let misses = 0
+// Leaving this page on the phone: Wizard UX remembers it (same tab), so it never sends the phone straight back here.
+function leave(target) {
+  if (viaPhone) { try { sessionStorage.setItem('wizard.mac-setup-left-at', String(Date.now())) } catch {} }
+  location.replace(target)
+}
+
+// Live answers (try-wizard#342): what is typed or chosen on one device shows on the other as it happens. Only the
+// name and which brain card is open; keys, codes and sign-ins stay on the device they were typed on.
+let typedAt = 0, draftTimer = null, draftNext = {}
+const draftSeen = {}
+function shareDraft(fields) {
+  if (preboot) return
+  Object.assign(draftNext, fields)
+  clearTimeout(draftTimer)
+  draftTimer = setTimeout(() => {
+    const body = { ...draftNext, by: ME }; draftNext = {}
+    api('/api/draft', { method: 'POST', body: JSON.stringify(body) }).catch(() => {})
+  }, 200)
+}
+function followDraft(d) {
+  const name = d.name
+  if (name && name.by !== ME && name.at > (draftSeen.name || 0)) {
+    draftSeen.name = name.at
+    // Never over what this device is typing right now.
+    if (current === 1 && Date.now() - typedAt > 1500 && $('#name').value !== name.value) {
+      $('#name').value = name.value; $('#next1').disabled = !name.value.trim()
+    }
+  }
+  const message = d.message
+  if (message && message.by !== ME && message.at > (draftSeen.message || 0)) {
+    draftSeen.message = message.at
+    const task = $('#firstTask')
+    if (task && Date.now() - typedAt > 1500 && task.value !== message.value) task.value = message.value || task.defaultValue
+  }
+  const brain = d.brain
+  if (brain && brain.by !== ME && brain.at > (draftSeen.brain || 0)) {
+    draftSeen.brain = brain.at
+    // The other device's choice shows as chosen here too; tapping it here starts this device's own sign-in.
+    if (current === 2 && !brainKind) $$('.brainopt').forEach((o) => o.classList.toggle('sel', o.dataset.kind === brain.value))
+  }
+}
 </script>
 </body>
 </html>
