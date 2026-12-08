@@ -340,7 +340,10 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
         guest = self.server.guest
-        if guest == '8930' or (os.environ.get('DOOR_SHELL') != 'none' and self.headers.get('Host') == '127.0.0.1:48023'):
+        if guest == '8930' and self.path == '/api/version':   # WizardOS's setup page (wizard-setup), try-wizard#372
+            body = b'{"from": "wizardos", "commit": "0000000"}'
+            self.send_response(200)
+        elif guest == '8930' or (os.environ.get('DOOR_SHELL') != 'none' and self.headers.get('Host') == '127.0.0.1:48023'):
             body = b'<html><head><title>Wizard</title></head></html>'
             self.send_response(200)
         else:
