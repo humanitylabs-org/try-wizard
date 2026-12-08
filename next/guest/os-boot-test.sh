@@ -94,6 +94,14 @@ while (( $(date +%s) - s < WAIT_MAX )); do
 done
 echo "front door HTTP $setup (first 200 after ${first_setup:-never}s), Wizard shell HTTP $ux after $(( $(date +%s) - s ))s"
 echo "window page: $(wc -c < "$W/window.html" 2>/dev/null || echo 0) bytes, title: $(grep -o '<title>[^<]*' "$W/window.html" 2>/dev/null | head -1 | cut -c8- || true)"
+# The front door must be WizardOS's copy of the setup page (wizard-setup, installed by `wam setup-page` from the
+# release pin), not a copy this repo baked into the disk: onboarding fixes ship as WizardOS updates.
+if [[ -n "$up" ]]; then
+  version=$(curl -s --max-time 10 "http://127.0.0.1:$SETUP_PORT/api/version" || true)
+  echo "setup page: $version"
+  python3 -c 'import json,sys; v=json.loads(sys.argv[1]); assert v.get("from")=="wizardos" and v.get("commit"), v' \
+    "$version" 2>/dev/null || { echo "BOOT_FAIL: the front door is not WizardOS's setup page (/api/version above)"; exit 1; }
+fi
 if [[ -n "$up" ]] && (( up <= WAIT )); then echo BOOT_OK; exit 0; fi
 # What the boot waited on: every unit start/finish with its boot time (journald on the console, see CMDLINE).
 echo "== units by boot time (seconds):"
