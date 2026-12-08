@@ -31,6 +31,7 @@ class Box:
         self.td = Path(td); self.have = set(installed); self.fail = fail; self.calls = []
         (self.td / 'setup.json').write_text(json.dumps({'done': True}) if setup_done else '{}')
         self.fresh = FreshApps(record)
+        self.ups = []
 
     def install(self, ref):
         self.calls.append(ref)
@@ -49,11 +50,47 @@ class Box:
                 patch.object(cli, 'Config', return_value=config, create=True), \
                 patch.object(apps, 'wam_install', side_effect=self.install), \
                 patch.object(apps, 'installed', side_effect=lambda c: set(self.have)), \
+                patch.object(apps, 'ensure_messenger_up', side_effect=lambda c: self.ups.append(1)), \
                 patch.object(apps.time, 'sleep'):
             return apps.fetch_messenger()
 
     def status(self):
         return json.loads((self.td / 'messenger.json').read_text())
+
+
+class MessengerRunsAndIsOnTheRail(unittest.TestCase):
+    """Miguel's 0.8.58 Mac (8 Dec): setup ended with only Wizard in the app rail. Listed as installed is not enough:
+    Messenger must run and be in apps.json (wam links) before it is marked done."""
+    def up(self, statuses, start_ok=True):
+        seq = list(statuses); calls = []
+        rt = types.SimpleNamespace(
+            wait_status=lambda urn, want, t: seq.pop(0) if len(seq) > 1 else seq[0],
+            start=lambda urn: calls.append(('start', urn)) if start_ok else (_ for _ in ()).throw(RuntimeError('x')))
+        c = types.SimpleNamespace(runtipi=lambda: rt)
+        def run(cmd, **kw):
+            calls.append(tuple(cmd[1:])); return types.SimpleNamespace(returncode=0, stdout='', stderr='')
+        with patch.object(cli, 'STORE', 'wizardapps', create=True), patch.object(apps.subprocess, 'run', side_effect=run), \
+                patch.object(apps, 'wam_install', side_effect=lambda ref: calls.append(('install', ref))):
+            apps.ensure_messenger_up(c)
+        return calls
+
+    def test_running_messenger_is_linked(self):
+        self.assertEqual(self.up(['running']), [('links',)])
+
+    def test_stopped_messenger_is_started_then_linked(self):
+        self.assertEqual(self.up(['stopped', 'running']), [('start', 'messenger:wizardapps'), ('links',)])
+
+    def test_messenger_that_will_not_start_is_installed_again(self):
+        calls = self.up(['stopped', 'stopped', 'running'])
+        self.assertIn(('uninstall', 'messenger', '--force'), calls)
+        self.assertIn(('install', 'humanitylabs-org/wizard-messenger'), calls)
+        self.assertEqual(calls[-1], ('links',))
+
+    def test_a_new_mac_is_marked_done_only_after_messenger_is_up(self):
+        with tempfile.TemporaryDirectory() as td:
+            box = Box(td)
+            self.assertEqual(box.run()['state'], 'done')
+            self.assertEqual(box.ups, [1])
 
 
 class MessengerOnANewMac(unittest.TestCase):

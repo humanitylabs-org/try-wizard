@@ -498,12 +498,57 @@ def wam_install(ref: str) -> None:
         raise RuntimeError(((r.stderr or "") + (r.stdout or "")).strip()[-300:] or f"wam install exited {r.returncode}")
 
 
-def fetch_messenger(max_delay: int = 600) -> dict:
+def messenger_running(c, wait: int = 1) -> str:
+    """Runtipi's status of Messenger ('running', 'installing', 'stopped', 'missing', ...)."""
+    try:
+        return c.runtipi().wait_status(f"{MESSENGER}:{cli.STORE}", {"running"}, wait)
+    except Exception as e:  # noqa: BLE001 - App Manager not answering yet
+        return f"unknown ({type(e).__name__})"
+
+
+def ensure_messenger_up(c) -> None:
+    """Listed as installed is not enough (Miguel's 0.8.58 Mac, 8 Dec: setup ended with only Wizard in the app rail):
+    Messenger must run and be in the App Manager's links (apps.json, which the app rail and the Mac window read).
+    An install cut short (the guest stopped mid-install, the App Manager restarted) leaves it listed but not running:
+    start it, and if it can't start, install it again."""
+    status = messenger_running(c, wait=300)
+    if status != "running":
+        say("messenger listed but", status, "- starting it")
+        try:
+            c.runtipi().start(f"{MESSENGER}:{cli.STORE}")
+        except Exception as e:  # noqa: BLE001
+            say("start failed:", type(e).__name__, str(e)[:160])
+        status = messenger_running(c, wait=300)
+    if status != "running":
+        say("messenger still", status, "- installing it again")
+        subprocess.run([str(WAM), "uninstall", MESSENGER, "--force"], capture_output=True, text=True, timeout=900)
+        wam_install(MESSENGER_REPO)
+        status = messenger_running(c, wait=600)
+        if status != "running":
+            raise RuntimeError(f"Messenger is installed but {status}")
+    # The app rail lists what apps.json lists: write it now, not on the next App Manager publish.
+    r = subprocess.run([str(WAM), "links"], capture_output=True, text=True, timeout=300)
+    if r.returncode != 0:
+        raise RuntimeError("wam links: " + ((r.stderr or "") + (r.stdout or "")).strip()[-200:])
+
+
+def fetch_messenger(max_delay: int = 120) -> dict:
     doc = messenger_decision()
+    if doc["state"] == "done":
+        # Marked done while listed but not running or not linked (before 0.8.59): bring it up now. An owner who
+        # uninstalled it has none listed, and gets nothing back.
+        try:
+            c = cli.Config()
+            if MESSENGER in installed(c):
+                ensure_messenger_up(c)
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - best effort; never a failing unit on a set-up Mac
+            say("messenger check:", type(e).__name__, str(e)[:160])
     if doc["state"] != "due":
         say("messenger:", doc["state"])
         return doc
-    delay = 30
+    # Short waits (was 30 s doubling to 10 min): setup now ends in about two minutes, and one early failure (App
+    # Manager still starting) must not leave the owner without Messenger for ten.
+    delay = 10
     while True:
         try:
             c = cli.Config()
@@ -514,6 +559,7 @@ def fetch_messenger(max_delay: int = 600) -> dict:
                 wam_install(MESSENGER_REPO)
             if MESSENGER not in installed(c):
                 raise RuntimeError("Messenger is not listed as installed after its install")
+            ensure_messenger_up(c)
             remember_fresh_app(c, MESSENGER)
             doc = {**doc, "state": "done", "detail": "", "updated": int(time.time())}
             write_json(MESSENGER_STATUS, doc)
