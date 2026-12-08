@@ -40,14 +40,13 @@ class MacSetupWindow(unittest.TestCase):
             self.assertNotIn(gone, MAC)
 
     def test_no_copy_of_the_setup_page_in_the_app(self):
-        # Setup is WizardOS's: the app no longer carries or answers the page while WizardOS installs (was try-wizard#341).
-        self.assertNotIn("EarlySetup", SWIFT)
-        self.assertNotIn("wizard-setup://", SWIFT)
-        self.assertFalse((REPO / "next/mac/Shared/EarlySetup.swift").exists())
+        # Setup is WizardOS's: during the download the window shows WizardOS's own page fetched at the release pin
+        # (Tests/test_early_setup_window.py); the app never carries a copy of it.
+        self.assertNotIn("GuestUpdate/overlay/opt/wizard/setup", SWIFT)
+        self.assertFalse((REPO / "next/guest/overlay/opt/wizard/setup/static").exists())
         body = SWIFT[SWIFT.index("    func openSetupAfterInstall() {"):]
         body = body[:body.index("\n    }\n")]
         self.assertIn("load(WizardPrivateFirstSetup.setupURL)", body)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
