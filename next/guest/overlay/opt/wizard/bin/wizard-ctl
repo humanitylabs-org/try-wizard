@@ -17,6 +17,10 @@
 #   testers-channel  a tester install (mac.sh beta): follow the For testers channel unless the owner already chose a
 #                 channel (wam updates --channel latest), then answer with update-status (its `channel`)
 #   update-phase <id> <phase> <version> <result|-> <reason|->   the Mac's progress and result, for every device
+#   setup-page    WizardOS's setup page before a fresh Mac's first setup (try-wizard#376): `wam setup-page` (the release's
+#                 pin); an App Manager too old for it (an older disk's WizardOS) gets the copy the stable WizardOS release
+#                 pins, installed the same way (~wizard/.local/share/wizard-setup/<commit> + `current`). Answers
+#                 {"state": "ready"|..., "commit": ...}; wizard-setup-start switches to it.
 #   update-log    the installer's log, kept on the Mac before a failed update's disk is replaced by the copy
 #   freeze <seconds>   the Mac's disk copy without a shutdown: flush and freeze / (everything written is on the disk,
 #                 nothing more is written); a watchdog thaws it after <seconds> whatever happens. Writes nothing to /
@@ -78,6 +82,57 @@ case "$cmd" in
       mv $W/.host-update-phase.json.tmp $W/host-update-phase.json; echo '{}'
     else echo '{"error": "update-phase <id> <phase> <version> <result|-> <reason|->"}'; fi ;;
   update-headsup-clear) rm -f $W/host-update-headsup.json; echo '{}' ;;
+  setup-page)
+    sudo -iu wizard python3 - <<'PY' 2>/dev/null || echo '{"state": "failed"}'
+import io, json, os, re, shutil, subprocess, tarfile, time, urllib.request
+from pathlib import Path
+share = Path.home() / ".local/share/wizard-setup"
+cur = share / "current"
+def ok(d):
+    return all((d / f).is_file() for f in ("wizard-setup.json", "server.py", "static/index.html"))
+def answer(**kw):
+    print(json.dumps(kw)); raise SystemExit(0)
+try:
+    p = subprocess.run(["wam", "setup-page", "--json"], capture_output=True, text=True, timeout=600)
+    if p.returncode == 0 and ok(cur):
+        answer(**{**json.loads(p.stdout or "{}"), "how": "wam"})
+except (OSError, ValueError, subprocess.SubprocessError):
+    pass
+if ok(cur):
+    answer(state="ready", how="installed", commit=json.loads((cur / "wizard-setup.json").read_text()).get("commit"))
+def get(url, n=65536):
+    with urllib.request.urlopen(url, timeout=60) as r:
+        return r.read(n)
+raw = "https://raw.githubusercontent.com/humanitylabs-org/wizard-os/main/releases/"
+version = get(raw + "stable", 64).decode().strip()
+if not re.fullmatch(r"[0-9]+(\.[0-9]+){2}", version):
+    answer(state="failed", reason="no stable release")
+row = (json.loads(get(raw + version + ".json", 1 << 20)).get("components") or {}).get("wizard-setup") or {}
+commit = str(row.get("commit") or "")
+if row.get("repo") != "humanitylabs-org/wizard-setup" or not re.fullmatch(r"[0-9a-f]{40}", commit):
+    answer(state="failed", reason=f"{version} pins no setup page")
+data = get(f"https://codeload.github.com/humanitylabs-org/wizard-setup/tar.gz/{commit}", 64 << 20)
+share.mkdir(parents=True, exist_ok=True)
+tmp = share / f".fetch-{os.getpid()}"
+shutil.rmtree(tmp, ignore_errors=True); tmp.mkdir()
+with tarfile.open(fileobj=io.BytesIO(data)) as t:
+    t.extractall(tmp, filter="data") if hasattr(tarfile, "data_filter") else t.extractall(tmp)
+src = next(tmp.iterdir())
+for skip in (".github", "tests"):
+    shutil.rmtree(src / skip, ignore_errors=True)
+(src / "wizard-setup.json").write_text(json.dumps({"component": "wizard-setup", "repo": "humanitylabs-org/wizard-setup",
+    "commit": commit, "release": version, "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "by": "wizard-ctl setup-page"}, indent=2) + "\n")
+if not ok(src) or subprocess.run(["python3", "-m", "py_compile", str(src / "server.py")]).returncode:
+    shutil.rmtree(tmp, ignore_errors=True); answer(state="failed", reason="not the setup page")
+dest = share / commit
+shutil.rmtree(dest, ignore_errors=True)
+src.rename(dest); shutil.rmtree(tmp, ignore_errors=True)
+link = share / f".current.{os.getpid()}"
+link.unlink(missing_ok=True); link.symlink_to(commit); os.replace(link, cur)
+answer(state="ready", how="fallback", commit=commit, release=version)
+PY
+    ;;
   update-log) tail -n 400 $W/install.log 2>/dev/null ;;
   freeze)
     if [[ "$arg1" =~ ^[0-9]{1,3}$ && "$arg1" -ge 5 && "$arg1" -le 120 && -z "$arg2" ]]; then

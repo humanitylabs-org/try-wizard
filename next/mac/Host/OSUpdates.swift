@@ -235,15 +235,44 @@ final class OSUpdates {
         try? FileManager.default.createDirectory(at: Self.dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         if let d = try? JSONSerialization.data(withJSONObject: f) { try? d.write(to: Self.firstSetupURL, options: .atomic) }
     }
+    /// The update is over (or not needed): before setup goes on, WizardOS's own setup page must be the one the guest
+    /// serves (try-wizard#376: a fresh Mac kept the disk's old copy, with its phone step). `wizard-ctl setup-page` runs
+    /// `wam setup-page`, or on an App Manager too old for it installs the copy the For everyone release pins; the
+    /// guest's wizard-setup-start then switches to it. "page" keeps Wizard.app holding setup meanwhile; any answer or
+    /// none (an older guest, offline) ends in "done".
+    private var setupPageAsked = false
+    private func finishFirstSetup(_ why: String) {
+        guard !setupPageAsked else { return }
+        setupPageAsked = true
+        setFirstSetup("page")
+        whenRunning(limit: Self.windowLimit) { [weak self] ok in
+            guard let self else { return }
+            guard ok else { self.setupPageAsked = false; self.setFirstSetup("done"); return }
+            // Right after an update's restart the guest may not answer yet: asked up to 6 times, 20 s apart.
+            func ask(_ left: Int) {
+                self.vm.control("setup-page", timeout: 600) { [weak self] data in
+                    guard let self else { return }
+                    if data == nil, left > 1 { DispatchQueue.main.asyncAfter(deadline: .now() + 20) { ask(left - 1) }; return }
+                    let said = data.map { String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "no answer"
+                    log("WizardOS update: first setup (\(why)), setup page: \(said.prefix(300))")
+                    self.setupPageAsked = false
+                    self.setFirstSetup("done")
+                }
+            }
+            ask(6)
+        }
+    }
+
     /// True while it owns the tick (waiting for the check).
     private func firstSetupUpdateOnce() -> Bool {
         let f = WizardUpdate.json(Self.firstSetupURL)
+        if f["state"] as? String == "page" { if !setupPageAsked { finishFirstSetup("again") }; return true }
         guard f["state"] as? String == "wanted" else { return false }
         // The clock starts when the guest first answers here (tick runs only once WizardOS is up and no upgrade is
         // open), so a slow first boot or the bundled guest update never eats the window.
         let now = Date().timeIntervalSince1970
         guard let seen = f["seen"] as? Double else { setFirstSetup("wanted", extra: ["seen": now]); return true }
-        if now - seen > 10 * 60 { log("WizardOS update: first setup, no answer in 10 min; setup goes on"); setFirstSetup("done"); return false }
+        if now - seen > 10 * 60 { log("WizardOS update: first setup, no answer in 10 min; setup goes on"); finishFirstSetup("no answer"); return true }
         // A tester install (marker) gives its channel switch up to 2 minutes first, then checks whatever channel it has.
         if Self.testersChannel, Self.journal()["testersChannel"] == nil, now - seen < 2 * 60 { return true }
         guard !firstSetupAsked else { return true }
@@ -256,12 +285,12 @@ final class OSUpdates {
             guard self.blocked == nil, st["installing"] as? Bool != true, let target = st["latest"] as? String,
                   Self.isVersion(target), st["update_available"] as? Bool == true || Self.newer(target, than: installed) else {
                 log("WizardOS update: first setup, nothing newer than \(installed)")
-                self.setFirstSetup("done"); return
+                self.finishFirstSetup("up to date"); return
             }
             log("WizardOS update: first setup, updating \(installed) to \(target) before setup")
             self.setFirstSetup("running")
             self.run(kind: "manual", target: target)
-            if !self.busy { self.setFirstSetup("done") }
+            if !self.busy { self.finishFirstSetup("update did not start") }
         }
         return true
     }
@@ -799,7 +828,7 @@ final class OSUpdates {
             if ok { self?.tellGuest(phase: "done", result: result, reason: reason) }
         }
         busy = false
-        if WizardUpdate.json(Self.firstSetupURL)["state"] as? String == "running" { setFirstSetup("done") }
+        if WizardUpdate.json(Self.firstSetupURL)["state"] as? String == "running" { finishFirstSetup("update \(result)") }
         end()
         onChange()
     }
