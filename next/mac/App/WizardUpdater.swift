@@ -167,33 +167,67 @@ final class NoticeBarView: NSView {
     /// this app carries (Contents/Resources/GuestUpdate). Before that disk's first boot, apply the bundled code-only
     /// guest update once, the same way an app update does, so a new Mac gets the same setup page as a Mac that updated.
     static var freshInstallMarker: URL { WizardUpdate.dir.appendingPathComponent("fresh-install.json") }
-    /// Called once the OS installer has put a new disk in place.
-    static func markFreshInstall() {
+    /// Called once the OS installer has put a new disk in place. `unpackedDisk`: the identity of the disk the install
+    /// unpacked when that disk is the one in place (OSInstaller.unpackedDisk); the marker keeps it as `manifestDisk`, so
+    /// os/manifest.json may speak for this disk only then (try-wizard#390; a reinstall that kept the old disk still moves
+    /// in the new manifest).
+    static func markFreshInstall(unpackedDisk: String? = nil) {
         guard let identity = WizardDiskIdentity.read(WizardShared.osDir.appendingPathComponent("disk.img")) else { return }
         try? FileManager.default.createDirectory(at: WizardUpdate.dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? WizardUpdate.write(["diskIdentity": identity, "state": "pending"], freshInstallMarker)
+        try? WizardUpdate.write(WizardFreshGuestCode.freshMarker(diskInPlace: identity, unpackedDisk: unpackedDisk), freshInstallMarker)
     }
-    /// True while the bundled guest update runs (the window waits; onGuestFinished calls begin() again).
+    static var bundledGuestBOM: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/GuestUpdate/runtime-bom.json") }
+    /// try-wizard#390: whether the disk that boots already carries the guest code this app bundles. Only for a disk
+    /// this install unpacked (the marker's `manifestDisk` is the disk in place): then os/manifest.json is that disk's
+    /// own. nil: apply the bundled update as before.
+    static func diskCarriesBundledGuest(marker: [String: Any]) -> WizardFreshGuestCode.Verdict? {
+        WizardFreshGuestCode.verdict(bom: WizardUpdate.json(bundledGuestBOM),
+                                     manifest: WizardUpdate.json(WizardShared.osDir.appendingPathComponent("manifest.json")),
+                                     marker: marker, diskInPlace: WizardDiskIdentity.read(WizardShared.osDir.appendingPathComponent("disk.img")))
+    }
+    /// Before the download, for the bar's budget only: whether the feed's disk carries this app's guest code.
+    static func feedPredictsSkip(_ feed: [String: Any]) -> Bool {
+        WizardFreshGuestCode.verdict(bom: WizardUpdate.json(bundledGuestBOM), disk: feed) != nil
+    }
+    /// What the fresh-install guest update did; the window drives the bar and the install log from this one answer.
+    enum FreshGuestOutcome: Equatable {
+        case activating                              // it runs now (the window waits; onGuestFinished calls begin() again)
+        case skipped(WizardFreshGuestCode.Verdict)   // the disk that boots already carries this code (try-wizard#390)
+        case notRun                                  // nothing to apply, not this disk, or it couldn't start
+    }
     /// Runs only for the disk the installer just wrote, only once (a failed try restores that stopped disk and
     /// WizardOS starts as downloaded), and only while no Host runs.
-    func admitFreshGuestUpdate() -> Bool {
-        guard Store.active?.kind == .thisMac, WizardShared.osInstalled else { return false }
-        if activatingGuest { return true }
+    @discardableResult
+    func admitFreshGuestUpdate() -> FreshGuestOutcome {
+        guard Store.active?.kind == .thisMac, WizardShared.osInstalled else { return .notRun }
+        if activatingGuest { return .activating }
         var marker = WizardUpdate.json(Self.freshInstallMarker)
-        guard marker["state"] as? String == "pending", marker["diskIdentity"] as? String == WizardShared.diskIdentity else { return false }
-        guard !HostControl.isRunning, !HostControl.hasForeignRunner, !isRecording(), !qaBusy, !preparing else { return false }
+        guard marker["state"] as? String == "pending", marker["diskIdentity"] as? String == WizardShared.diskIdentity else { return .notRun }
+        guard !HostControl.isRunning, !HostControl.hasForeignRunner, !isRecording(), !qaBusy, !preparing else { return .notRun }
         marker["state"] = "attempted"
-        guard (try? WizardUpdate.write(marker, Self.freshInstallMarker)) != nil else { return false }
+        guard (try? WizardUpdate.write(marker, Self.freshInstallMarker)) != nil else { return .notRun }
         let ownership = WizardDiskOwnership()
         do {
             try ownership.acquire()
             let release = try WizardRelease.read(Bundle.main.bundleURL)
             guard release.guestPatch == "mac-stack-v1",
-                  FileManager.default.fileExists(atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/GuestUpdate/runtime-bom.json").path) else {
-                ownership.release(); return false   // this build carries no guest update: start the disk as downloaded
+                  FileManager.default.fileExists(atPath: Self.bundledGuestBOM.path) else {
+                ownership.release(); return .notRun   // this build carries no guest update: start the disk as downloaded
             }
             try release.validate(Bundle.main.bundleURL)
             try FileManager.default.createDirectory(at: WizardUpdate.dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            // try-wizard#390: the disk was built from this code (or newer): no snapshot, no maintenance boot, no wait.
+            // The receipt names this release and disk, so the hand-install check (admitBundledGuestUpdate) is satisfied.
+            if let verdict = Self.diskCarriesBundledGuest(marker: marker) {
+                try WizardUpdate.write(["kind": "code-only", "releaseID": release.releaseID, "diskIdentity": WizardShared.diskIdentity,
+                                        "skipped": "disk-\(verdict.rawValue)", "at": Date().timeIntervalSince1970],
+                                       WizardUpdate.dir.appendingPathComponent("guest-receipt.json"))
+                marker["state"] = "skipped"; marker["reason"] = "disk-\(verdict.rawValue)"
+                try? WizardUpdate.write(marker, Self.freshInstallMarker)
+                ownership.release()
+                NSLog("Wizard: fresh install: the disk already carries this app's guest code (%@); bundled guest update skipped", verdict.rawValue)
+                return .skipped(verdict)
+            }
             leaseFD = open(WizardUpdate.dir.appendingPathComponent("lease").path, O_CREAT | O_RDWR, 0o600)
             guard leaseFD >= 0, flock(leaseFD, LOCK_EX | LOCK_NB) == 0 else { throw WizardUpdate.error("Another update owns this disk") }
             guard !HostControl.isRunning, !HostControl.hasForeignRunner else { throw WizardUpdate.error("A Wizard Host started; setup goes on without the bundled update") }
@@ -226,11 +260,11 @@ final class NoticeBarView: NSView {
                 self.onGuestFinished()
             }
             WizardGuestActivation.shared.activate()
-            return true
+            return .activating
         } catch {
             ownership.release(); activatingGuest = false; releaseLease()
             NSLog("Wizard: fresh-install guest update skipped: %@", error.localizedDescription)
-            return false
+            return .notRun
         }
     }
     @objc func checkForUpdates(_ sender: Any? = nil) {

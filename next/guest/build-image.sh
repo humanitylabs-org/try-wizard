@@ -47,6 +47,10 @@ docker build -q -t wizard-os-base:$VER "$HERE"
 cid=$(docker create wizard-os-base:$VER /bin/true)
 docker export "$cid" > "$WORK/base.tar"; docker rm "$cid" >/dev/null
 rm -rf "$WORK/g"; mkdir -p "$WORK/g"; cp -R "$HERE/overlay" "$WORK/g/overlay"; cp "$HERE/check-image.sh" "$WORK/g/"
+# The Mac-only files the app's guest update installs (build-code-payload.py HOST_ONLY: host-capabilities.json, the app
+# sends the shell token) go on the disk too (try-wizard#390), so a fresh Mac whose disk carries its code can skip that
+# update. Safe on this disk: only Mac apps from build 354 accept a disk above 0.4.0, and every app since 319 sends it.
+cp -R "$HERE/host-update" "$WORK/g/host-update"
 # A locally built engine image (docker save) rides into the build disk and is loaded during provisioning.
 if [ -n "${HERMES_IMAGE_TAR:-}" ]; then cp "$HERMES_IMAGE_TAR" "$WORK/g/hermes-image.tar"; fi
 printf 'WAM_COMMIT=%s\nWAM_IMAGE=%s\nHERMES_IMAGE=%s\nFACTORY=%s\n' "$WAM_COMMIT" "$WAM_IMAGE" "$HERMES_IMAGE" "$FACTORY" > "$WORK/g/provision.env"
@@ -55,6 +59,7 @@ apk add -q e2fsprogs tar coreutils shadow file >/dev/null
 R=/r; rm -rf $R; mkdir -p $R
 tar -xpf /w/base.tar -C $R
 cp -a /w/g/overlay/. $R/
+cp -a /w/g/host-update/. $R/
 chmod 0755 $R/opt/wizard/bin/* $R/usr/local/bin/*; chmod 0644 $R/opt/wizard/bin/wizard-env
 chmod 0440 $R/etc/sudoers.d/10-wizard; chown -R root:root $R/etc $R/opt/wizard $R/usr/local/bin
 for f in hostname hosts; do cp /w/g/overlay/etc/$f $R/etc/$f; done
@@ -133,6 +138,7 @@ truncate -s "${BUILD_DISK_GB}G" "$WORK/build.img"
 echo "previous disk fetched and unpacked in $(( $(t) - s ))s"
 s=$(t)
 cp -R "$HERE/overlay" "$WORK/g/overlay"
+cp -R "$HERE/host-update" "$WORK/g/host-update"
 python3 "$HERE/disk-plan.py" inject-list > "$WORK/g/inject.txt"
 cp "$HERE/provision-update.sh" "$WORK/g/"
 printf 'TARGET_RELEASE=%s\nFROM_DISK=%s\nFROM_RELEASE=%s\nFACTORY=%s\nHERMES_IMAGE=%s\n' \
@@ -155,6 +161,8 @@ put() {   # put <local file> <path in the disk> <mode>
 }
 {
   while read -r rel; do [ -n "$rel" ] && put "/w/g/overlay/$rel" "$rel" "$(mode "$rel")"; done < /w/g/inject.txt
+  # The Mac-only host-capabilities.json, like a full build (try-wizard#390).
+  put /w/g/host-update/opt/wizard/host-capabilities.json opt/wizard/host-capabilities.json 0100644
   # For this one boot: the update script in wizard-provision'"'"'s place; the real one waits in /var/lib/wizard/build.
   echo "mkdir /var/lib/wizard/build"; echo "sif /var/lib/wizard/build mode 040700"
   put /w/g/overlay/opt/wizard/bin/wizard-provision var/lib/wizard/build/wizard-provision 0100755
@@ -175,6 +183,7 @@ n=0; while read -r rel; do [ -n "$rel" ] && { check "/w/g/overlay/$rel" "$rel" "
 check /w/g/provision-update.sh opt/wizard/bin/wizard-provision 0100755
 check /w/g/overlay/opt/wizard/bin/wizard-provision var/lib/wizard/build/wizard-provision 0100755
 check /w/g/update.env var/lib/wizard/build/update.env 0100644
+check /w/g/host-update/opt/wizard/host-capabilities.json opt/wizard/host-capabilities.json 0100644
 rc=0; e2fsck -fn $I >/w/fsck-inject.txt 2>&1 || rc=$?; [ "$rc" -eq 0 ] || { tail -20 /w/fsck-inject.txt; exit 1; }
 echo "put $n code-only guest files and the update script into the previous disk (read back, fsck clean)"
 '
@@ -192,6 +201,10 @@ fi
 if [ "$STEP" = all ] || [ "$STEP" = pack ] || [ "$STEP" = incremental ]; then
 echo "== 3. shrink, manifest, compress"
 cp "$HERE/check-image.sh" "$HERE/punch-zero-holes.sh" "$WORK/g/"
+cp "$HERE/guest-code.py" "$WORK/g/"
+# The code-only guest update a Mac app built from this same source would carry: guest-code.py reads its files back
+# from the finished disk, so the app can tell whether the disk already has them (try-wizard#390).
+python3 "$HERE/build-code-payload.py" --out "$WORK/g/guest-code-payload" --source-rev "$BUILD_SOURCE_SHA" >/dev/null
 docker run --rm --privileged -v "$WORK:/w" debian:trixie bash -euc '
 apt-get update -qq >/dev/null && apt-get install -y -qq e2fsprogs zerofree >/dev/null
 # The provisioned disk must come back clean: any repair here means writes were lost in the VM.
@@ -219,6 +232,7 @@ FREE=$(dumpe2fs -h /w/rootfs.img 2>/dev/null | sed -n "s/^Free blocks: *//p")
 echo $(( (NEW - FREE) * BS )) > /w/used-bytes
 # The zeroed free space must become holes, or the Mac unpacks every zero (see punch-zero-holes.sh).
 bash /w/g/punch-zero-holes.sh /w/rootfs.img $(( (NEW - FREE) * BS ))
+python3 /w/g/guest-code.py /w/rootfs.img /w/g/guest-code-payload/runtime-bom.json > /w/guest-code.json
 echo "rootfs $(( NEW * BS / 1048576 )) MiB, used $(( (NEW - FREE) * BS / 1048576 )) MiB"
 '
 cp "$WORK/provision.json" "$OUT/provision-$VER.json"
@@ -243,6 +257,10 @@ m = {"name": "WizardOS", "version": v, "stack": "wizard-os-0.2-runtipi",
      "files": {p: sha(p) for p in files}, "sizes": {p: os.path.getsize(p) for p in files}}
 try: m["provision"] = json.load(open("provision.json"))
 except Exception: pass
+# What guest code the disk carries, and from when (try-wizard#390: a Mac app with the same code skips its update).
+m["guestCode"] = json.load(open("guest-code.json"))
+when = json.load(open("g/guest-code-payload/runtime-bom.json"))["sources"].get("sourceTime")
+if when: m["sourceTime"] = when
 # What the next build decides full or incremental on (disk-plan.py): which guest base this disk carries, when its
 # chain's last full build was, and how many incremental builds since.
 if e.get("BASE_INPUTS"):

@@ -43,7 +43,7 @@ class FirstInstallProgress(unittest.TestCase):
     def test_one_bar_through_upgrade_and_start(self):
         flow = body('    func installOnThisMac()')
         self.assertIn('beginFirstInstall()', flow)
-        self.assertIn('self.firstInstall?.enter(.upgrade)', flow)
+        self.assertIn('self.firstInstall?.enter(.upgrade, now: upgradeAt)', flow)
         self.assertIn('self.firstInstall?.enter(.start)', flow)
         self.assertIn('p.enter(.upgrade); controller.showFirstInstall(text)', MAIN)
         connect = body('    func connectLocal()')

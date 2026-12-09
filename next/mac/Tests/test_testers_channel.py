@@ -177,7 +177,7 @@ class TesterFirstSetupUpdate(unittest.TestCase):
         self.assertIn('"state": "wanted"', b)
         # Written in one place only: right after a fresh disk is installed.
         self.assertEqual(self.app.count('Self.markTesterFirstSetupUpdate()'), 1)
-        self.assertIn('WizardUpdater.markFreshInstall()\n                Self.markTesterFirstSetupUpdate()', self.app)
+        self.assertIn('WizardUpdater.markFreshInstall(unpackedDisk: self.installer.unpackedDisk)\n                Self.markTesterFirstSetupUpdate()', self.app)
         self.assertEqual(self.app.count('"wanted"'), 2)   # the write and the hold
 
     def test_setup_waits_only_while_wanted_or_running_and_at_most_40_min(self):

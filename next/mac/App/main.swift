@@ -59,6 +59,11 @@ final class OSInstaller: NSObject {
         guard let now = WizardDiskIdentity.read(Self.diskURL) else { return false }
         return now != diskBefore
     }
+    /// A Wizard disk was in place when this install began (a reinstall may keep it).
+    var hadDiskBefore: Bool { diskBefore != nil }
+    /// The identity of the disk this install unpacked, set only when that disk is the one now in place (nil when the
+    /// existing disk was kept). Only then does os/manifest.json describe the disk that will boot (try-wizard#390).
+    private(set) var unpackedDisk: String?
     private var tarIn: FileHandle?
     private var tarErr: Pipe?
     /// The finished download (try-wizard#177): removed once WizardOS is in place, kept for Try Again otherwise.
@@ -66,6 +71,8 @@ final class OSInstaller: NSObject {
     private var downloadFolder: URL?
     /// The one bar across the whole first install (try-wizard#328): the window owns it, the installer feeds it.
     var progress: WizardFirstInstall?
+    /// The feed as read, before the download starts (try-wizard#390: the window reads which guest code the disk carries).
+    var onFeed: (([String: Any]) -> Void)?
 
     /// A feed names one archive, or the same archive split into ordered parts (each small enough for Cloudflare to
     /// cache at its edge). `sha256` is always the hash of the whole archive; each part also carries its own hash.
@@ -138,7 +145,7 @@ final class OSInstaller: NSObject {
         let files = files.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         guard let first = files.first else { return }
         if let problem = Self.partsProblem(files) { onDone?(Self.error(problem)); return }
-        diskBefore = WizardDiskIdentity.read(Self.diskURL)
+        diskBefore = WizardDiskIdentity.read(Self.diskURL); unpackedDisk = nil
         onProgress?("Setting up \(WizardOSName.text) from \(files.count == 1 ? first.lastPathComponent : "\(files.count) files")…", nil)
         do {
             // Reject insufficient capacity before creating staging or touching the current OS.
@@ -324,7 +331,7 @@ final class OSInstaller: NSObject {
     func install() {
         guard !busy else { onProgress?("\(WizardOSName.text) is already being set up…", nil); return }
         busy = true   // held from here: the feed request can take seconds and must not race a file install
-        diskBefore = WizardDiskIdentity.read(Self.diskURL)
+        diskBefore = WizardDiskIdentity.read(Self.diskURL); unpackedDisk = nil
         onProgress?("Finding the latest \(WizardOSName.text)…", nil)
         var req = URLRequest(url: Store.osFeedURL); req.timeoutInterval = 8
         req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -337,6 +344,7 @@ final class OSInstaller: NSObject {
                     self.onDone?(Self.error("Couldn't reach the \(WizardOSName.text) download\(err.map { " (\($0.localizedDescription))" } ?? ""). Check your connection and try again.")); return
                 }
                 self.feedVersion = feed.version
+                self.onFeed?((try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:])
                 let partSum = (feed.parts ?? []).reduce(Int64(0)) { $0 + ($1.bytes ?? 0) }
                 let archiveBytes = feed.bytes ?? partSum
                 let version = feed.version.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }
@@ -446,7 +454,7 @@ final class OSInstaller: NSObject {
         DispatchQueue.main.async { self.onProgress?("Checking \(WizardOSName.text)…", nil) }
         DispatchQueue.global(qos: .userInitiated).async {
             var last = Date.distantPast
-            let r = Result { try Self.finish(Self.staging) { done, total in
+            let r = Result<String?, Error> { try Self.finish(Self.staging) { done, total in
                 // The check reads every unpacked byte (15+ GB): it shows how far it is instead of a bare spinner.
                 guard Date().timeIntervalSince(last) > 0.25 else { return }
                 last = Date()
@@ -459,6 +467,7 @@ final class OSInstaller: NSObject {
             DispatchQueue.main.async {
                 // WizardOS is in place: its download is no longer needed. After a failure it stays for Try Again.
                 if case .success = r, let folder = self.downloadFolder { try? FileManager.default.removeItem(at: folder) }
+                if case .success(let unpacked) = r { self.unpackedDisk = unpacked }
                 self.downloadFolder = nil
                 self.busy = false
                 if case .failure(let e) = r { self.onDone?(e) } else { self.onDone?(nil) }
@@ -521,8 +530,11 @@ final class OSInstaller: NSObject {
         return staging
     }
 
-    /// Check the unpacked image, then move it into place (keeping an existing Wizard's disk).
-    static func finish(_ staging: URL, progress: ((Int64, Int64) -> Void)? = nil) throws {
+    /// Check the unpacked image, then move it into place (keeping an existing Wizard's disk). Returns the identity of
+    /// the unpacked disk when it is the one now in place, nil when the existing disk was kept (the new manifest.json
+    /// moves in either way, so only a non-nil answer lets it speak for the disk; try-wizard#390).
+    @discardableResult
+    static func finish(_ staging: URL, progress: ((Int64, Int64) -> Void)? = nil) throws -> String? {
         let fm = FileManager.default
         let dest = WizardShared.osDir
         try verifyManifest(in: staging, progress: progress)
@@ -531,6 +543,7 @@ final class OSInstaller: NSObject {
         try fm.moveItem(at: rootfs, to: disk)
         // Sparse 64 GB disk: only blocks Wizard actually writes take space on the Mac.
         let h = try FileHandle(forWritingTo: disk); try h.truncate(atOffset: 64 << 30); try h.close()
+        var unpacked = WizardDiskIdentity.read(disk)
         if fm.fileExists(atPath: dest.path) {
             // Keep the existing disk (the Wizard's memory, chats and installed apps); only replace boot files.
             // A disk from a different stack (0.1/0.2 bundled Hermes vs the Runtipi-based WizardOS) can't boot the new
@@ -544,6 +557,7 @@ final class OSInstaller: NSObject {
             if fm.fileExists(atPath: old.path) {
                 if stack(dest) == stack(staging) {
                     try fm.removeItem(at: disk); try fm.moveItem(at: old, to: disk)
+                    unpacked = nil   // the existing disk stays: the new manifest doesn't describe it
                 } else {
                     let keep = staging.appendingPathComponent("disk-previous.img")
                     try? fm.removeItem(at: keep); try fm.moveItem(at: old, to: keep)
@@ -555,6 +569,8 @@ final class OSInstaller: NSObject {
             try fm.removeItem(at: dest)
         }
         try fm.moveItem(at: staging, to: dest)
+        // A move across volumes would copy (a new identity): then nothing ties the manifest to the disk.
+        return unpacked != nil && WizardDiskIdentity.read(dest.appendingPathComponent("disk.img")) == unpacked ? unpacked : nil
     }
 }
 
@@ -1456,7 +1472,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             guard WizardShared.filesFolder != nil else { askFilesFolder(); return }
             guard WizardShared.osInstalled else { installOnThisMac(); return }
             guard !WizardUpdater.shared.admitLegacyBootstrap() else { return }
-            guard !WizardUpdater.shared.admitFreshGuestUpdate() else { return }   // try-wizard#137
+            guard WizardUpdater.shared.admitFreshGuestUpdate() != .activating else { return }   // try-wizard#137
             guard !WizardUpdater.shared.admitBundledGuestUpdate() else { return }   // try-wizard#162
             connectLocal()
         case .remote:
@@ -1723,9 +1739,10 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         guard let p = firstInstall else { return }
         firstInstall = nil; installer.progress = nil; firstInstallLine = ""
         guard reachedSetup else { return }
-        let took = p.durations()
-        NSLog("Wizard: first install reached setup in %d s (%@)", took["total"] ?? 0,
-              took.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value) s" }.joined(separator: ", "))
+        // try-wizard#390: download, unpack, check, upgrade (or "skipped") and first start, measured on this Mac.
+        let took = p.stageLog()
+        NSLog("Wizard: first install reached setup in %d s (%@)", took["total"] as? Int ?? 0,
+              took.sorted { $0.key < $1.key }.map { $0.value is Int ? "\($0.key) \($0.value) s" : "\($0.key) \($0.value)" }.joined(separator: ", "))
         let record: [String: Any] = ["seconds": took, "archiveBytes": p.archiveBytes, "version": installer.feedVersion ?? "",
                                      "finishedAt": ISO8601DateFormatter().string(from: Date())]
         if let data = try? JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys]) {
@@ -1879,6 +1896,13 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         beginFirstInstall()
         beginEarlySetup()
         showFirstInstall("Downloading \(WizardOSName.text). This happens once.")
+        // try-wizard#390: on a Mac with no Wizard disk yet the downloaded disk is the one that boots, so the feed's
+        // guestCode predicts whether the upgrade runs and the bar budgets it only then. A reinstall may keep its disk:
+        // no prediction. admitFreshGuestUpdate's answer after the unpack has the last word for the bar and the log.
+        installer.onFeed = { [weak self] feed in
+            guard let self, !self.installer.hadDiskBefore else { return }
+            self.firstInstall?.skipUpgrade(WizardUpdater.feedPredictsSkip(feed))
+        }
         installer.onProgress = { [weak self] msg, _ in
             guard let self else { return }
             if self.firstInstall != nil { self.showFirstInstall(msg) }
@@ -1898,14 +1922,22 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                 self.showGetOS(note: err.localizedDescription)
             } else {
                 // A fresh disk may predate this app's guest code: apply the bundled update before its first boot (try-wizard#137).
-                WizardUpdater.markFreshInstall()
+                WizardUpdater.markFreshInstall(unpackedDisk: self.installer.unpackedDisk)
                 Self.markTesterFirstSetupUpdate()
                 if self.installer.installedNewDisk {
                     WizardZoom.resetForFreshInstall(self.web)
                     self.publishTitleBarInset()
                 }
-                self.firstInstall?.enter(.upgrade)
-                if WizardUpdater.shared.admitFreshGuestUpdate() { return }
+                // try-wizard#390: one decision, from the disk that boots, drives the update, the bar and the log.
+                let upgradeAt = Date()
+                switch WizardUpdater.shared.admitFreshGuestUpdate() {
+                case .activating:
+                    self.firstInstall?.skipUpgrade(false)
+                    self.firstInstall?.enter(.upgrade, now: upgradeAt)
+                    return
+                case .skipped: self.firstInstall?.skipUpgrade()
+                case .notRun: self.firstInstall?.skipUpgrade(note: "not run")
+                }
                 self.firstInstall?.enter(.start)
                 HostControl.send("start")
                 self.connectLocal()

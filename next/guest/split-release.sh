@@ -84,6 +84,10 @@ if release:
     feed["wizardosRelease"] = release
 if manifest.get("sourceCommit"):
     feed["sourceCommit"] = manifest["sourceCommit"]
+# The guest code it carries (try-wizard#390): the Mac app budgets no upgrade stage when it will skip its own update.
+for key in ("guestCode", "sourceTime"):
+    if manifest.get(key):
+        feed[key] = manifest[key]
 # Full or incremental, its guest base and chain (disk-plan.py reads it back from os/latest.json for the next build).
 if manifest.get("build"):
     feed["build"] = manifest["build"]
