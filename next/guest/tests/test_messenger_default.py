@@ -463,7 +463,23 @@ class MessengerImagesInTheDisk(unittest.TestCase):
     def test_factory_caches_them_after_its_prune(self):
         text = (ROOT / 'overlay/opt/wizard/bin/wizard-apps').read_text()
         body = text[text.index('def factory('):text.index('def engine_container(')]
-        self.assertLess(body.index('"image", "prune", "-af"'), body.index('cache_messenger_images(c)'))
+        self.assertLess(body.index('prune_keeping(keep)'), body.index('cache_messenger_images(c)'))
+
+    def test_the_prune_keeps_the_cached_images_the_factory_caches_again(self):
+        # An incremental disk starts with them: pruning and pulling them again cost 5 minutes.
+        calls = []
+        def docker(*a, **kw):
+            calls.append(a)
+            out = 'c-' + a[-1] if a[0] == 'create' else 'Total reclaimed space: 0B'
+            return types.SimpleNamespace(returncode=0, stdout=out, stderr='')
+        have = lambda i: i != 'gone:1'
+        with patch.object(apps, 'docker', docker), patch.object(apps, 'have_image', have), patch.object(apps, 'say'):
+            apps.prune_keeping(['a:1', 'gone:1', 'b:2'])
+        self.assertEqual(calls[0][:3], ('create', '--entrypoint', '/wizard-factory-hold'))
+        names = [c[0] for c in calls]
+        self.assertEqual(names, ['create', 'create', 'image', 'rm'])
+        self.assertEqual(calls[2], ('image', 'prune', '-af'))
+        self.assertEqual(calls[3], ('rm', '-f', 'c-a:1', 'c-b:2'))
 
 
 class FactoryAndImage(unittest.TestCase):
@@ -477,7 +493,7 @@ class FactoryAndImage(unittest.TestCase):
         text = (ROOT / 'overlay/opt/wizard/bin/wizard-apps').read_text()
         body = text[text.index('def factory('):text.index('def engine_container(')]
         self.assertEqual(apps.ON_DISK, ['importer'])
-        self.assertLess(body.index('for app in ON_DISK:'), body.index('"image", "prune", "-af"'))
+        self.assertLess(body.index('for app in ON_DISK:'), body.index('prune_keeping(keep)'))
 
     def test_disk_build_asks_the_app_manager_to_leave_messenger_off(self):
         src = (ROOT / 'overlay/opt/wizard/bin/wizard-provision').read_text()

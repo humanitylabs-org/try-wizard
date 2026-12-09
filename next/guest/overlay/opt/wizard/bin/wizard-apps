@@ -198,7 +198,12 @@ def factory(hermes_image: str | None) -> None:
     else:   # today's App Manager: the same link its installer makes on every fresh box
         say("agent link", json.dumps(cli.relink_fresh_agent(c, rt))[:300])
     cli.write_registry(c, rt)
-    say("prune", docker("image", "prune", "-af").stdout.strip().splitlines()[-1:])
+    try:   # what cache_messenger_images keeps below; unknown: prune everything as before, it pulls them again
+        keep = messenger_plan(c)[1]
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        say("prune: Messenger's images unknown, none kept:", str(e)[:200])
+        keep = []
+    prune_keeping(keep)
     docker("builder", "prune", "-af")
     # After the prune (it removes every image no container uses): Messenger's images ride in the disk, its install
     # (keys, data, containers) still happens on each Mac at first launch (try-wizard#340).
@@ -540,17 +545,40 @@ def have_image(image: str) -> bool:
     return docker("image", "inspect", image).returncode == 0
 
 
-def cache_messenger_images(c, attempts: int = 3, fetch=None) -> dict:
-    """Build time: the container images of Messenger and of every app its install pulls in (Contacts, Calendar, ...)
-    into the disk (try-wizard#340), never the apps themselves: their keys and data are made by the install on each
-    Mac (fetch-messenger), so two Macs never share them."""
-    plan = install_plan(c, MESSENGER_REPO)
+def messenger_plan(c, fetch=None) -> tuple[list, list]:
+    """The releases Messenger's install pulls in (dependencies first) and the container images they need."""
     apps, images = [], []
-    for rel in plan:
+    for rel in install_plan(c, MESSENGER_REPO):
         found = recipe_images(rel, fetch)
         apps.append({"id": rel["id"], "repo": rel["repo"], "commit": rel["commit"], "images": found,
                      "source": rel.get("source") or "store"})
         images += [i for i in found if i not in images]
+    return apps, images
+
+
+def prune_keeping(keep: list) -> None:
+    """`docker image prune -af`, except the Messenger images the disk caches next (cache_messenger_images). An
+    incremental disk build starts from a disk that already has them: pruning and pulling them again took 5 minutes.
+    Each kept image is held by a created (never started) container for the prune, then the container goes."""
+    held = []
+    for image in keep:
+        if have_image(image):
+            r = docker("create", "--entrypoint", "/wizard-factory-hold", image)
+            if r.returncode == 0 and r.stdout.strip():
+                held.append(r.stdout.strip())
+    try:
+        say("prune", docker("image", "prune", "-af").stdout.strip().splitlines()[-1:],
+            f"kept {len(held)} cached Messenger image(s)")
+    finally:
+        if held:
+            docker("rm", "-f", *held)
+
+
+def cache_messenger_images(c, attempts: int = 3, fetch=None) -> dict:
+    """Build time: the container images of Messenger and of every app its install pulls in (Contacts, Calendar, ...)
+    into the disk (try-wizard#340), never the apps themselves: their keys and data are made by the install on each
+    Mac (fetch-messenger), so two Macs never share them."""
+    apps, images = messenger_plan(c, fetch)
     if not any(a["id"] == MESSENGER for a in apps) or not images:
         raise SystemExit(f"no Messenger release to cache: {[a['id'] for a in apps]}")
     for image in images:
