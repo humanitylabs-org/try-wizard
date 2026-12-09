@@ -53,4 +53,26 @@ final class FreshGuestCodeTests: XCTestCase {
         let d = try JSONSerialization.jsonObject(with: Data(diskData.utf8)) as! [String: Any]
         XCTAssertEqual(WizardFreshGuestCode.verdict(bom: b, disk: d), .newer)
     }
+
+    /// The skip speaks only for the disk this install unpacked and put in place: a reinstall that kept the existing
+    /// disk (same stack) still moves in the new manifest.json, which must not decide for that older disk.
+    func testOnlyTheDiskThatCameWithTheManifestSkips() {
+        let manifest = disk(["opt/wizard/bin/wizard-ctl": "a1", "opt/wizard/host-capabilities.json": "h1"])
+        // A new disk: the unpacked one is the one in place.
+        let fresh = WizardFreshGuestCode.freshMarker(diskInPlace: "1:42", unpackedDisk: "1:42")
+        XCTAssertEqual(fresh["manifestDisk"] as? String, "1:42")
+        XCTAssertEqual(WizardFreshGuestCode.verdict(bom: bom, manifest: manifest, marker: fresh, diskInPlace: "1:42"), .same)
+        // The existing disk was kept (finish answered nil): no manifestDisk, the update runs.
+        let kept = WizardFreshGuestCode.freshMarker(diskInPlace: "1:7", unpackedDisk: nil)
+        XCTAssertNil(kept["manifestDisk"])
+        XCTAssertEqual(kept["state"] as? String, "pending")
+        XCTAssertNil(WizardFreshGuestCode.verdict(bom: bom, manifest: manifest, marker: kept, diskInPlace: "1:7"))
+        // An unpacked disk that isn't the one in place never ties the manifest to it.
+        XCTAssertNil(WizardFreshGuestCode.freshMarker(diskInPlace: "1:7", unpackedDisk: "1:42")["manifestDisk"])
+        // The disk changed after the marker was written (another install, a restore): apply as before.
+        XCTAssertNil(WizardFreshGuestCode.verdict(bom: bom, manifest: manifest, marker: fresh, diskInPlace: "1:43"))
+        XCTAssertNil(WizardFreshGuestCode.verdict(bom: bom, manifest: manifest, marker: fresh, diskInPlace: nil))
+        // A marker from an older app (no manifestDisk): apply as before.
+        XCTAssertNil(WizardFreshGuestCode.verdict(bom: bom, manifest: manifest, marker: ["diskIdentity": "1:42", "state": "pending"], diskInPlace: "1:42"))
+    }
 }

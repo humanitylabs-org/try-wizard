@@ -37,6 +37,24 @@ enum WizardFreshGuestCode {
         return nil
     }
 
+    /// The fresh-install marker (Updates/fresh-install.json) for the disk in place. `unpackedDisk` is the identity of the
+    /// disk the install unpacked when that disk is the one in place (OSInstaller.finish); the marker keeps it as
+    /// `manifestDisk`. A reinstall that kept the existing disk still moves in the new os/manifest.json, so without
+    /// `manifestDisk` the manifest says nothing about the disk that boots.
+    static func freshMarker(diskInPlace: String, unpackedDisk: String?) -> [String: Any] {
+        var marker: [String: Any] = ["diskIdentity": diskInPlace, "state": "pending"]
+        if let unpackedDisk, unpackedDisk == diskInPlace { marker["manifestDisk"] = unpackedDisk }
+        return marker
+    }
+
+    /// The one decision for a fresh install: does the disk that will boot (`diskInPlace`) already carry the app's guest
+    /// code? Only when the marker ties os/manifest.json (`manifest`) to that disk; otherwise nil (apply as before).
+    static func verdict(bom: [String: Any], manifest: [String: Any], marker: [String: Any], diskInPlace: String?) -> Verdict? {
+        guard let diskInPlace, marker["diskIdentity"] as? String == diskInPlace,
+              marker["manifestDisk"] as? String == diskInPlace else { return nil }
+        return verdict(bom: bom, disk: manifest)
+    }
+
     private static func number(_ value: Any?) -> Double? {
         if let n = value as? Double { return n }
         if let n = value as? Int { return Double(n) }

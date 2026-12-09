@@ -195,5 +195,8 @@ final class FirstInstallProgressTests: XCTestCase {
         // Once the upgrade runs it is never called skipped.
         let running = feed(); running.enter(.upgrade, now: at(10)); running.skipUpgrade()
         XCTAssertFalse(running.upgradeSkipped)
+        // No bundled update to apply (or it couldn't start): not budgeted, logged as "not run", never as a time.
+        let none = feed(); none.skipUpgrade(note: "not run"); none.enter(.start, now: at(30))
+        XCTAssertEqual(none.stageLog(now: at(40))["upgrade"] as? String, "not run")
     }
 }

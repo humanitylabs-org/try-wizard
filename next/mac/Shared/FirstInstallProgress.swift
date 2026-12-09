@@ -63,10 +63,11 @@ public final class WizardFirstInstall {
     /// still needs by its phases (`osUpdateLeft`), set by the window while that update holds setup; 0 otherwise. It
     /// counts on top of the stages, so the bar keeps an honest slope instead of sitting at the end for ten minutes.
     public var heldSeconds: Double = 0
-    /// The disk already carries this app's guest code (try-wizard#390), so the upgrade stage won't run: it is no longer
-    /// budgeted, and the log says "skipped" instead of a time. Set from the feed before the download and again from
-    /// the unpacked disk, which has the last word.
+    /// The upgrade stage won't run (try-wizard#390: the disk already carries this app's guest code, or there is no
+    /// bundled update to apply): it is no longer budgeted, and the log says `upgradeNote` ("skipped", "not run")
+    /// instead of a time. A feed-based guess before the download; the window's decision after the unpack has the last word.
     public private(set) var upgradeSkipped = false
+    public private(set) var upgradeNote = "skipped"
     private var lastFraction = 0.0
     private var lastAt: Date?
     private var shownLeft: Double?
@@ -108,9 +109,9 @@ public final class WizardFirstInstall {
         checkRate.add(bytes, now: now); checked = max(checked, bytes)
     }
 
-    public func skipUpgrade(_ skip: Bool = true) {
+    public func skipUpgrade(_ skip: Bool = true, note: String = "skipped") {
         guard stage < .upgrade || !skip else { return }   // an upgrade already running is not skipped any more
-        upgradeSkipped = skip
+        upgradeSkipped = skip; upgradeNote = note
     }
 
     /// Stages only move forward: a late message from an earlier stage changes nothing.
@@ -229,7 +230,7 @@ public final class WizardFirstInstall {
     /// didn't run (try-wizard#390), so the next speed decision uses real numbers.
     public func stageLog(now: Date = Date()) -> [String: Any] {
         var out: [String: Any] = durations(now: now)
-        if upgradeSkipped { out["upgrade"] = "skipped" }
+        if upgradeSkipped { out["upgrade"] = upgradeNote }
         return out
     }
 
