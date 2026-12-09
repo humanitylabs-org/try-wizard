@@ -66,6 +66,8 @@ final class OSInstaller: NSObject {
     private var downloadFolder: URL?
     /// The one bar across the whole first install (try-wizard#328): the window owns it, the installer feeds it.
     var progress: WizardFirstInstall?
+    /// The feed as read, before the download starts (try-wizard#390: the window reads which guest code the disk carries).
+    var onFeed: (([String: Any]) -> Void)?
 
     /// A feed names one archive, or the same archive split into ordered parts (each small enough for Cloudflare to
     /// cache at its edge). `sha256` is always the hash of the whole archive; each part also carries its own hash.
@@ -337,10 +339,7 @@ final class OSInstaller: NSObject {
                     self.onDone?(Self.error("Couldn't reach the \(WizardOSName.text) download\(err.map { " (\($0.localizedDescription))" } ?? ""). Check your connection and try again.")); return
                 }
                 self.feedVersion = feed.version
-                // try-wizard#390: the feed says what guest code the disk carries, so the bar budgets the upgrade only
-                // when it will run (the unpacked disk's manifest.json decides again before it starts).
-                let feedJSON = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
-                self.progress?.skipUpgrade(WizardUpdater.diskCarriesBundledGuest(feedJSON) != nil)
+                self.onFeed?((try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:])
                 let partSum = (feed.parts ?? []).reduce(Int64(0)) { $0 + ($1.bytes ?? 0) }
                 let archiveBytes = feed.bytes ?? partSum
                 let version = feed.version.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }
@@ -1884,6 +1883,9 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         beginFirstInstall()
         beginEarlySetup()
         showFirstInstall("Downloading \(WizardOSName.text). This happens once.")
+        // try-wizard#390: the feed says what guest code the disk carries, so the bar budgets the upgrade only when it
+        // will run (the unpacked disk's manifest.json decides again before it starts).
+        installer.onFeed = { [weak self] feed in self?.firstInstall?.skipUpgrade(WizardUpdater.diskCarriesBundledGuest(feed) != nil) }
         installer.onProgress = { [weak self] msg, _ in
             guard let self else { return }
             if self.firstInstall != nil { self.showFirstInstall(msg) }

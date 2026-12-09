@@ -97,7 +97,8 @@ class FreshInstallGuestUpdateTests(unittest.TestCase):
         self.assertLess(skip, done.index('if WizardUpdater.shared.admitFreshGuestUpdate() { return }'))
         self.assertIn('if self.firstInstall?.upgradeSkipped != true { self.firstInstall?.enter(.upgrade) }', done)
         # Before the download: the feed says it, so the time left is right from the start.
-        self.assertIn('self.progress?.skipUpgrade(WizardUpdater.diskCarriesBundledGuest(feedJSON) != nil)', self.main)
+        self.assertIn('installer.onFeed = { [weak self] feed in self?.firstInstall?.skipUpgrade(WizardUpdater.diskCarriesBundledGuest(feed) != nil) }', self.main)
+        self.assertIn('self.onFeed?((try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:])', self.main)
         # The log of a finished install says "skipped" for the upgrade (stageLog, Tests/FirstInstallProgress).
         self.assertIn('let took = p.stageLog()', self.main)
 
