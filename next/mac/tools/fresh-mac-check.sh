@@ -113,9 +113,14 @@ for s in order:
     by.setdefault(s, {'step': s, 'verdict': 'NOT RUN', 'detail': 'an earlier step stopped the check'})
 failed = [s for s in order if by[s]['verdict'] != 'PASS' and f',{s},' not in advisory]
 # A product failure wins; a step the test itself could not drive (TEST-FAULT) is never filed as a product bug.
-hard = [s for s in failed if by[s]['verdict'] in ('FAIL', 'NOT RUN')]
+# Steps that never ran (NOT RUN) take the verdict of the step that stopped the check: they are not failures of their
+# own, so they stay out of product_failed (the daily bug's title and dedupe marker). NOT RUN with nothing that stopped
+# the check means the test itself ended early: TEST-FAULT.
+hard = [s for s in failed if by[s]['verdict'] == 'FAIL']
 faults = [s for s in failed if by[s]['verdict'] == 'TEST-FAULT']
-verdict = 'PASS' if not failed else 'FAIL' if hard else 'TEST-FAULT' if faults else 'BLOCKED'
+blocked = [s for s in failed if by[s]['verdict'] == 'BLOCKED']
+verdict = ('PASS' if not failed else 'FAIL' if hard else 'TEST-FAULT' if faults else 'BLOCKED' if blocked
+           else 'TEST-FAULT')
 mins = round((time.time() - t0) / 60, 1)
 start = open(f'{ev}/start-mode.txt').read().strip() if __import__('os').path.exists(f'{ev}/start-mode.txt') else 'from zero'
 out = {'verdict': verdict, 'failed': failed, 'product_failed': hard, 'test_faults': faults, 'minutes': mins,

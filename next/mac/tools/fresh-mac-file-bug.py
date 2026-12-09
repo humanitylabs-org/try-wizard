@@ -36,7 +36,9 @@ def read(ev):
 
 
 def details(res, log, shots, build, run_url):
-    failed = res.get('product_failed') or [s for s in res.get('failed', [])]
+    # Only the steps that really failed name the bug and its marker; steps that never ran after them don't.
+    failed = res.get('product_failed') or [s.get('step') for s in res.get('steps', []) if s.get('verdict') == 'FAIL'] \
+        or res.get('failed', [])
     rows = [s for s in res.get('steps', []) if s.get('step') in failed]
     lines = [f'The daily Fresh Mac check set up the newest tester build ({build}) like a new Mac on Thales and it '
              f'failed at: **{", ".join(failed)}** ({res.get("minutes")} min, started {res.get("start", "from zero")}).', '']
@@ -57,7 +59,11 @@ def main():
     ap.add_argument('evidence'); ap.add_argument('--repo', required=True); ap.add_argument('--build', default='tester build')
     ap.add_argument('--run-url', default=''); ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args()
-    res, log, shots = read(Path(a.evidence))
+    ev = Path(a.evidence)
+    if not (ev / 'results.json').exists():
+        # The check died before it wrote a verdict: the test broke, not the product (TEST-FAULT, never filed).
+        print('no results.json in the evidence: the check itself stopped early (TEST-FAULT), nothing to file'); return 0
+    res, log, shots = read(ev)
     if res.get('verdict') != 'FAIL':
         print(f'verdict {res.get("verdict")}: nothing to file (only a product FAIL is a bug)'); return 0
     failed, text = details(res, log, shots, a.build, a.run_url)
