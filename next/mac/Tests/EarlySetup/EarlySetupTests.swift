@@ -224,7 +224,8 @@ final class EarlySetupTests: XCTestCase {
         XCTAssertEqual(got?.path, cache.appendingPathComponent("\(Self.pin)/static").path)
         XCTAssertEqual(asked.count, 3)
         XCTAssertTrue(asked.last!.hasPrefix("https://codeload.github.com/humanitylabs-org/wizard-setup/tar.gz/"))
-        XCTAssertEqual(try? FileManager.default.contentsOfDirectory(atPath: cache.path), [Self.pin])
+        // Only the pinned copy is left; the shown-release note (.shown-release.json, #380) is not a page copy.
+        XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: cache.path))?.filter { !$0.hasPrefix(".") }, [Self.pin])
         // A retried install uses the copy it has: no archive is fetched again.
         asked = []; got = nil
         WizardSetupPageSource.fetch(cache: cache, get: get, untar: { _, _ in XCTFail("fetched again"); return false }) { got = $0 }
