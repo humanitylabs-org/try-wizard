@@ -192,11 +192,13 @@ public final class WizardFirstInstall {
         return lastFraction
     }
 
-    /// "About 7 min left", "About a minute left", "Less than a minute left".
+    /// The rule (Miguel, 9 Dec 2026; the setup page's waiting screen says the same): above 5 minutes "A few minutes
+    /// left" (an early estimate is rough, a number would be a promise); at 5 minutes or less "About N min left";
+    /// under a minute "Almost done".
     public static func timeLeft(_ seconds: Double) -> String {
-        if seconds < 50 { return "Less than a minute left" }
-        let minutes = Int((seconds / 60).rounded())
-        return minutes <= 1 ? "About a minute left" : "About \(minutes) min left"
+        if seconds < 60 { return "Almost done" }
+        if seconds > 5 * 60 { return "A few minutes left" }
+        return "About \(max(1, Int((seconds / 60).rounded()))) min left"
     }
 
     /// What the person reads under the stage line.
