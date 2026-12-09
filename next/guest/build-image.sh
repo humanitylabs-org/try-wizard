@@ -139,23 +139,44 @@ printf 'TARGET_RELEASE=%s\nFROM_DISK=%s\nFROM_RELEASE=%s\nFACTORY=%s\nHERMES_IMA
   "$TARGET_RELEASE" "${FROM_DISK:-}" "${FROM_RELEASE:-}" "$FACTORY" "$HERMES_IMAGE" > "$WORK/g/update.env"
 # The code-only guest update a Mac app installs (build-code-payload.py CODE), the update script in wizard-provision's
 # place for this one boot (the real one waits in /var/lib/wizard/build), and no stale provision report.
-docker run --rm --privileged -v "$WORK:/w" alpine:3.21 sh -eu -c '
-apk add -q e2fsprogs coreutils >/dev/null
-rc=0; e2fsck -fy /w/build.img >/w/fsck-prev.txt 2>&1 || rc=$?; [ "$rc" -le 1 ] || { cat /w/fsck-prev.txt; exit 1; }
-resize2fs /w/build.img >/dev/null 2>&1
-R=/r; mkdir -p $R; mount -o loop /w/build.img $R; trap "umount $R" EXIT
-cd /w/g/overlay
-while read -r rel; do
-  [ -n "$rel" ] || continue
-  mkdir -p "$R/$(dirname "$rel")"; cp -p "$rel" "$R/$rel"; chown root:root "$R/$rel"
-  case "$rel" in opt/wizard/bin/wizard-env) chmod 0644 "$R/$rel" ;; opt/wizard/bin/*) chmod 0755 "$R/$rel" ;; esac
-done < /w/g/inject.txt
-B=$R/var/lib/wizard/build; rm -rf $B; install -d -m 0700 $B
-install -m 0755 /w/g/overlay/opt/wizard/bin/wizard-provision $B/wizard-provision
-install -m 0755 /w/g/provision-update.sh $R/opt/wizard/bin/wizard-provision
-install -m 0644 /w/g/update.env /w/g/inject.txt $B/
-rm -f $R/var/lib/wizard/provision.json $R/var/lib/wizard/provision-*.txt
-echo "put $(wc -l < /w/g/inject.txt) code-only guest files into the previous disk"
+# debugfs, not a loop mount: works in any Docker (the colima VM's or a rootless one) and never mounts the disk.
+docker run --rm -v "$WORK:/w" alpine:3.21 sh -eu -c '
+apk add -q e2fsprogs e2fsprogs-extra coreutils >/dev/null
+I=/w/build.img
+rc=0; e2fsck -fy $I >/w/fsck-prev.txt 2>&1 || rc=$?; [ "$rc" -le 1 ] || { cat /w/fsck-prev.txt; exit 1; }
+resize2fs $I >/dev/null
+mode() { case "$1" in opt/wizard/bin/wizard-env) echo 0100644 ;; opt/wizard/bin/*) echo 0100755 ;;
+                      *) if [ -x "/w/g/overlay/$1" ]; then echo 0100755; else echo 0100644; fi ;; esac; }
+put() {   # put <local file> <path in the disk> <mode>
+  d=$(dirname "$2"); p=""
+  for part in $(echo "$d" | tr / " "); do p="$p/$part"; echo "mkdir $p"; done
+  echo "cd $d"; echo "rm $(basename "$2")"; echo "write $1 $(basename "$2")"
+  echo "sif /$2 mode $3"; echo "sif /$2 uid 0"; echo "sif /$2 gid 0"; echo "cd /"
+}
+{
+  while read -r rel; do [ -n "$rel" ] && put "/w/g/overlay/$rel" "$rel" "$(mode "$rel")"; done < /w/g/inject.txt
+  # For this one boot: the update script in wizard-provision'"'"'s place; the real one waits in /var/lib/wizard/build.
+  echo "mkdir /var/lib/wizard/build"; echo "sif /var/lib/wizard/build mode 040700"
+  put /w/g/overlay/opt/wizard/bin/wizard-provision var/lib/wizard/build/wizard-provision 0100755
+  put /w/g/provision-update.sh opt/wizard/bin/wizard-provision 0100755
+  put /w/g/update.env var/lib/wizard/build/update.env 0100644
+  put /w/g/inject.txt var/lib/wizard/build/inject.txt 0100644
+  for f in provision.json provision-doctor.txt provision-containers.txt provision-images.txt; do echo "rm /var/lib/wizard/$f"; done
+} > /w/g/debugfs.cmd
+debugfs -w -f /w/g/debugfs.cmd $I >/w/g/debugfs.log 2>&1 || { tail -20 /w/g/debugfs.log; exit 1; }
+# Read every file back out of the disk: same bytes, root-owned, the right mode.
+check() {
+  debugfs -R "dump /$2 /tmp/x" $I 2>/dev/null; cmp -s "$1" /tmp/x || { echo "not in the disk: $2"; exit 1; }
+  st=$(debugfs -R "stat /$2" $I 2>/dev/null | head -4 | tr "\n" " " | tr -s " ")
+  echo "$st" | grep -q "Mode: $(echo $3 | cut -c4-) " || { echo "mode of $2: $st"; exit 1; }
+  echo "$st" | grep -q "User: 0 Group: 0 " || { echo "owner of $2: $st"; exit 1; }
+}
+n=0; while read -r rel; do [ -n "$rel" ] && { check "/w/g/overlay/$rel" "$rel" "$(mode "$rel")"; n=$((n+1)); }; done < /w/g/inject.txt
+check /w/g/provision-update.sh opt/wizard/bin/wizard-provision 0100755
+check /w/g/overlay/opt/wizard/bin/wizard-provision var/lib/wizard/build/wizard-provision 0100755
+check /w/g/update.env var/lib/wizard/build/update.env 0100644
+rc=0; e2fsck -fn $I >/w/fsck-inject.txt 2>&1 || rc=$?; [ "$rc" -eq 0 ] || { tail -20 /w/fsck-inject.txt; exit 1; }
+echo "put $n code-only guest files and the update script into the previous disk (read back, fsck clean)"
 '
 echo "injected in $(( $(t) - s ))s"
 echo "== 2. update in a VM (WizardOS $TARGET_RELEASE, like a new Mac's first setup)"
