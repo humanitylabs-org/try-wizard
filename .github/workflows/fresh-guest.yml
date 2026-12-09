@@ -14,6 +14,8 @@ concurrency:
   group: fresh-guest
 jobs:
   check:
+    # Main only: the scenario scripts that run on the build Mac are reviewed code (tests/test-no-self-hosted-runners.py).
+    if: github.ref == 'refs/heads/main'
     runs-on: [self-hosted, macOS, ARM64, thales, try-wizard]
     timeout-minutes: 180
     steps:
