@@ -15,9 +15,16 @@ final class FirstInstallProgressTests: XCTestCase {
     }
 
     func testTimeLeftWords() {
-        XCTAssertEqual(WizardFirstInstall.timeLeft(10), "Less than a minute left")
-        XCTAssertEqual(WizardFirstInstall.timeLeft(70), "About a minute left")
-        XCTAssertEqual(WizardFirstInstall.timeLeft(7 * 60 + 10), "About 7 min left")
+        // Miguel, 9 Dec: above 5 minutes a few minutes; 5 or less about N min; under a minute almost done.
+        XCTAssertEqual(WizardFirstInstall.timeLeft(10), "Almost done")
+        XCTAssertEqual(WizardFirstInstall.timeLeft(59), "Almost done")
+        XCTAssertEqual(WizardFirstInstall.timeLeft(60), "About 1 min left")
+        XCTAssertEqual(WizardFirstInstall.timeLeft(70), "About 1 min left")
+        XCTAssertEqual(WizardFirstInstall.timeLeft(3 * 60), "About 3 min left")
+        XCTAssertEqual(WizardFirstInstall.timeLeft(5 * 60), "About 5 min left")
+        XCTAssertEqual(WizardFirstInstall.timeLeft(5 * 60 + 1), "A few minutes left")
+        XCTAssertEqual(WizardFirstInstall.timeLeft(7 * 60 + 10), "A few minutes left")
+        XCTAssertEqual(WizardFirstInstall.timeLeft(3600), "A few minutes left")
     }
 
     func testTheEstimateFollowsTheMeasuredDownloadSpeed() {
@@ -31,7 +38,7 @@ final class FirstInstallProgressTests: XCTestCase {
         let check: Double = 12_260_479_360 / 1.5e9
         let expect: Double = download + lastPart + check + 240 + 90
         XCTAssertEqual(left, expect, accuracy: 5)
-        XCTAssertEqual(p.timeLeftText(now: at(30)), "About 11 min left")
+        XCTAssertEqual(p.timeLeftText(now: at(30)), "A few minutes left")   // ~11 min: no number above 5
     }
 
     func testUnpackRunsAlongsideTheDownloadSoNothingWaitsAfterIt() {
@@ -98,7 +105,7 @@ final class FirstInstallProgressTests: XCTestCase {
         while s < st0 + 110 { look(s); s += 1 }
         XCTAssertLessThan(longestStill, 15, "the bar stood still for \(longestStill) s up to \(stillAt) s")
         XCTAssertLessThan(last, 1)
-        XCTAssertEqual(p.timeLeftText(now: at(s)), "Less than a minute left")
+        XCTAssertEqual(p.timeLeftText(now: at(s)), "Almost done")
         let d = p.durations(now: at(s))
         XCTAssertEqual(d["upgrade"], 280)
         XCTAssertEqual(d["start"], 110)
@@ -162,6 +169,6 @@ final class FirstInstallProgressTests: XCTestCase {
             f = next
         }
         XCTAssertLessThan(f, 0.999)
-        XCTAssertTrue(p.timeLeftText(now: at(1300)).hasPrefix("About"), p.timeLeftText(now: at(1300)))
+        XCTAssertTrue(["A few minutes left", "About"].contains { p.timeLeftText(now: at(1300)).hasPrefix($0) }, p.timeLeftText(now: at(1300)))
     }
 }
