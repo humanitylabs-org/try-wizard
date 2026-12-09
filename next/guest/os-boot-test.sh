@@ -42,7 +42,8 @@ trap '[[ "$D" == "$W/os" ]] || rm -rf "$D"' EXIT
 [[ "$D" == "$W/os" ]] || ln -s "$D" "$W/os"
 echo "== unpack like the Mac app"
 s=$(date +%s)
-xz -dc "$ARCHIVE" | tar -xSf - -C "$D"
+# -T0: the archive is in 24 MiB blocks, decoded on every core like the app (WizardXZ) does.
+xz -T0 -dc "$ARCHIVE" | tar -xSf - -C "$D"
 echo "unpacked in $(( $(date +%s) - s ))s; on disk: $(du -sk "$D" | cut -f1) KiB"
 python3 - "$D" <<'PY'
 import hashlib, json, re, sys
