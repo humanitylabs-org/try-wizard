@@ -117,7 +117,8 @@ fi
 
 if [ "$STEP" = all ] || [ "$STEP" = pack ]; then
 echo "== 3. shrink, manifest, compress"
-cp "$HERE/check-image.sh" "$HERE/punch-zero-holes.sh" "$HERE/guest-code.py" "$WORK/g/"
+cp "$HERE/check-image.sh" "$HERE/punch-zero-holes.sh" "$WORK/g/"
+cp "$HERE/guest-code.py" "$WORK/g/"
 # The code-only guest update a Mac app built from this same source would carry: guest-code.py reads its files back
 # from the finished disk, so the app can tell whether the disk already has them (try-wizard#390).
 python3 "$HERE/build-code-payload.py" --out "$WORK/g/guest-code-payload" --source-rev "$BUILD_SOURCE_SHA" >/dev/null
