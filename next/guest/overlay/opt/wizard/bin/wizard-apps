@@ -26,6 +26,10 @@
       Its container images, and those of the apps its install pulls in, are already on the disk (cache-messenger,
       try-wizard#340), so the install only
       makes this Mac's keys and starts the containers instead of downloading gigabytes of images after setup.
+      It installs exactly the releases the disk cached (messenger-images.json), not the App Store's newest at the
+      owner's time (try-wizard#388): Messenger releases several times a day, and a newer one meant pulling about
+      0.3 GB of new layers right after setup while the cached 1 GB sat unused. Later releases arrive through the
+      normal app updates. A cached release that can't be installed after a few tries falls back to the Store's own.
   wizard-apps cache-messenger
       Build time (the last factory step; also on its own): pull the container images of Messenger and of every app
       its install pulls in on this box (Contacts, Calendar, Connected accounts, ...; the App Manager's own `uses`
@@ -453,10 +457,11 @@ def release_of(c, ref: str) -> dict:
     rel = {"id": entry.get("id") or ref, "repo": entry.get("repo") or ref, "uses": list(entry.get("uses") or []),
            "compose": ((entry.get("manifest") or {}).get("runtime") or {}).get("compose") or "runtipi/docker-compose.yml"}
     if pin:
-        return {**rel, "id": pin["id"], "repo": pin["repo"], "commit": pin["commit"], "image": pin.get("image")}
+        return {**rel, "id": pin["id"], "repo": pin["repo"], "commit": pin["commit"], "image": pin.get("image"),
+                "source": "release"}
     body = {"source": "standard", "repo": rel["repo"],
             "commit": entry.get("commit") or (entry.get("install") or {}).get("commit") or "", "operation": "install"}
-    return {**rel, "commit": store_selection.resolve(c, rel["id"], body)["commit"], "image": None}
+    return {**rel, "commit": store_selection.resolve(c, rel["id"], body)["commit"], "image": None, "source": "store"}
 
 
 def recipe_images(rel: dict, fetch=None) -> list[str]:
@@ -538,7 +543,8 @@ def cache_messenger_images(c, attempts: int = 3, fetch=None) -> dict:
     apps, images = [], []
     for rel in plan:
         found = recipe_images(rel, fetch)
-        apps.append({"id": rel["id"], "repo": rel["repo"], "commit": rel["commit"], "images": found})
+        apps.append({"id": rel["id"], "repo": rel["repo"], "commit": rel["commit"], "images": found,
+                     "source": rel.get("source") or "store"})
         images += [i for i in found if i not in images]
     if not any(a["id"] == MESSENGER for a in apps) or not images:
         raise SystemExit(f"no Messenger release to cache: {[a['id'] for a in apps]}")
@@ -571,6 +577,80 @@ def wam_install(ref: str) -> None:
     r = subprocess.run([str(WAM), "install", ref], capture_output=True, text=True, timeout=3600)
     if r.returncode != 0:
         raise RuntimeError(((r.stderr or "") + (r.stdout or "")).strip()[-300:] or f"wam install exited {r.returncode}")
+
+
+SHA40 = re.compile(r"[0-9a-f]{40}")
+APP_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
+CACHED_TRIES = 3   # failed rounds on the disk's cached releases before the Store's own release is installed
+
+
+def cached_plan() -> list[dict]:
+    """The releases the factory cached for Messenger's install (messenger-images.json `apps`, dependencies first), or
+    [] when the disk has none or the record is not one this script wrote (then the Store's release is installed)."""
+    apps = read_json(MESSENGER_IMAGES).get("apps")
+    if not isinstance(apps, list) or not apps:
+        return []
+    for a in apps:
+        if not (isinstance(a, dict) and APP_ID.fullmatch(str(a.get("id") or "")) and
+                REPO_NAME.fullmatch(str(a.get("repo") or "")) and SHA40.fullmatch(str(a.get("commit") or ""))):
+            return []
+    if apps[-1]["id"] != MESSENGER or apps[-1]["repo"] != MESSENGER_REPO:
+        return []
+    return apps
+
+
+def wam_env() -> None:
+    """In-process wam sees the WizardOS release as `wam` does: its wrapper (~/.local/bin/wam) exports
+    WIZARD_RELEASE_PINS, which decides the spots' default apps a dependency is installed as."""
+    if os.environ.get("WIZARD_RELEASE_PINS") is not None:
+        return
+    try:
+        m = re.search(r'WIZARD_RELEASE_PINS-([^}"]*)\}', WAM.read_text())
+    except OSError:
+        m = None
+    pins = m.group(1) if m else ""
+    if not pins and (Path.home() / ".wizard-os/release-pins.json").is_file():
+        pins = str(Path.home() / ".wizard-os/release-pins.json")
+    os.environ["WIZARD_RELEASE_PINS"] = pins
+
+
+def install_exact(c, app: dict) -> None:
+    """Install one cached release exactly, the way a Store Get installs a Standard release (wam store_selection: the
+    recipe at that commit, pinned for the install, the pin dropped once it runs so normal updates reach it)."""
+    from wam import store_selection
+    selection = {"source": "standard", "repo": app["repo"], "commit": app["commit"], "operation": "install",
+                 "entry": {"id": app["id"], "repo": app["repo"], "commit": app["commit"]}}
+    store_selection.execute(c, app["id"], selection)
+
+
+def install_cached_messenger(c) -> bool:
+    """Install Messenger and the apps its install pulls in at the releases whose images the disk carries
+    (try-wizard#388), dependencies first so Messenger's own install finds them installed. An app the WizardOS release
+    pins installs as the release says (`wam install <id>`). False when the disk names no cached releases."""
+    plan = cached_plan()
+    if not plan:
+        return False
+    wam_env()
+    for app in plan:
+        if app["id"] in installed(c):
+            continue
+        if app.get("source") == "release":
+            say("installing", app["id"], "(the WizardOS release's pin)")
+            wam_install(app["id"])
+            continue
+        say("installing", app["id"], "at the release on the disk", app["commit"][:12])
+        install_exact(c, app)
+    return True
+
+
+def install_messenger(c, tries: int = 0) -> str:
+    """Messenger's install: the disk's cached releases first; after CACHED_TRIES failed rounds (a cached release
+    that can't be fetched or installed) the Store's current release, as before. Returns which one it used."""
+    if tries < CACHED_TRIES and install_cached_messenger(c):
+        return "cached"
+    wam_install(MESSENGER_REPO)
+    return "store"
 
 
 def messenger_containers_up() -> bool:
@@ -610,7 +690,7 @@ def ensure_messenger_up(c) -> None:
     if status != "running":
         say("messenger still", status, "- installing it again")
         subprocess.run([str(WAM), "uninstall", MESSENGER, "--force"], capture_output=True, text=True, timeout=900)
-        wam_install(MESSENGER_REPO)
+        install_messenger(c)
         status = messenger_running(c, wait=600)
         if status != "running":
             raise RuntimeError(f"Messenger is installed but {status}")
@@ -637,6 +717,7 @@ def fetch_messenger(max_delay: int = 120) -> dict:
     # Short waits (was 30 s doubling to 10 min): setup now ends in about two minutes, and one early failure (App
     # Manager still starting) must not leave the owner without Messenger for ten.
     delay = 10
+    tries = 0
     while True:
         try:
             c = cli.Config()
@@ -644,7 +725,8 @@ def fetch_messenger(max_delay: int = 120) -> dict:
                 say("installing", MESSENGER, "from", MESSENGER_REPO)
                 write_json(MESSENGER_STATUS, {**doc, "detail": "installing", "images_on_disk": images_on_disk(),
                                               "updated": int(time.time())})
-                wam_install(MESSENGER_REPO)
+                tries += 1
+                doc = {**doc, "release": install_messenger(c, tries - 1)}
             if MESSENGER not in installed(c):
                 raise RuntimeError("Messenger is not listed as installed after its install")
             ensure_messenger_up(c)

@@ -233,6 +233,101 @@ class WamInstall(unittest.TestCase):
             apps.wam_install('humanitylabs-org/wizard-messenger')
 
 
+C1, C2, C3 = 'a' * 40, 'b' * 40, 'e' * 40
+CACHED = [{'id': 'connected-accounts', 'repo': 'humanitylabs-org/connected-accounts', 'commit': C1, 'images': [],
+           'source': 'store'},
+          {'id': 'notifications', 'repo': 'humanitylabs-org/notifications', 'commit': C2, 'images': [],
+           'source': 'release'},
+          {'id': 'messenger', 'repo': 'humanitylabs-org/wizard-messenger', 'commit': C3, 'images': [],
+           'source': 'store'}]
+
+
+class MessengerInstallsTheReleaseOnTheDisk(unittest.TestCase):
+    """try-wizard#388: setup installs exactly the Messenger (and dependency) releases whose images the disk carries,
+    never the App Store's newer one, which would download about 0.3 GB right after setup."""
+    def run_box(self, td, cached=CACHED, have=(), exact_fails=0, wrapper=None):
+        Path(td, 'messenger-images.json').write_text(json.dumps({'apps': cached, 'images': []}))
+        box = types.SimpleNamespace(have=set(have), exact=[], store=[], fails=exact_fails, envs=[])
+        def exact(c, app):
+            box.envs.append(os.environ.get('WIZARD_RELEASE_PINS'))
+            if box.fails:
+                box.fails -= 1
+                raise ValueError('GitHub did not answer')
+            box.exact.append((app['id'], app['commit'])); box.have.add(app['id'])
+        def store(ref):
+            box.store.append(ref); box.have.add('messenger' if '/' in ref else ref)
+        wam_file = Path(td, 'wam'); wam_file.write_text(wrapper or '#!/usr/bin/env bash\n')
+        env = {k: v for k, v in os.environ.items() if k != 'WIZARD_RELEASE_PINS'}
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(apps, 'MESSENGER_IMAGES', Path(td) / 'messenger-images.json'), \
+                patch.object(apps, 'WAM', wam_file), \
+                patch.object(apps, 'install_exact', side_effect=exact), \
+                patch.object(apps, 'wam_install', side_effect=store), \
+                patch.object(apps, 'installed', side_effect=lambda c: set(box.have)), patch.object(apps, 'say'):
+            used = []
+            for tries in range(5):
+                try:
+                    used.append(apps.install_messenger(object(), tries)); break
+                except ValueError:
+                    continue
+        return box, used
+
+    def test_installs_the_cached_releases_dependencies_first(self):
+        with tempfile.TemporaryDirectory() as td:
+            box, used = self.run_box(td)
+            self.assertEqual(used, ['cached'])
+            self.assertEqual(box.exact, [('connected-accounts', C1), ('messenger', C3)])
+            # An app the WizardOS release pins installs as the release says; never the Store's Messenger.
+            self.assertEqual(box.store, ['notifications'])
+
+    def test_apps_already_installed_are_left_alone(self):
+        with tempfile.TemporaryDirectory() as td:
+            box, _ = self.run_box(td, have={'connected-accounts', 'notifications'})
+            self.assertEqual(box.exact, [('messenger', C3)])
+            self.assertEqual(box.store, [])
+
+    def test_sees_the_release_pins_the_wam_wrapper_exports(self):
+        with tempfile.TemporaryDirectory() as td:
+            wrapper = ('#!/usr/bin/env bash\nexport WIZARD_RELEASE_PINS="${WIZARD_RELEASE_PINS-/home/wizard/.wizard-os/'
+                       'release-pins.json}"\ncd "/x" && exec "/x/py" -m wam "$@"\n')
+            box, _ = self.run_box(td, wrapper=wrapper)
+            self.assertEqual(set(box.envs), {'/home/wizard/.wizard-os/release-pins.json'})
+
+    def test_falls_back_to_the_stores_release_after_three_failed_rounds(self):
+        with tempfile.TemporaryDirectory() as td:
+            box, used = self.run_box(td, exact_fails=99)
+            self.assertEqual(used, ['store'])
+            self.assertEqual(box.store, ['humanitylabs-org/wizard-messenger'])
+
+    def test_a_disk_without_a_usable_record_installs_the_stores_release(self):
+        bad = [dict(CACHED[2], commit='main')]
+        other = [dict(CACHED[0])]   # no Messenger last
+        for cached in ([], bad, other):
+            with tempfile.TemporaryDirectory() as td:
+                box, used = self.run_box(td, cached=cached)
+                self.assertEqual((used, box.exact, box.store), (['store'], [], ['humanitylabs-org/wizard-messenger']))
+
+    def test_fetch_messenger_records_which_release_it_installed(self):
+        with tempfile.TemporaryDirectory() as td:
+            box = Box(td)
+            Path(td, 'messenger-images.json').write_text(json.dumps({'apps': CACHED[2:], 'images': []}))
+            def exact(c, app):
+                box.calls.append((app['id'], app['commit'])); box.have.add(app['id'])
+            with patch.object(apps, 'install_exact', side_effect=exact), patch.object(apps, 'wam_env'):
+                doc = box.run()
+            self.assertEqual((doc['state'], doc['release']), ('done', 'cached'))
+            self.assertEqual(box.calls, [('messenger', C3)])
+
+    def test_the_exact_install_is_the_stores_standard_selection(self):
+        seen = []
+        sel = types.SimpleNamespace(execute=lambda c, app_id, s: seen.append((app_id, s)))
+        with patch.dict(sys.modules, {'wam.store_selection': sel}), patch.object(wam, 'store_selection', sel, create=True):
+            apps.install_exact('C', CACHED[2])
+        self.assertEqual(seen, [('messenger', {
+            'source': 'standard', 'repo': 'humanitylabs-org/wizard-messenger', 'commit': C3, 'operation': 'install',
+            'entry': {'id': 'messenger', 'repo': 'humanitylabs-org/wizard-messenger', 'commit': C3}})])
+
+
 def compose(*services):
     """A compose recipe; each service is (name, image) or (name, image, is_main)."""
     out = {'services': {}}
