@@ -69,6 +69,8 @@ systemctl is-active -q wizard-net-mss.service || fail "wizard-net-mss (the MSS c
 while read -r u; do
   [ -n "$u" ] && systemctl is-enabled -q "$u" 2>/dev/null && systemctl reenable "$u" >/dev/null 2>&1 || true
 done < <(sed -n 's#^etc/systemd/system/\([^/]*\.\(service\|path\|timer\)\)$#\1#p' "$B/inject.txt" 2>/dev/null)
+# Units the code-only update brings new: the Importer's door to the Mac (wizard-mac-bridge) is on in every disk.
+[ -f /etc/systemd/system/wizard-mac-bridge.service ] && { systemctl enable wizard-mac-bridge.service >/dev/null 2>&1 || true; }
 stamp network
 # The App Manager must answer before it can update (docker and its user units start at boot).
 for _ in $(seq 1 90); do wam updates >/tmp/st.json 2>/dev/null && python3 -c 'import json;json.load(open("/tmp/st.json"))' 2>/dev/null && break; sleep 5; done
