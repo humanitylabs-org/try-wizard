@@ -15,9 +15,10 @@ name: WizardOS disk for Mac
 #  2. publish  ubuntu-latest, environment mac-publish (main only, the temporary R2 credentials, which cover os/, os-beta/
 #              and os-dryrun/). Uploads the parts to os-beta/<version>/ (os-dryrun/ for a dry run), 4 at a time, reads
 #              each back through downloads.aiwizards.com, then writes os-beta/latest.json last (os-feed.py publish).
-#              While WizardOS ships every tester release to everyone (wizard-os release_train.py TESTERS_ARE_EVERYONE)
-#              the same upload puts the parts in os/<version>/ too and, when the promote rules below hold, switches
-#              os/latest.json right away: no server-side copy in the promote job. Switch off: the old path.
+#              A promotion disk (its wizardosRelease is WizardOS For everyone, releases/stable) goes to os/<version>/
+#              in the same upload and, when the promote rules below hold, os/latest.json switches right away: no
+#              server-side copy in the promote job. A tester disk (any other release) stays on os-beta/; the promote
+#              job never moves it to os/ either.
 #  3. promote  the release train for the disk, every 6 hours and after each publish: os-beta/latest.json goes to
 #              os/latest.json once it is newer than the public disk, the public Mac app (mac/appcast.xml) already
 #              accepts it (build >= the feed's minAppBuild; older apps refuse a disk newer than 0.4.0) and no
@@ -248,7 +249,7 @@ jobs:
           fi
 
   publish:
-    name: Publish to os-beta/, and os/ while testers are everyone (mac-publish)
+    name: Publish to os-beta/, and os/ for a promotion disk (mac-publish)
     needs: build
     runs-on: ubuntu-latest
     environment: mac-publish
@@ -285,7 +286,7 @@ jobs:
           else
             echo "public_build=$live" >> "$GITHUB_OUTPUT"
           fi
-      - name: Upload, read back, then switch the tester feed (and os/ while testers are everyone)
+      - name: Upload, read back, then switch the tester feed (and os/ for a promotion disk)
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
