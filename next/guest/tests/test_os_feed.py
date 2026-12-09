@@ -202,6 +202,60 @@ class OSFeed(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn('nothing to promote', r.stdout)
 
+    TRAIN_ON = 'TESTERS_ARE_EVERYONE = os.environ.get("WIZARD_TRAIN_TESTERS_ARE_EVERYONE", "1") != "0"\n'
+
+    def train(self, text):
+        self.put('release_train.py', text.encode())
+        return {'TRAIN_URL': self.env['DOWNLOADS'] + '/release_train.py'}
+
+    def test_direct_publish_while_testers_are_everyone_skips_the_promote_copy(self):
+        d = self.feed()
+        r = self.run_feed('publish', str(d), '--public', 'auto', '--public-build', '360', **self.train(self.TRAIN_ON))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('TESTERS_ARE_EVERYONE is on', r.stdout)
+        for ch in ('os-beta', 'os'):
+            for name in ('wizard-os-0.6.0.tar.xz.part00', 'wizard-os-0.6.0.tar.xz.part01'):
+                self.assertEqual((self.bucket / ch / '0.6.0' / name).read_bytes(), (d / name).read_bytes())
+            self.assertEqual((self.bucket / ch / 'latest.json').read_bytes(), (d / 'latest.json').read_bytes())
+        self.assertEqual((self.bucket / 'os/rollback/latest-before-0.6.0.json').read_bytes(), self.live)
+        calls = self.calls()
+        self.assertFalse([c for c in calls if c.startswith('copy-object')])
+        writes = [c for c in calls if c.startswith('put-object')]
+        self.assertEqual(writes[-1], 'put-object os/latest.json')
+        self.assertLess(writes.index('put-object os-beta/latest.json'), writes.index('put-object os/latest.json'))
+        # The train afterwards has nothing to do.
+        r = self.run_feed('promote', '--public-build', '360')
+        self.assertIn('nothing to promote', r.stdout)
+
+    def test_direct_publish_held_leaves_os_latest_and_the_train_promotes_without_a_copy(self):
+        d = self.feed()
+        r = self.run_feed('publish', str(d), '--public', 'auto', '--public-build', '', **self.train(self.TRAIN_ON))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('HELD', r.stdout)
+        self.assertTrue((self.bucket / 'os/0.6.0/wizard-os-0.6.0.tar.xz.part00').is_file())
+        self.assertEqual((self.bucket / 'os/latest.json').read_bytes(), self.live)
+        r = self.run_feed('promote', '--public-build', '360')
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse([c for c in self.calls() if c.startswith('copy-object')])
+        self.assertEqual((self.bucket / 'os/latest.json').read_bytes(), (d / 'latest.json').read_bytes())
+
+    def test_direct_publish_falls_back_when_testers_are_not_everyone_or_unreadable(self):
+        for env in (self.train('TESTERS_ARE_EVERYONE = False\n'),
+                    self.train('TESTERS_ARE_EVERYONE = os.environ.get("WIZARD_TRAIN_TESTERS_ARE_EVERYONE", "0") != "0"\n'),
+                    {'TRAIN_URL': self.env['DOWNLOADS'] + '/missing.py'}):
+            shutil.rmtree(self.bucket / 'os-beta', ignore_errors=True)
+            r = self.run_feed('publish', str(self.feed()), '--public', 'auto', '--public-build', '360', **env)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertFalse((self.bucket / 'os/0.6.0').exists())
+            self.assertEqual((self.bucket / 'os/latest.json').read_bytes(), self.live)
+
+    def test_a_dry_run_never_touches_os_even_when_testers_are_everyone(self):
+        r = self.run_feed('publish', str(self.feed()), '--channel', 'os-dryrun', '--public', 'auto',
+                          '--public-build', '360', **self.train(self.TRAIN_ON))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertFalse((self.bucket / 'os/0.6.0').exists())
+        self.assertFalse([c for c in self.calls() if ' os/' in c])
+
     # try-wizard#338: the nightly run builds a disk by itself, with the next free version.
     NIGHTLY = '23 1 * * *'
 

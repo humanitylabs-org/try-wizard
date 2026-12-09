@@ -111,6 +111,21 @@ if [ "${FACTORY:-slim}" = slim ]; then
 fi
 /opt/wizard/bin/wizard-shell-port >/dev/null && echo "shell port $(/opt/wizard/bin/wizard-shell-port)"
 
+# ---- host OS trims (try-wizard#388 phase 1): parts of the OS nothing on a Mac's WizardOS VM uses ----
+# - docker-model-plugin (`docker model`, local model runner): get.docker.com installs it; no Wizard app or tool calls
+#   it (models run in apps such as the voice service).
+# - the kernel's device-tree files (/usr/lib/linux-image-*): the Mac boots this kernel in Apple's Virtualization
+#   framework, which hands the kernel its own device tree; the files are for booting real arm64 boards.
+# Kept on purpose: docker-buildx (Compose builds apps packaged as `build` and the owner's agent builds), and
+# docker-ce-rootless-extras (WizardOS host-hop reads with its rootlesskit).
+before=$(df -B1 --output=used / | tail -1)
+du -sh /usr/libexec/docker/cli-plugins/docker-model /usr/lib/linux-image-* 2>/dev/null || true
+if dpkg -s docker-model-plugin >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get -y -qq purge docker-model-plugin >/dev/null || echo "docker-model-plugin not removed"
+fi
+rm -rf /usr/lib/linux-image-*/
+echo "host OS trims freed $(( (before - $(df -B1 --output=used / | tail -1)) / 1000000 )) MB"
+
 # ---- strip per-box identity so every Mac gets its own ----
 systemctl stop tailscaled 2>/dev/null || true
 rm -f /var/lib/tailscale/tailscaled.state /var/lib/tailscale/*.state

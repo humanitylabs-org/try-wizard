@@ -88,6 +88,9 @@ if manifest.get("sourceCommit"):
 for key in ("guestCode", "sourceTime"):
     if manifest.get(key):
         feed[key] = manifest[key]
+# Full or incremental, its guest base and chain (disk-plan.py reads it back from os/latest.json for the next build).
+if manifest.get("build"):
+    feed["build"] = manifest["build"]
 if min_app:
     assert min_app.isdigit() and int(min_app) > 0, "MIN_APP_BUILD must be a Mac app build number"
     feed["minAppBuild"] = int(min_app)

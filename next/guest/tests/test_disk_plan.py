@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""disk-plan.py: when a WizardOS disk for Mac may be built incrementally from the previous disk."""
+import datetime
+import importlib.util
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+GUEST = Path(__file__).resolve().parents[1]
+ROOT = GUEST.parents[1]
+spec = importlib.util.spec_from_file_location('disk_plan', GUEST / 'disk-plan.py')
+dp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(dp)
+TODAY = datetime.date(2026, 12, 9)
+HASH = dp.base_hash()
+
+
+def prev(**build):
+    b = {'mode': 'full', 'baseInputs': HASH, 'fullBuildAt': '2026-12-08', 'chain': 0}
+    b.update(build)
+    return {'version': '0.6.12', 'wizardosRelease': '0.3.727', 'build': b}
+
+
+class Decide(unittest.TestCase):
+    def test_auto_is_incremental_only_when_everything_matches(self):
+        self.assertEqual(dp.decide('auto', prev(), '0.3.728', HASH, TODAY)[0], 'incremental')
+        self.assertEqual(dp.decide('auto', prev(), '0.3.727', HASH, TODAY)[0], 'incremental')
+
+    def test_auto_falls_back_to_full(self):
+        cases = [(None, '0.3.728'), (prev(baseInputs='other'), '0.3.728'), (prev(fullBuildAt='2026-12-01'), '0.3.728'),
+                 (prev(chain=dp.MAX_CHAIN), '0.3.728'), ({'version': '0.6.11', 'wizardosRelease': '0.3.727'}, '0.3.728'),
+                 (prev(), ''), (prev(), '0.3.700'), ({**prev(), 'wizardosRelease': ''}, '0.3.728')]
+        for p, stable in cases:
+            self.assertEqual(dp.decide('auto', p, stable, HASH, TODAY)[0], 'full', (p, stable))
+
+    def test_full_is_always_full_and_forced_incremental_refuses_only_the_impossible(self):
+        self.assertEqual(dp.decide('full', prev(), '0.3.728', HASH, TODAY)[0], 'full')
+        mode, why = dp.decide('incremental', prev(baseInputs='other'), '0.3.728', HASH, TODAY)
+        self.assertEqual(mode, 'incremental')
+        self.assertIn('forced', why[0])
+        for p, stable in ((None, '0.3.728'), (prev(), ''), (prev(), '0.3.700')):
+            with self.assertRaises(SystemExit):
+                dp.decide('incremental', p, stable, HASH, TODAY)
+
+
+class Inputs(unittest.TestCase):
+    def test_injected_files_are_the_code_only_update(self):
+        names = dp.inject_list()
+        self.assertIn('opt/wizard/bin/wizard-update-to', names)
+        self.assertIn('opt/wizard/bin/wizard-apps', names)
+        self.assertNotIn('opt/wizard/bin/wizard-provision', names)
+
+    def test_the_base_hash_ignores_code_only_files_and_sees_the_rest(self):
+        self.assertRegex(HASH, r'^[0-9a-f]{64}$')
+        out = subprocess.run([sys.executable, str(GUEST / 'disk-plan.py'), 'base-hash'], capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), HASH)
+
+    def test_the_build_writes_the_record_the_next_plan_reads(self):
+        build = (GUEST / 'build-image.sh').read_text()
+        self.assertIn('"baseInputs": e["BASE_INPUTS"]', build)
+        self.assertIn('disk-plan.py" fetch "$FROM_FEED" | xz -T0 -dc', build)
+        self.assertIn('feed["build"] = manifest["build"]', (GUEST / 'split-release.sh').read_text())
+        wf = (ROOT / '.github/workflows/os-image.yml').read_text()
+        self.assertIn('options: [auto, full, incremental]', wf)
+        self.assertIn('bash next/guest/build-image.sh incremental', wf)
+        # The boot test and the release check stay on every path.
+        self.assertIn('bash next/guest/os-boot-test.sh', wf)
+        self.assertIn("Refuse a disk that is not today's WizardOS", wf)
+
+    def test_the_update_script_restores_wizard_provision_and_strips_identity(self):
+        s = (GUEST / 'provision-update.sh').read_text()
+        self.assertIn('/opt/wizard/bin/wizard-update-to "$TARGET_RELEASE"', s)
+        self.assertIn('wizard-apps factory', s)
+        self.assertIn('restore_provision ||', s)
+        self.assertIn('truncate -s 0 /etc/machine-id', s)
+        self.assertIn('rm -f /var/lib/tailscale/tailscaled.state', s)
+        self.assertIn('echo PROVISION_OK', s)
+
+
+if __name__ == '__main__':
+    unittest.main()
