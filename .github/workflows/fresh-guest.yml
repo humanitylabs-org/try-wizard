@@ -8,6 +8,11 @@ on:
       scenario:
         description: 'Scenario (next/guest/fresh-guest-scenarios/<name>.sh)'
         default: diagnose
+      disk:
+        description: 'Disk feed: os (what new Macs get) or os-dryrun (the last dry-run disk build)'
+        type: choice
+        options: [os, os-dryrun]
+        default: os
 permissions:
   contents: read
 concurrency:
@@ -25,11 +30,14 @@ jobs:
       - name: Boot a fresh guest and run the scenario
         env:
           SCENARIO: ${{ inputs.scenario }}
+          DISK: ${{ inputs.disk }}
         run: |
           set -euo pipefail
           S=${SCENARIO:-diagnose}
           [[ "$S" =~ ^[a-z0-9-]+$ ]] || { echo "::error::scenario name"; exit 1; }
           W="$RUNNER_TEMP/fresh-guest"; rm -rf "$W"; echo "W=$W" >> "$GITHUB_ENV"
+          [[ "${DISK:-os}" =~ ^(os|os-dryrun)$ ]] || { echo "::error::disk feed"; exit 1; }
+          export FG_FEED="https://downloads.aiwizards.com/${DISK:-os}/latest.json"
           bash next/guest/fresh-guest.sh "next/guest/fresh-guest-scenarios/$S.sh" "$W"
       - name: Keep the evidence
         if: always() && env.W != ''
