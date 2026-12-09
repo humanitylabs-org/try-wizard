@@ -321,7 +321,8 @@ class MessengerInstallsTheReleaseOnTheDisk(unittest.TestCase):
     def test_the_exact_install_is_the_stores_standard_selection(self):
         seen = []
         sel = types.SimpleNamespace(execute=lambda c, app_id, s: seen.append((app_id, s)))
-        with patch.dict(sys.modules, {'wam.store_selection': sel}), patch.object(wam, 'store_selection', sel, create=True):
+        with patch.dict(sys.modules, {'wam': wam, 'wam.store_selection': sel}), \
+                patch.object(wam, 'store_selection', sel, create=True):
             apps.install_exact('C', CACHED[2])
         self.assertEqual(seen, [('messenger', {
             'source': 'standard', 'repo': 'humanitylabs-org/wizard-messenger', 'commit': C3, 'operation': 'install',
