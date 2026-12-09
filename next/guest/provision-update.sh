@@ -65,10 +65,17 @@ for _ in $(seq 1 60); do curl -fsS -o /dev/null --max-time 5 https://github.com 
 systemctl daemon-reload
 systemctl is-active -q wizard-net-mss.service || systemctl restart wizard-net-mss.service || true
 systemctl is-active -q wizard-net-mss.service || fail "wizard-net-mss (the MSS clamp) is not running"
-# Units whose files the code-only update just replaced: enabled ones are enabled again (their [Install] may differ).
+# Units whose files the code-only update just replaced are switched on like the full build and code-update.py do: every
+# one with an [Install] section is enabled (again: its [Install] may differ), also one the previous disk didn't have
+# yet. The hourly trim drop-in also needs fstrim.timer unmasked and enabled (try-wizard#377). Otherwise a new Mac would
+# skip its own update on this disk while the unit stayed off (try-wizard#390; guest-code.py checks it on the disk).
 while read -r u; do
-  [ -n "$u" ] && systemctl is-enabled -q "$u" 2>/dev/null && systemctl reenable "$u" >/dev/null 2>&1 || true
+  [ -n "$u" ] && grep -q '^\[Install\]' "/etc/systemd/system/$u" 2>/dev/null || continue
+  systemctl reenable "$u" >/dev/null 2>&1 || fail "could not enable $u"
 done < <(sed -n 's#^etc/systemd/system/\([^/]*\.\(service\|path\|timer\)\)$#\1#p' "$B/inject.txt" 2>/dev/null)
+if grep -qx 'etc/systemd/system/fstrim.timer.d/50-wizard-hourly.conf' "$B/inject.txt" 2>/dev/null; then
+  { systemctl unmask fstrim.timer && systemctl enable fstrim.timer; } >/dev/null 2>&1 || echo "fstrim.timer could not be turned on"
+fi
 stamp network
 # The App Manager must answer before it can update (docker and its user units start at boot).
 for _ in $(seq 1 90); do wam updates >/tmp/st.json 2>/dev/null && python3 -c 'import json;json.load(open("/tmp/st.json"))' 2>/dev/null && break; sleep 5; done
