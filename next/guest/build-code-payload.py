@@ -80,6 +80,9 @@ CODE = (
     'etc/systemd/system/wizard-agent-runtime.service.d',
     # Freed space goes back to the Mac's disk.img (try-wizard#377): hourly fstrim, unmasked and enabled on install.
     'etc/systemd/system/fstrim.timer.d/50-wizard-hourly.conf',
+    # The Importer's "On this Mac" door (wizard-importer): Hermes and Claude Code on the Mac, bring-* commands only.
+    'opt/wizard/bin/wizard-mac-bridge',
+    'etc/systemd/system/wizard-mac-bridge.service',
 )
 # Files only a Mac app's own guest update installs, never the guest image (build-image.sh copies overlay/ whole, and an
 # older Mac app may boot a newer image). host-capabilities.json says what this Mac app does for the guest: its own

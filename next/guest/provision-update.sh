@@ -76,6 +76,8 @@ done < <(sed -n 's#^etc/systemd/system/\([^/]*\.\(service\|path\|timer\)\)$#\1#p
 if grep -qx 'etc/systemd/system/fstrim.timer.d/50-wizard-hourly.conf' "$B/inject.txt" 2>/dev/null; then
   { systemctl unmask fstrim.timer && systemctl enable fstrim.timer; } >/dev/null 2>&1 || echo "fstrim.timer could not be turned on"
 fi
+# Units the code-only update brings new: the Importer's door to the Mac (wizard-mac-bridge) is on in every disk.
+[ -f /etc/systemd/system/wizard-mac-bridge.service ] && { systemctl enable wizard-mac-bridge.service >/dev/null 2>&1 || true; }
 stamp network
 # The App Manager must answer before it can update (docker and its user units start at boot).
 for _ in $(seq 1 90); do wam updates >/tmp/st.json 2>/dev/null && python3 -c 'import json;json.load(open("/tmp/st.json"))' 2>/dev/null && break; sleep 5; done

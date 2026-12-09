@@ -55,6 +55,9 @@ STORE_APPS = 'home/wizard/runtipi/repos/wizardapps/apps'
 # only grew. The drop-in makes it hourly; the update unmasks, enables and starts the timer. Best effort: a guest that
 # cannot is no worse than before, never a reason to roll the whole update back.
 TRIM = 'etc/systemd/system/fstrim.timer.d/50-wizard-hourly.conf'
+# The Importer's door to the Mac ("On this Mac"): enabled and started on install. Best effort, like trim: without it
+# the Importer only hides its On this Mac section.
+MAC_BRIDGE = 'etc/systemd/system/wizard-mac-bridge.service'
 
 
 def _sha(path):
@@ -216,6 +219,14 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
             trim_on = True
         except (subprocess.CalledProcessError, OSError) as exc:
             print('Hourly disk trim (fstrim.timer) could not be turned on; the update goes on without it: %s' % exc)
+    bridge_on = False
+    if MAC_BRIDGE in targets:
+        try:
+            run(['systemctl', 'enable', 'wizard-mac-bridge.service'], check=True, stdout=subprocess.DEVNULL)
+            run(['systemctl', 'restart', 'wizard-mac-bridge.service'], check=True)
+            bridge_on = True
+        except (subprocess.CalledProcessError, OSError) as exc:
+            print('The Importer\'s Mac door (wizard-mac-bridge) did not start; the update goes on without it: %s' % exc)
     if STORE_ACCESS in targets and (root / STORE_APPS).is_dir() and not (root / STORE_APPS).is_symlink():
         run(['chgrp', 'wizard', str(root / STORE_APPS)], check=True)
         run(['chmod', 'g+w', str(root / STORE_APPS)], check=True)
@@ -254,7 +265,7 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
     report = {'patch': PATCH, 'kind': 'code-only', 'at': int(time.time()), 'source_pins': bom.get('sources', {}),
               'runtime_bom_sha256': _sha(payload / 'runtime-bom.json'), 'installed': targets,
               'restarted': (['wizard-net-mss'] if NET_MSS in targets else []) + (['wizard-zram'] if zram_started else []) + (['systemd-resolved'] if DNS in targets else [])
-              + ['wizard-local-proxy', 'wizard-setup'] + (['fstrim.timer'] if trim_on else []), 'service_image': service_image,
+              + ['wizard-local-proxy', 'wizard-setup'] + (['fstrim.timer'] if trim_on else []) + (['wizard-mac-bridge'] if bridge_on else []), 'service_image': service_image,
               'protected_files_byte_unchanged': before == after, 'protected_before_sha256': before,
               'protected_after_sha256': after, 'env': env_report, 'auth': auth_report,
               'permanent_identity_credentials_preserved': auth_report['stable_identity_credentials_preserved']}
