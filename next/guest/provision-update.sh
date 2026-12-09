@@ -144,9 +144,6 @@ rm -f /var/lib/tailscale/tailscaled.state /var/lib/tailscale/*.state
 rm -f /home/wizard/.wizard-os/private-access.json
 truncate -s 0 /etc/machine-id; rm -f /var/lib/dbus/machine-id
 rm -f /etc/ssh/ssh_host_* 2>/dev/null || true
-# This boot's first-boot step copied the agent's key into the Hermes data (a full build provisions before Hermes
-# exists, so its disks have none there); each Mac's first boot puts its own back.
-rm -rf /home/wizard/runtipi/app-data/wizardapps/hermes-agent/data/.ssh-vm
 rm -f /etc/systemd/resolved.conf.d/90-wizard-provision.conf
 rm -f /home/wizard/.bash_history /root/.bash_history
 apt-get clean; rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
