@@ -167,33 +167,67 @@ final class NoticeBarView: NSView {
     /// this app carries (Contents/Resources/GuestUpdate). Before that disk's first boot, apply the bundled code-only
     /// guest update once, the same way an app update does, so a new Mac gets the same setup page as a Mac that updated.
     static var freshInstallMarker: URL { WizardUpdate.dir.appendingPathComponent("fresh-install.json") }
-    /// Called once the OS installer has put a new disk in place.
-    static func markFreshInstall() {
+    /// Called once the OS installer has put a new disk in place. `unpackedDisk`: the identity of the disk the install
+    /// unpacked when that disk is the one in place (OSInstaller.unpackedDisk); the marker keeps it as `manifestDisk`, so
+    /// os/manifest.json may speak for this disk only then (try-wizard#390; a reinstall that kept the old disk still moves
+    /// in the new manifest).
+    static func markFreshInstall(unpackedDisk: String? = nil) {
         guard let identity = WizardDiskIdentity.read(WizardShared.osDir.appendingPathComponent("disk.img")) else { return }
         try? FileManager.default.createDirectory(at: WizardUpdate.dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? WizardUpdate.write(["diskIdentity": identity, "state": "pending"], freshInstallMarker)
+        try? WizardUpdate.write(WizardFreshGuestCode.freshMarker(diskInPlace: identity, unpackedDisk: unpackedDisk), freshInstallMarker)
     }
-    /// True while the bundled guest update runs (the window waits; onGuestFinished calls begin() again).
+    static var bundledGuestBOM: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/GuestUpdate/runtime-bom.json") }
+    /// try-wizard#390: whether the disk that boots already carries the guest code this app bundles. Only for a disk
+    /// this install unpacked (the marker's `manifestDisk` is the disk in place): then os/manifest.json is that disk's
+    /// own. nil: apply the bundled update as before.
+    static func diskCarriesBundledGuest(marker: [String: Any]) -> WizardFreshGuestCode.Verdict? {
+        WizardFreshGuestCode.verdict(bom: WizardUpdate.json(bundledGuestBOM),
+                                     manifest: WizardUpdate.json(WizardShared.osDir.appendingPathComponent("manifest.json")),
+                                     marker: marker, diskInPlace: WizardDiskIdentity.read(WizardShared.osDir.appendingPathComponent("disk.img")))
+    }
+    /// Before the download, for the bar's budget only: whether the feed's disk carries this app's guest code.
+    static func feedPredictsSkip(_ feed: [String: Any]) -> Bool {
+        WizardFreshGuestCode.verdict(bom: WizardUpdate.json(bundledGuestBOM), disk: feed) != nil
+    }
+    /// What the fresh-install guest update did; the window drives the bar and the install log from this one answer.
+    enum FreshGuestOutcome: Equatable {
+        case activating                              // it runs now (the window waits; onGuestFinished calls begin() again)
+        case skipped(WizardFreshGuestCode.Verdict)   // the disk that boots already carries this code (try-wizard#390)
+        case notRun                                  // nothing to apply, not this disk, or it couldn't start
+    }
     /// Runs only for the disk the installer just wrote, only once (a failed try restores that stopped disk and
     /// WizardOS starts as downloaded), and only while no Host runs.
-    func admitFreshGuestUpdate() -> Bool {
-        guard Store.active?.kind == .thisMac, WizardShared.osInstalled else { return false }
-        if activatingGuest { return true }
+    @discardableResult
+    func admitFreshGuestUpdate() -> FreshGuestOutcome {
+        guard Store.active?.kind == .thisMac, WizardShared.osInstalled else { return .notRun }
+        if activatingGuest { return .activating }
         var marker = WizardUpdate.json(Self.freshInstallMarker)
-        guard marker["state"] as? String == "pending", marker["diskIdentity"] as? String == WizardShared.diskIdentity else { return false }
-        guard !HostControl.isRunning, !HostControl.hasForeignRunner, !isRecording(), !qaBusy, !preparing else { return false }
+        guard marker["state"] as? String == "pending", marker["diskIdentity"] as? String == WizardShared.diskIdentity else { return .notRun }
+        guard !HostControl.isRunning, !HostControl.hasForeignRunner, !isRecording(), !qaBusy, !preparing else { return .notRun }
         marker["state"] = "attempted"
-        guard (try? WizardUpdate.write(marker, Self.freshInstallMarker)) != nil else { return false }
+        guard (try? WizardUpdate.write(marker, Self.freshInstallMarker)) != nil else { return .notRun }
         let ownership = WizardDiskOwnership()
         do {
             try ownership.acquire()
             let release = try WizardRelease.read(Bundle.main.bundleURL)
             guard release.guestPatch == "mac-stack-v1",
-                  FileManager.default.fileExists(atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/GuestUpdate/runtime-bom.json").path) else {
-                ownership.release(); return false   // this build carries no guest update: start the disk as downloaded
+                  FileManager.default.fileExists(atPath: Self.bundledGuestBOM.path) else {
+                ownership.release(); return .notRun   // this build carries no guest update: start the disk as downloaded
             }
             try release.validate(Bundle.main.bundleURL)
             try FileManager.default.createDirectory(at: WizardUpdate.dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            // try-wizard#390: the disk was built from this code (or newer): no snapshot, no maintenance boot, no wait.
+            // The receipt names this release and disk, so the hand-install check (admitBundledGuestUpdate) is satisfied.
+            if let verdict = Self.diskCarriesBundledGuest(marker: marker) {
+                try WizardUpdate.write(["kind": "code-only", "releaseID": release.releaseID, "diskIdentity": WizardShared.diskIdentity,
+                                        "skipped": "disk-\(verdict.rawValue)", "at": Date().timeIntervalSince1970],
+                                       WizardUpdate.dir.appendingPathComponent("guest-receipt.json"))
+                marker["state"] = "skipped"; marker["reason"] = "disk-\(verdict.rawValue)"
+                try? WizardUpdate.write(marker, Self.freshInstallMarker)
+                ownership.release()
+                NSLog("Wizard: fresh install: the disk already carries this app's guest code (%@); bundled guest update skipped", verdict.rawValue)
+                return .skipped(verdict)
+            }
             leaseFD = open(WizardUpdate.dir.appendingPathComponent("lease").path, O_CREAT | O_RDWR, 0o600)
             guard leaseFD >= 0, flock(leaseFD, LOCK_EX | LOCK_NB) == 0 else { throw WizardUpdate.error("Another update owns this disk") }
             guard !HostControl.isRunning, !HostControl.hasForeignRunner else { throw WizardUpdate.error("A Wizard Host started; setup goes on without the bundled update") }
@@ -207,7 +241,7 @@ final class NoticeBarView: NSView {
             ownership.release()
             WizardGuestActivation.shared.onProgress = { [weak self] raw in
                 let text = WizardGuestUpdateNotice.progress(raw)   // try-wizard#228: say what a rollback does
-                self?.show("guest-activating", text)
+                self?.show("guest-activating", text, quiet: true)   // the setup page's one bar covers it
                 self?.onActivationStatus(text == WizardGuestUpdateNotice.rollingBack ? text : "Adding the latest \(WizardOSName.text) setup to this Mac…", false)
             }
             WizardGuestActivation.shared.onDone = { [weak self] error in
@@ -221,15 +255,16 @@ final class NoticeBarView: NSView {
                 // A failed try put the downloaded disk back: carry on with it rather than stop the first start.
                 // try-wizard#228: why it didn't go in, in owner words; offerBundledGuest then adds Finish updating.
                 if let error { NSLog("Wizard: fresh-install guest update did not go in: %@", error) }
-                self.show(error == nil ? "installed" : "failed", error.map { WizardGuestUpdateNotice.freshInstallFailed($0, osName: WizardOSName.text) } ?? "\(WizardOSName.text) is set up with the latest local software")
+                // Success needs no banner on a first setup; a failure still says why (Finish updating follows).
+                self.show(error == nil ? "installed" : "failed", error.map { WizardGuestUpdateNotice.freshInstallFailed($0, osName: WizardOSName.text) } ?? "Wizard is up to date", quiet: error == nil)
                 self.onGuestFinished()
             }
             WizardGuestActivation.shared.activate()
-            return true
+            return .activating
         } catch {
             ownership.release(); activatingGuest = false; releaseLease()
             NSLog("Wizard: fresh-install guest update skipped: %@", error.localizedDescription)
-            return false
+            return .notRun
         }
     }
     @objc func checkForUpdates(_ sender: Any? = nil) {
@@ -238,7 +273,40 @@ final class NoticeBarView: NSView {
         if updater.canCheckForUpdates { updater.checkForUpdates() }
     }
     // Later also stops a waiting update from asking again (waitThenRetry): the owner presses Update and restart anew.
-    @objc private func hideNotice() { view.isHidden = true; height.constant = 0; waitToken = UUID(); waitingSince = nil }
+    @objc private func hideNotice() { noticeOn = false; applyNotice(); publishStatus(); waitToken = UUID(); waitingSince = nil }
+
+    // MARK: The notice as a page notification (Jan, 7 Dec 2026)
+    // The trusted Wizard page shows this notice as a macOS-style notification (wizard-ux core/notify.js) once it says
+    // so with `updates.notices`; the native bar then stays hidden. Every page load starts without that claim
+    // (`pageLoadStarted`), so the setup page, an error page or an older shell still get the bar.
+    private(set) var noticeOn = false
+    var pageNotices = false { didSet { if pageNotices != oldValue { applyNotice() } } }
+    private func applyNotice() {
+        let shown = noticeOn && !pageNotices
+        view.isHidden = !shown; height?.constant = shown ? 94 : 0
+    }
+    func pageLoadStarted() { pageNotices = false }
+    /// What the bar would show now, for the page; nil when the bar has nothing to say.
+    var notice: [String: Any]? {
+        guard noticeOn else { return nil }
+        return ["text": message, "state": phase,
+                "button": action.isHidden ? NSNull() : action.title as Any, "buttonEnabled": action.isEnabled && !action.isHidden,
+                "later": !later.isHidden, "laterEnabled": later.isEnabled]
+    }
+    /// The notification's own button: exactly the bar's, with all its guards.
+    func actionFromPage() -> [String: Any] {
+        guard noticeOn, !action.isHidden, action.isEnabled else { return status }
+        updateAndRestart(); return status
+    }
+    func laterFromPage() -> [String: Any] {
+        guard noticeOn, !later.isHidden, later.isEnabled else { return status }
+        laterPressed(); return status
+    }
+    /// The notification's ×: Later when the bar offers it, otherwise the notice goes away until there is news.
+    func dismissFromPage() -> [String: Any] {
+        if noticeOn, !later.isHidden, later.isEnabled { laterPressed() } else if noticeOn, !preparing { hideNotice() }
+        return status
+    }
     @objc private func laterPressed() {
         hideNotice()
         guard ready != nil, let record = readyRecord, record.build == version else { return }
@@ -270,7 +338,7 @@ final class NoticeBarView: NSView {
     }
     private func laterTick() {
         guard ready != nil, !preparing, !installingOnQuit, let record = readyRecord, record.build == version,
-              WizardReadyUpdate.showAgain(record, now: WizardUpdateDeadlines.now, barHidden: view.isHidden) else { return }
+              WizardReadyUpdate.showAgain(record, now: WizardUpdateDeadlines.now, barHidden: !noticeOn) else { return }
         saveReady(WizardReadyUpdate.shown(record))
         show("ready", "Update \(version) available — ready to restart")
     }
@@ -354,7 +422,7 @@ final class NoticeBarView: NSView {
     }
     private func offerBundledGuest(_ text: String = WizardUpdater.finishText) {
         // Keep a failure the owner hasn't read yet (e.g. a fresh-install try), and add the way forward to it.
-        if phase == "failed", !view.isHidden, !message.isEmpty { show("guest-pending", "\(message) \(text).", button: "Finish updating"); return }
+        if phase == "failed", noticeOn, !message.isEmpty { show("guest-pending", "\(message) \(text).", button: "Finish updating"); return }
         show("guest-pending", text, button: "Finish updating")
     }
     /// The bar's Finish updating: never during a recording or an unfinished chat; the Host stops WizardOS only when
@@ -498,9 +566,12 @@ final class NoticeBarView: NSView {
     /// window included; the window adds no notice of its own.
     private func osUpdateTick() {}
     private var noticeToken = UUID()
-    private func show(_ state: String, _ text: String, retry: Bool = false, button: String? = nil, waiting: String? = nil) {
+    private func show(_ state: String, _ text: String, retry: Bool = false, button: String? = nil, waiting: String? = nil, quiet: Bool = false) {
         phase = state; message = text; label.stringValue = text; waitingFor = waiting
-        view.isHidden = false; height?.constant = 94
+        // quiet: the state is recorded (ui.json, status) but no banner shows. A fresh Mac's first setup has its own
+        // single progress bar on the setup page; a banner over it only added noise (Miguel, 7 Dec). A quiet state is
+        // no notice, so a page that shows notifications (try-wizard#335) gets none either.
+        noticeOn = !quiet; applyNotice()
         action.title = button ?? (retry ? "Retry" : "Update and restart")
         action.isEnabled = button != nil && !preparing || retry || ready != nil && !preparing
         // Offer the button only when it can do something (a ready update, a retry, finishing an update), not greyed
@@ -732,7 +803,7 @@ final class NoticeBarView: NSView {
             installedVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
             installedBuild: installedBuild, phase: pagePhase, latest: latest, progress: progress,
             checkedAt: updater?.lastUpdateCheckDate, waitingFor: waitingFor, manualURL: manual?.url, error: message,
-            urgent: incomingCritical)   // try-wizard#128
+            notice: notice, urgent: incomingCritical)   // try-wizard#128
     }
     private func publishStatus() {
         let current = status
@@ -754,7 +825,7 @@ final class NoticeBarView: NSView {
         manual = record
         try? FileManager.default.createDirectory(at: WizardUpdate.dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try? WizardUpdate.write(record.json, Self.manualFile)
-        if known, !asked, view.isHidden { phase = "manual"; message = WizardAppUpdateStatus.manualText(record.version); publishStatus(); return }
+        if known, !asked, !noticeOn { phase = "manual"; message = WizardAppUpdateStatus.manualText(record.version); publishStatus(); return }
         showManual()
     }
     private func loadManual() {

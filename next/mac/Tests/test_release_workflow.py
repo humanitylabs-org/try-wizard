@@ -15,6 +15,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / '.github/workflows/release.yml'
 PIN = re.compile(r'^[\w.-]+/[\w.-]+@[0-9a-f]{40}(\s+#.*)?$')
+# Sprint mode (Miguel, 7 Dec; try-wizard#351, #355): two Run workflow ticks, both off by default. Only these exact
+# escape hatches are allowed; every default run keeps hosted macos-15, the launch tests and the upgrade test.
+THALES_RUNNER = '''${{ inputs.on_thales && fromJSON('["self-hosted","macOS","ARM64","thales"]') || 'macos-15' }}'''
+SKIP_UPGRADE_CLAUSE = "(inputs.skip_upgrade_test && needs.upgrade-test.result == 'skipped')"
+SKIP_LAUNCH_CLAUSE = "(inputs.on_thales && needs.launch-test.result == 'skipped')"
+
+
+def sprint_input(name):
+    """The workflow_dispatch input block for a sprint-mode tick; it must be a boolean that defaults to false."""
+    on = WORKFLOW.read_text().split('\njobs:\n', 1)[0]
+    m = re.search(r'(?m)^      %s:\n((?:        .*\n)+)' % re.escape(name), on)
+    assert m, name + ' input missing'
+    return m.group(1)
 
 
 def jobs():
@@ -50,9 +63,20 @@ class ReleaseWorkflow(unittest.TestCase):
 
     def test_github_hosted_runners_only(self):
         text = WORKFLOW.read_text()
-        self.assertNotIn('self-hosted', text)
-        for runner in re.findall(r'runs-on:\s*(.+)', text):
-            self.assertIn(runner.strip(), ('macos-15', 'ubuntu-latest', '${{ matrix.os }}'))
+        # Sprint mode only: build and sign may move to the self-hosted Mac when on_thales is ticked (off by default,
+        # falling back to hosted macos-15). Nothing else may name a self-hosted runner.
+        block = sprint_input('on_thales')
+        self.assertIn('type: boolean', block)
+        self.assertIn('default: false', block)
+        self.assertNotIn('self-hosted', text.replace(THALES_RUNNER, '').replace(block, ''))
+        for name, body in jobs().items():
+            for runner in re.findall(r'runs-on:\s*(.+)', body):
+                if name in ('build', 'sign'):
+                    self.assertEqual(runner.strip(), THALES_RUNNER, name)
+                else:
+                    self.assertIn(runner.strip(), ('macos-15', 'ubuntu-latest', '${{ matrix.os }}'), name)
+        for name in ('upgrade-test', 'publish', 'tag'):
+            self.assertNotIn('on_thales', jobs()[name].split('steps:', 1)[0].replace(SKIP_LAUNCH_CLAUSE, ''), name)
         # The launch test's matrix (try-wizard#250) is GitHub-hosted Apple silicon images only.
         self.assertIn('os: [macos-15, xcode-27]', jobs()['launch-test'])
 
@@ -119,8 +143,13 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('needs: [build, sign, upgrade-test, launch-test]', publish)
         condition = publish.split('if: >-', 1)[1].split('runs-on:', 1)[0]
         self.assertIn("needs.upgrade-test.result == 'success'", condition)
-        # No way around it: a skipped upgrade test never lets publish run.
-        self.assertNotIn("'skipped'", condition)
+        # A skipped upgrade test lets publish run only with the sprint-mode skip_upgrade_test tick (off by default),
+        # and a skipped launch test only with on_thales; no other way around either.
+        self.assertIn(SKIP_UPGRADE_CLAUSE, condition)
+        self.assertIn(SKIP_LAUNCH_CLAUSE, condition)
+        self.assertNotIn("'skipped'", condition.replace(SKIP_UPGRADE_CLAUSE, '').replace(SKIP_LAUNCH_CLAUSE, ''))
+        self.assertIn('default: false', sprint_input('skip_upgrade_test'))
+        self.assertIn('default: false', sprint_input('on_thales'))
         self.assertIn("needs.sign.result == 'success'", condition)
         self.assertIn("needs.sign.outputs.signed == 'true'", condition)
         self.assertNotIn('always()', condition)
@@ -148,7 +177,8 @@ class ReleaseWorkflow(unittest.TestCase):
         test = jobs()['launch-test']
         # After notarize (wizard-os#680), so the DMG it opens is the one that gets published.
         self.assertIn('needs: [build, notarize]', test)
-        self.assertIn("needs.notarize.result != 'failure'", test)
+        # Skipped only by the sprint-mode on_thales tick (off by default); every default run is launch-tested.
+        self.assertIn("!cancelled() && !inputs.on_thales && needs.notarize.result != 'failure' && (needs.build.result == 'success'", test)
         # Apple silicon, and (try-wizard#250) also the newest macOS image GitHub offers: xcode-27 runs macOS 27.
         self.assertIn('runs-on: ${{ matrix.os }}', test)
         self.assertIn('os: [macos-15, xcode-27]', test)
@@ -198,8 +228,13 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("grep -q 'stuck in dyld'", selftest)
         dmg = script[script.index('run_pass() {'):script.index('held_in_dyld() {')]
         self.assertIn('USER_APP="$HOME/Applications/WizardOS.app"', script)
-        self.assertIn('OPEN_PATH=$SRC watch_launch dmg', dmg)
+        self.assertIn('OPEN_PATH=$SRC watch_launch dmg', dmg)   # 0.8.36-0.8.39 DMGs: the app installs itself
         self.assertIn('"$RUNNING_PATH" != "$USER_APP"', dmg)
+        # Since the kick-back (4 Dec): the DMG's Install WizardOS package, and nothing else, opens the app.
+        self.assertIn('PKG="$MNT/Install WizardOS.pkg"', script)
+        self.assertIn('LAUNCH_PKG=$PKG watch_launch dmg', dmg)
+        self.assertIn('/Applications/WizardOS.app exists too', dmg)
+        self.assertIn('/usr/sbin/installer -pkg "$LAUNCH_PKG" -target CurrentUserHomeDirectory', watch)
         self.assertIn('"$MNT/Applications"', dmg)   # a DMG from before #250 is skipped, not failed
         probe = (ROOT / 'next/mac/tools/launch-probe.swift').read_text()
         self.assertIn('CGWindowListCopyWindowInfo', probe)
@@ -262,10 +297,18 @@ class ReleaseWorkflow(unittest.TestCase):
         """try-wizard#129 switch-default: no repo variable or Run workflow tick turns the upgrade test off."""
         text = WORKFLOW.read_text()
         self.assertNotIn('WOS_MAC_UPGRADE_TEST', text)
-        self.assertNotIn('upgrade_test', text)
         self.assertNotIn('UPGRADE_TEST', text)
+        # The one exception is the sprint-mode skip_upgrade_test tick (Miguel, 7 Dec): off by default, so a push to
+        # main and a default Run workflow still run the upgrade test.
+        block = sprint_input('skip_upgrade_test')
+        self.assertIn('type: boolean', block)
+        self.assertIn('default: false', block)
+        skip_line = '[[ "${{ inputs.skip_upgrade_test }}" == true ]] && upgrade=no'
+        stripped = text.replace('      skip_upgrade_test:\n', '').replace(skip_line, '').replace(SKIP_UPGRADE_CLAUSE, '')
+        self.assertNotIn('upgrade_test', stripped)
         build = jobs()['build']
         self.assertIn('[[ "$mode" != check ]] && upgrade=yes', build)
+        self.assertLess(build.index('&& upgrade=yes'), build.index(skip_line))
         # Every upgrade step in build and sign runs only where something is signed (not on pull requests).
         for job in ('build', 'sign'):
             body = jobs()[job]
@@ -325,6 +368,7 @@ case "$1 $2" in
   "api repos/o/r/git/refs") echo '{}'; exit 0 ;;
   "release view") exit 1 ;;
   "release create") exit 0 ;;
+  "release edit") exit 0 ;;
 esac
 exit 3
 """
@@ -333,7 +377,7 @@ exit 3
 class TagStep(unittest.TestCase):
     """Runs the tag job's own script with a fake gh that answers like gh 2.10x does (try-wizard#182)."""
 
-    def run_step(self, tag_sha='', channel='mac-beta'):
+    def run_step(self, tag_sha='', channel='mac-beta', held='0'):
         script = re.search(r'(?ms)^        run: \|\n(.*)', jobs()['tag']).group(1)
         script = '\n'.join(line[10:] for line in script.splitlines())
         with tempfile.TemporaryDirectory(prefix='try-wizard-182-') as tmp:
@@ -344,7 +388,7 @@ class TagStep(unittest.TestCase):
             env = dict(os.environ, PATH=f'{tmp}:{os.environ["PATH"]}', GH_LOG=str(log), GH_TAG_SHA=tag_sha,
                        GITHUB_REPOSITORY='o/r', GITHUB_SHA='a' * 40, GITHUB_RUN_ID='1',
                        GITHUB_SERVER_URL='https://github.com', VERSION='1.2.3', BUILD='400', CHANNEL=channel,
-                       DOWNLOADS='https://downloads.example')
+                       DOWNLOADS='https://downloads.example', HELD=held)
             done = subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True)
             return done, (log.read_text() if log.exists() else '')
 
@@ -360,13 +404,22 @@ class TagStep(unittest.TestCase):
         self.assertNotIn('git/refs -f', log)
         self.assertIn('release create v1.2.3', log)
 
-    def test_every_release_is_a_tester_prerelease(self):
-        # wizard-os#720 (on for everyone): the GitHub release is a prerelease, never latest, with or without a channel.
+    def test_every_release_is_the_latest_release(self):
+        # One release line (8 Dec 2026): the GitHub release is a normal latest release, with or without a channel.
         for channel in ('mac-beta', ''):
             done, log = self.run_step(channel=channel)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            self.assertIn('--prerelease --latest=false', log)
+            self.assertIn('--latest', log)
+            self.assertNotIn('--prerelease', log)
+            self.assertNotIn('--latest=false', log)
             self.assertIn('/mac-beta/400/Wizard-1.2.3.dmg', log)
+
+    def test_an_open_release_blocker_keeps_it_a_prerelease(self):
+        # The release-blocker hold survives the one release line: publish skipped mac/, so no latest release.
+        done, log = self.run_step(held='2')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn('--prerelease --latest=false', log)
+        self.assertNotIn('--prerelease=false', log)
 
     def test_tag_at_another_commit_stops(self):
         done, log = self.run_step('b' * 40)
@@ -394,10 +447,27 @@ class ReleaseLanes(unittest.TestCase):
         # The app always reads the public feed, so promoted bytes update installed apps.
         self.assertIn('SPARKLE_FEED="$DOWNLOADS/mac/appcast.xml"', build)
 
-    def test_tester_build_never_writes_mac(self):
+    def test_release_writes_mac_last_with_the_same_bytes(self):
+        """One release line (8 Dec 2026): a real release also writes mac/ (the feed installed apps read), last."""
         publish = jobs()['publish']
         self.assertNotIn('"$CHANNEL" == mac ]]', publish)
-        self.assertNotRegex(publish, r'(?m)^\s+put mac/')
+        self.assertEqual(re.findall(r'(?m)^\s+put (mac/\S+) ', publish), ['mac/index.html', 'mac/appcast.xml'])
+        self.assertIn("put mac/index.html stage/index.html 'text/html; charset=utf-8' no-cache no", publish)
+        self.assertIn('put mac/appcast.xml signed/appcast.xml application/xml no-cache no', publish)
+        public = publish.rsplit('if [[ "$MODE" == release && "${HELD:-0}" == 0 ]]; then', 1)[1]
+        self.assertIn('put mac/appcast.xml', public, 'only a real release, never a dry run or held build, writes mac/')
+        # The release-blocker hold runs first and fails closed.
+        self.assertIn('label:release-blocker state:open is:issue', publish)
+        self.assertIn('could not read release-blocker issues', publish)
+        self.assertLess(publish.index('id: hold'), publish.index('Upload versioned files'))
+        self.assertIn('held: ${{ steps.hold.outputs.held }}', publish)
+        self.assertLess(publish.index('put "$CHANNEL/appcast.xml"'), publish.index('put mac/index.html'))
+        self.assertLess(publish.index('put mac/index.html'), publish.index('put mac/appcast.xml'))
+        self.assertTrue(publish.rstrip().endswith('fi'))
+        self.assertLess(publish.index('did not read back byte for byte'), publish.index('put mac/index.html'))
+
+    def test_tester_build_keeps_its_own_files(self):
+        publish = jobs()['publish']
         tester = publish.split('if [[ "$MODE" == release ]]; then\n            # A tester build', 1)[1].split('\n          fi\n', 1)[0]
         keys = re.findall(r'(?m)^\s+put (\S+) ', tester)
         self.assertEqual(len(keys), 3)
@@ -409,9 +479,15 @@ class ReleaseLanes(unittest.TestCase):
         self.assertLess(publish.index('put "$CHANNEL/$BUILD/appcast.xml"'), publish.index('put "$CHANNEL/appcast.xml"'))
         self.assertIn("tester appcast's", publish)
 
-    def test_tester_release_is_a_prerelease(self):
+    def test_release_is_the_latest_release(self):
         tag = jobs()['tag']
-        self.assertIn('--notes "$notes" --prerelease --latest=false', tag)
+        self.assertIn('--notes "$notes" --latest', tag)
+        self.assertIn('--prerelease=false --latest', tag)
+        self.assertIn('HELD: ${{ needs.publish.outputs.held }}', tag)
+        # --latest=false only on the release-blocker path.
+        self.assertEqual(tag.count('--latest=false'), 1)
+        held = tag.split('if [[ "${HELD:-0}" != 0 ]]; then', 1)[1].split('elif', 1)[0]
+        self.assertIn('--prerelease --latest=false', held)
 
     def test_no_human_approval_file(self):
         # Miguel, 21 Nov 2026: no human approval step for releases; the train promotes.
@@ -450,7 +526,10 @@ class ReleaseLanes(unittest.TestCase):
 
     def test_promote_workflow(self):
         text = PROMOTE.read_text()
-        self.assertIn("    - cron: '47 */6 * * *'\n", text)
+        # One release line (8 Dec 2026): release.yml writes mac/ itself; the train is manual repair only.
+        self.assertNotIn('schedule:', text)
+        self.assertNotIn('cron:', text)
+        self.assertIn('workflow_dispatch:', text)
         self.assertNotIn('push:', text)
         self.assertIn('release-train-pick.py', text)
         self.assertIn('label:release-blocker state:open', text)
@@ -647,7 +726,7 @@ class EarlyPromotion(unittest.TestCase):
         promote = js['promote']
         self.assertIn('Promoted early by @$GITHUB_ACTOR (skipped the 72h soak)', promote)
         self.assertLess(promote.index('put mac/appcast.xml'), promote.index('Promoted early by'))
-        self.assertIn('Make a Mac tester build public now', (ROOT / 'next/mac/DOWNLOADS.md').read_text())
+        self.assertIn('**Actions › Mac promote › Run workflow** with a build number', (ROOT / 'next/mac/DOWNLOADS.md').read_text())
 
 
 class StageRelease(unittest.TestCase):
@@ -795,8 +874,9 @@ class StageRelease(unittest.TestCase):
         self.assertIn('WizardOS 0.8.0', page)
         self.assertIn('build 310', page)
         self.assertIn('ab' * 32, page)
-        # try-wizard#250: the page says how the DMG installs (double-click in its window, ~/Applications).
-        self.assertIn('double-click WizardOS in its window', page)
+        # try-wizard#250: the page says how the DMG installs (Install WizardOS in its window, ~/Applications).
+        self.assertIn('double-click Install WizardOS in its window', page)
+        self.assertIn('no admin', page)
         self.assertIn('Applications folder in your home folder', page)
 
 

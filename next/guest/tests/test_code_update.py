@@ -68,12 +68,12 @@ class CodeOnlyPayload(unittest.TestCase):
         self.payload = self.tmpdir / 'payload'
         self.bom = builder.build(self.payload, 'f' * 40)
 
-    def test_carries_the_setup_page_and_the_window_door_only(self):
+    def test_carries_the_setup_launcher_and_the_window_door_only(self):
         files = set(self.bom['files'])
         self.assertEqual(self.bom['kind'], 'code-only')
         for need in ('source/next/guest/upgrade-mvp-stack.py', 'source/next/guest/code-update.py',
                      'source/next/guest/stack-preservation.py',
-                     'overlay/opt/wizard/setup/server.py', 'overlay/opt/wizard/setup/static/index.html',
+                     'overlay/opt/wizard/bin/wizard-setup-start',
                      'overlay/opt/wizard/local-proxy.conf', 'overlay/opt/wizard/local-proxy-owner.inc',
                      'overlay/opt/wizard/bin/wizard-local-routes', 'overlay/opt/wizard/bin/wizard-shell-port',
                      'overlay/etc/systemd/system/wizard-local-proxy.service',
@@ -83,6 +83,8 @@ class CodeOnlyPayload(unittest.TestCase):
                      'overlay/etc/systemd/system/wizard-agent-runtime.service.d/50-wizard-store-access.conf',
                      'overlay/opt/wizard/host-capabilities.json'):
             self.assertIn(need, files)
+        # The setup page itself is WizardOS's (wizard-setup, `wam setup-page`): never in a Mac app update.
+        self.assertFalse([p for p in files if p.startswith('overlay/opt/wizard/setup/')])
         for path in files:
             self.assertNotIn('/tests/', path)
             self.assertNotIn('/testing/', path)
@@ -207,6 +209,37 @@ class CodeOnlyInstall(unittest.TestCase):
         self.assertNotIn('managed_runtime_image', receipt)
         exec(host_check(), {'d': receipt})
 
+    def test_installs_on_todays_wizardos_where_the_shell_is_the_wizard_ux_app(self):
+        # try-wizard#295: the 0.6.0 Mac disk (os.sh, today's WizardOS) has no wizard-shell Service; its shell is the
+        # wizard-ux app. The update installed fine and then failed its receipt, so every fresh 0.6.0 Mac rolled back.
+        class TodayStack(Stub):
+            def check_output(self, args, **kw):
+                if args[:2] == ['docker', 'ps']:
+                    self.calls.append(list(args))
+                    return 'beef01\n' if args[-1].endswith('=wizard-ux') else '\n'
+                if args[:2] == ['docker', 'inspect']:
+                    self.calls.append(list(args))
+                    return 'sha256:' + 'b' * 64 + '\n' if args[2] == 'beef01' else 'unknown\n'
+                return super().check_output(args, **kw)
+        stub = TodayStack()
+        self.assertEqual(installer.apply(self.payload, root=self.root, run=stub.run, check_output=stub.check_output), 0)
+        receipt = self.receipt()
+        self.assertEqual(receipt['service_image'], 'sha256:' + 'b' * 64)
+        exec(host_check(), {'d': receipt})
+        # The October disk's wizard-shell Service is still asked first.
+        ps = [c[-1] for c in stub.calls if c[:2] == ['docker', 'ps']]
+        self.assertEqual(ps, ['label=com.docker.compose.service=wizard-shell', 'label=com.docker.compose.service=wizard-ux'])
+
+    def test_no_shell_container_at_all_still_gives_no_receipt(self):
+        class NoShell(Stub):
+            def check_output(self, args, **kw):
+                if args[:2] == ['docker', 'ps']:
+                    return ''
+                return super().check_output(args, **kw)
+        with self.assertRaisesRegex(SystemExit, 'Ambiguous WizardOS Service container'):
+            installer.apply(self.payload, root=self.root, run=Stub().run, check_output=NoShell().check_output)
+        self.assertFalse((self.root / 'var/lib/wizard/patches/mac-stack-v1/applied.json').exists())
+
     def test_programs_stay_executable_whatever_mode_the_payload_carries(self):
         # try-wizard#208: wizard-ux-bridge is 0644 in git before this fix and the installer copied that mode, so the
         # Mac window's bridge couldn't start after the restart that ends the update ("Connection reset by peer").
@@ -254,7 +287,75 @@ class CodeOnlyInstall(unittest.TestCase):
         # Reloading replaces the table instead of adding a second copy of each rule.
         self.assertIn('delete table inet wizard_mss', text)
         image = (GUEST / 'build-image.sh').read_text()
-        self.assertRegex(image, r'wizard-voice wizard-net-mss; do')
+        self.assertRegex(image, r'wizard-voice wizard-net-mss[ a-z-]*; do')
+
+    def test_installs_enables_and_starts_zram_without_restarting_it(self):
+        # A 4 GiB Mac guest with its usual apps idles at ~300 MB free, below the Agent Service's 512 MB floor for
+        # starting a chat turn: chats sat queued with no reply. zram swap gives the room right after this update.
+        stub = Stub()
+        installer.apply(self.payload, root=self.root, run=stub.run, check_output=stub.check_output)
+        unit = self.root / installer.ZRAM
+        self.assertEqual(stat.S_IMODE(unit.stat().st_mode), 0o644)
+        self.assertIn('ExecStart=/opt/wizard/bin/wizard-zram start', unit.read_text())
+        script = self.root / 'opt/wizard/bin/wizard-zram'
+        self.assertTrue(script.stat().st_mode & 0o111)
+        calls = [' '.join(c) for c in stub.calls]
+        self.assertLess(calls.index('systemctl daemon-reload'), calls.index('systemctl enable wizard-zram.service'))
+        self.assertLess(calls.index('systemctl enable wizard-zram.service'), calls.index('systemctl start wizard-zram.service'))
+        # Never restarted: that would first swap everything already compressed back into a VM short of memory.
+        self.assertNotIn('systemctl restart wizard-zram.service', calls)
+        self.assertIn('wizard-zram', self.receipt()['restarted'])
+
+    def test_a_guest_that_cannot_start_zram_still_gets_the_update(self):
+        # Swap is extra room, never a reason to roll the whole update back (a kernel without a zram device).
+        stub = Stub(fail='start wizard-zram.service')
+        self.assertEqual(installer.apply(self.payload, root=self.root, run=stub.run, check_output=stub.check_output), 0)
+        receipt = self.receipt()
+        self.assertNotIn('wizard-zram', receipt['restarted'])
+        self.assertIn('wizard-setup', receipt['restarted'])
+        self.assertIn('systemctl enable wizard-zram.service', [' '.join(c) for c in stub.calls])
+
+    def test_turns_the_hourly_disk_trim_on_for_a_mac_whose_disk_masked_it(self):
+        # try-wizard#377: disks built before it mask fstrim.timer, so space freed in the guest never went back to the
+        # Mac's disk.img. The update brings the hourly drop-in and unmasks, enables and starts the timer.
+        stub = Stub()
+        self.assertEqual(installer.apply(self.payload, root=self.root, run=stub.run, check_output=stub.check_output), 0)
+        drop_in = self.root / installer.TRIM
+        self.assertEqual(stat.S_IMODE(drop_in.stat().st_mode), 0o644)
+        self.assertIn('OnCalendar=hourly', drop_in.read_text())
+        calls = [' '.join(c) for c in stub.calls]
+        order = ['systemctl daemon-reload', 'systemctl unmask fstrim.timer', 'systemctl enable fstrim.timer',
+                 'systemctl start fstrim.timer']
+        self.assertEqual([calls.index(c) for c in order], sorted(calls.index(c) for c in order))
+        self.assertIn('fstrim.timer', self.receipt()['restarted'])
+
+    def test_a_guest_that_cannot_turn_the_trim_on_still_gets_the_update(self):
+        stub = Stub(fail='unmask fstrim.timer')
+        self.assertEqual(installer.apply(self.payload, root=self.root, run=stub.run, check_output=stub.check_output), 0)
+        receipt = self.receipt()
+        self.assertNotIn('fstrim.timer', receipt['restarted'])
+        self.assertIn('wizard-setup', receipt['restarted'])
+
+    def test_only_the_wizard_trim_drop_in_may_go_to_fstrim(self):
+        payload = self.payload
+        bom = json.loads((payload / 'runtime-bom.json').read_text())
+        self.assertIn('overlay/' + installer.TRIM, bom['files'])
+        other = payload / 'overlay/etc/systemd/system/fstrim.service'
+        other.write_text('[Service]\nExecStart=/bin/sh\n')
+        bom['files']['overlay/etc/systemd/system/fstrim.service'] = builder.sha(other)
+        (payload / 'runtime-bom.json').write_text(json.dumps(bom))
+        with self.assertRaisesRegex(SystemExit, 'may not write'):
+            installer.verify(payload)
+
+    def test_zram_is_in_ram_only_sized_to_the_vm_and_enabled_in_the_image(self):
+        text = (GUEST / 'overlay/opt/wizard/bin/wizard-zram').read_text()
+        subprocess.run(['sh', '-n', str(GUEST / 'overlay/opt/wizard/bin/wizard-zram')], check=True)
+        self.assertIn('swapon -p 100 "$DEV"', text)
+        self.assertIn("/^MemTotal:/", text)       # sized to this VM's RAM, not a fixed number
+        self.assertNotIn('swapfile', text.lower().replace('no disk swap', ''))
+        self.assertIn('if grep -q "^$DEV " /proc/swaps; then exit 0; fi', text)  # starting twice is a no-op
+        self.assertIn('wizard-zram start', (GUEST / 'overlay/etc/systemd/system/wizard-zram.service').read_text())
+        self.assertRegex((GUEST / 'build-image.sh').read_text(), r'wizard-net-mss wizard-zram; do')
 
     def test_overlay_programs_are_executable_in_git(self):
         # The full image build sets these itself (build-image.sh); keep the sources the same so nothing depends on it.

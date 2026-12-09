@@ -35,7 +35,7 @@ cid=guest('docker ps -q --filter label=com.docker.compose.service=transcriber-en
 assert len(cid)==12 and all(c in '0123456789abcdef' for c in cid)
 try:
     guest(f'docker pause {cid}; systemctl restart wizard-voice')
-    s=wait(lambda s:'Preparing local voice' in s['localVoice']['summary'] and s['localVoice']['retryEnabled'])
+    s=wait(lambda s:s['localVoice']['visible'] and not s['localVoice']['retryVisible'] and s['localVoice']['height']==22)
     print('PASS native-preparing-not-ready',s['localVoice'])
     command('voice-retry')
     # Readback systemd is the authority, not the accepted HTTP status.

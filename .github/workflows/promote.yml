@@ -23,9 +23,9 @@ name: Mac promote
 # "Run workflow" on main promotes right away when a build is due, or repeats a promotion that stopped half way.
 # Early promotion (try-wizard#232): Run workflow with "build" set promotes exactly that tester build now, skipping only
 # the 72h soak. Only a repository admin may do it (bots with write are refused); everything else above still holds.
+# One release line (Miguel, 8 Dec 2026): release.yml now writes mac/ itself for every release, so this train no longer
+# runs on a schedule. Kept as a manual repair (Run workflow with a build) for a tester prerelease that never reached mac/.
 on:
-  schedule:
-    - cron: '47 */6 * * *'
   workflow_dispatch:
     inputs:
       build:

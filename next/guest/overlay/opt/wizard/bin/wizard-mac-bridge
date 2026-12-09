@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""The Importer's door to the Mac: Hermes and Claude Code on this Mac (wizard-importer "On this Mac").
+
+The Mac app answers `bring-scan`, `bring-pack <ids>`, `bring-status` and `bring-clean` on its vsock bridge (port
+9101, next/mac/Shared/BringFromMac.swift): counts, and allowlisted zips (chats, memories, instructions, skills; never
+sign-ins, keys or settings) written into Files › Inbox. Apps run in containers and can't reach vsock, so this relay
+gives exactly those four commands to exactly one app: it listens on a unix socket inside the Importer's own data
+folder (app-data/<store>/importer/data/mac-bridge.sock, /data/mac-bridge.sock in its container), owned by the app's
+user. No other app mounts that folder, no port is opened, and every other line (open-url included) is refused.
+
+A box without the Mac app (Linux) never runs this; an Importer that finds no socket hides the section.
+"""
+import glob
+import json
+import os
+import socket
+import stat
+import sys
+import threading
+import time
+
+APP_DATA = os.environ.get('WIZARD_APP_DATA', '/home/wizard/runtipi/app-data')
+SOCK_NAME = 'mac-bridge.sock'
+HOST = (int(os.environ.get('WIZARD_MAC_BRIDGE_CID', '2')), int(os.environ.get('WIZARD_MAC_BRIDGE_PORT', '9101')))
+APP_UID = APP_GID = 1000                 # the Importer's container user (runtipi/docker-compose.yml user: 1000:1000)
+SOURCES = ('hermes', 'claude-code')      # what the Mac may pack (WizardBringFromMac.sources)
+MAX_LINE = 256
+MAX_REPLY = 8 * 1024 * 1024
+TIMEOUTS = {'bring-scan': 60.0, 'bring-pack': 20.0, 'bring-status': 10.0, 'bring-clean': 20.0}
+SCAN_EVERY = 5.0
+MAX_CLIENTS = 8
+
+
+def allowed(line):
+    """The exact command to send to the Mac, or None. Packing names only the two sources, once each, in order."""
+    parts = line.strip().split(' ')
+    if parts == ['bring-scan'] or parts == ['bring-status'] or parts == ['bring-clean']:
+        return parts[0]
+    if len(parts) == 2 and parts[0] == 'bring-pack':
+        ids = parts[1].split(',')
+        if ids and all(i in SOURCES for i in ids) and len(set(ids)) == len(ids):
+            return 'bring-pack ' + ','.join(ids)
+    return None
+
+
+def connect_host(timeout):
+    s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(HOST)
+    return s
+
+
+def ask_mac(command, connect=connect_host):
+    """One command to the Mac; its one JSON object back, or a plain refusal the Importer can show."""
+    try:
+        with connect(TIMEOUTS[command.split(' ')[0]]) as s:
+            s.sendall(command.encode() + b'\n')
+            data = b''
+            while len(data) <= MAX_REPLY:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+    except (OSError, AttributeError):
+        return {'ok': False, 'error': 'no_bridge'}
+    try:
+        out = json.loads(data.decode(errors='replace').strip() or 'null')
+    except ValueError:
+        out = None
+    # An older Mac app answers "unavailable" to every bring-* line.
+    return out if isinstance(out, dict) else {'ok': False, 'error': 'mac_app_old'}
+
+
+def drain(conn, limit=65536):
+    """Read what a refused caller still sends, so the refusal reaches it instead of a reset."""
+    conn.settimeout(0.2)
+    try:
+        while limit > 0:
+            chunk = conn.recv(min(limit, 65536))
+            if not chunk:
+                return
+            limit -= len(chunk)
+    except OSError:
+        pass
+
+
+def serve_client(conn, connect=connect_host):
+    with conn:
+        conn.settimeout(10)
+        line = b''
+        try:
+            while b'\n' not in line and len(line) <= MAX_LINE:
+                chunk = conn.recv(MAX_LINE + 1)
+                if not chunk:
+                    break
+                line += chunk
+        except OSError:
+            return
+        command = allowed(line.split(b'\n')[0].decode(errors='replace')) if len(line) <= MAX_LINE else None
+        if command is None:
+            drain(conn)
+        reply = ask_mac(command, connect) if command else {'ok': False, 'error': 'refused'}
+        try:
+            conn.sendall(json.dumps(reply, separators=(',', ':')).encode() + b'\n')
+        except OSError:
+            pass
+
+
+def safe_dir(path):
+    """A real folder (no symlink anywhere below app-data), so the socket lands only in the Importer's data folder."""
+    base = os.path.realpath(APP_DATA)
+    try:
+        if os.path.realpath(path) != os.path.join(base, os.path.relpath(path, APP_DATA)):
+            return False
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+class Door:
+    """One listening socket in one Importer data folder."""
+
+    def __init__(self, folder, connect=connect_host, uid=APP_UID, gid=APP_GID):
+        self.path = os.path.join(folder, SOCK_NAME)
+        self.connect, self.slots = connect, threading.BoundedSemaphore(MAX_CLIENTS)
+        try:
+            st = os.lstat(self.path)
+            if not stat.S_ISSOCK(st.st_mode):
+                raise OSError('not a socket: ' + self.path)     # never remove a file that isn't ours
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o177)
+        try:
+            self.sock.bind(self.path)
+        finally:
+            os.umask(old)
+        if os.geteuid() == 0:
+            os.chown(self.path, uid, gid)
+        os.chmod(self.path, 0o600)
+        self.ino = os.lstat(self.path).st_ino
+        self.sock.listen(16)
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def alive(self):
+        try:
+            return os.lstat(self.path).st_ino == self.ino
+        except OSError:
+            return False
+
+    def loop(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            if not self.slots.acquire(blocking=False):
+                conn.close()
+                continue
+            threading.Thread(target=self.run, args=(conn,), daemon=True).start()
+
+    def run(self, conn):
+        try:
+            serve_client(conn, self.connect)
+        finally:
+            self.slots.release()
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def folders():
+    return sorted(p for p in glob.glob(os.path.join(APP_DATA, '*', 'importer', 'data')) if safe_dir(p))
+
+
+def sweep(doors, connect=connect_host, uid=APP_UID, gid=APP_GID):
+    """Open a door in every Importer data folder (installed later, reinstalled), close the ones that went away."""
+    want = set(folders())
+    for folder in list(doors):
+        if folder not in want or not doors[folder].alive():
+            doors.pop(folder).close()
+    for folder in want - set(doors):
+        try:
+            doors[folder] = Door(folder, connect, uid, gid)
+            print(f'wizard-mac-bridge: listening in {folder}', flush=True)
+        except OSError as e:
+            print(f'wizard-mac-bridge: {folder}: {e}', file=sys.stderr, flush=True)
+    return doors
+
+
+def main():
+    doors = {}
+    while True:
+        sweep(doors)
+        time.sleep(SCAN_EVERY)
+
+
+if __name__ == '__main__':
+    main()

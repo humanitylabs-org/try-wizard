@@ -75,7 +75,6 @@ test-all: test-swift test-contracts test-guest test-shell test-resize test-backu
 test-backup:
 	@mkdir -p $(ROOT)/next/mac/.build/module-cache/swift $(ROOT)/next/mac/.build/module-cache/clang
 	@SWIFT_MODULECACHE_PATH=$(ROOT)/next/mac/.build/module-cache/swift CLANG_MODULE_CACHE_PATH=$(ROOT)/next/mac/.build/module-cache/clang swift test --package-path $(ROOT)/next/mac --disable-sandbox
-	@PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s $(ROOT)/next/guest/tests -p test_backup_frontdoor.py -v
 
 test-contracts:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-backup-test-dependencies.py"
@@ -83,18 +82,23 @@ test-contracts:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_launch_safety.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_loopback_owner.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_install_location.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_local_voice_bar.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_reset_wizardos.py"
+	@w=$$(mktemp -d) && PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_os_manifest_contract.py" "$$w" && rm -rf "$$w"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_image_packages.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s $(ROOT)/next/tests -p test_today_stack_factory.py
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_import_auth.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_import_env.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_import_ai_connections.py"
-	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_setup_name_errors.py"
-	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_setup_wake_up.py"
-	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_setup_claude.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_code_update.py"
-	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_setup_private_first.py"
-	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_setup_tinfoil.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_messenger_default.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_app_trust_hosts.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_provision_boundary_off.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_setup_launcher.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_split_release.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_guest_code.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_os_feed.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_disk_plan.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/guest/tests/test_punch_zero_holes.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_window_titlebar.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_window_titlebar_double_click.py"
@@ -113,7 +117,12 @@ test-contracts:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_guest_dns_boot.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_fresh_install_guest_update.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_fresh_mac_download.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_first_install_progress.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_early_setup_window.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_mac_setup_window.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_sign_in_window.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_sparse_os_unpack.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_parallel_xz_unpack.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_hand_install_guest_update.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_standard_install_update.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_mac_shell_token.py"
@@ -133,9 +142,12 @@ test-contracts:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_release_workflow.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_app_updates.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_update_deadlines.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_update_notice_to_page.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/next/mac/Tests/test_upgrade_test.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-portable-paths.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-no-self-hosted-runners.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-fresh-mac-advisory.py"
+	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-fresh-mac-wait.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-configured-endpoints.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-hda-recovery.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/macos/Tests/test-network-identity.py"
@@ -155,7 +167,6 @@ test-contracts:
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-release.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-package-dmg.py"
 	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-pack-app-icon.py"
-	@PYTHONDONTWRITEBYTECODE=1 python3 "$(ROOT)/tests/test-onboarding-phone-connect.py"
 	@$(ROOT)/macos/Tests/macos-compatibility.test.sh
 	@$(ROOT)/macos/Tests/runtime-relocation.test.sh
 

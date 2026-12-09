@@ -20,21 +20,44 @@ from pathlib import Path
 
 PATCH = 'mac-stack-v1'
 # The only places a code-only payload may write (relative to the guest's /).
-ALLOWED = ('opt/wizard/', 'etc/systemd/system/wizard-', 'etc/systemd/resolved.conf.d/50-wizard-dns.conf')
+ALLOWED = ('opt/wizard/', 'etc/systemd/system/wizard-', 'etc/systemd/resolved.conf.d/50-wizard-dns.conf',
+           'etc/systemd/system/fstrim.timer.d/50-wizard-hourly.conf')
 UNITS = 'etc/systemd/system/'
 BIN = 'opt/wizard/bin/'
 DNS = 'etc/systemd/resolved.conf.d/50-wizard-dns.conf'
 # Packets small enough for every path through the Mac's NAT (try-wizard#208): enabled and started on install.
 NET_MSS = 'etc/systemd/system/wizard-net-mss.service'
+# Compressed swap in RAM: enabled and started on install. Started, never restarted: a restart would first swap
+# everything already compressed back into a VM that is short of memory.
+ZRAM = 'etc/systemd/system/wizard-zram.service'
+# Messenger on a new Mac (try-wizard#308): enabled only. It runs at the next boot (the update ends with a VM restart)
+# and installs nothing on a Mac whose setup is already done.
+MESSENGER = 'etc/systemd/system/wizard-messenger.service'
+# try-wizard#308 follow-up (8 Dec): setup.json changes start it again, so setup finishing on this boot is seen.
+MESSENGER_PATH = 'etc/systemd/system/wizard-messenger.path'
+# Apps installed before the Tailscale sign-in get the tailnet name after it (try-wizard#325): enabled only; the boot
+# at the end of the update runs it once, and the path unit on every App Manager publish after that.
+APP_TRUST = ('etc/systemd/system/wizard-app-trust.service', 'etc/systemd/system/wizard-app-trust.path')
 # Re-copies Serve's paths into the window when the App Manager writes links.json/apps.json (a just-installed app).
 LOCAL_ROUTES_PATH = 'etc/systemd/system/wizard-local-routes.path'
 WINDOW_DOOR = ('opt/wizard/local-proxy.conf', 'opt/wizard/local-proxy-owner.inc', 'opt/wizard/bin/wizard-local-routes')
 HERMES_DATA = 'home/wizard/runtipi/app-data/wizardapps/hermes-agent/data'
+# The Wizard shell's container, named in the receipt: the October Mac disk (0.4.0) runs one `wizard-shell` Service;
+# today's WizardOS (the 0.6.0+ Mac disks, os.sh) runs the Wizard UX shell as its own `wizard-ux` app. Looking only
+# for wizard-shell rolled every update back on a 0.6.0 disk after it had installed fine (try-wizard#295).
+SHELL_SERVICES = ('wizard-shell', 'wizard-ux')
 # The agent runtime (User=wizard) writes each new agent's app into the store folder, which is root's on every Mac disk
 # (try-wizard#254). The drop-in opens it to the wizard group whenever the runtime starts; the update opens it now too,
 # without restarting the runtime (it holds this update's maintenance lease).
 STORE_ACCESS = 'etc/systemd/system/wizard-agent-runtime.service.d/50-wizard-store-access.conf'
 STORE_APPS = 'home/wizard/runtipi/repos/wizardapps/apps'
+# Freed space goes back to the Mac (try-wizard#377): disks built before it mask Debian's fstrim.timer, so disk.img
+# only grew. The drop-in makes it hourly; the update unmasks, enables and starts the timer. Best effort: a guest that
+# cannot is no worse than before, never a reason to roll the whole update back.
+TRIM = 'etc/systemd/system/fstrim.timer.d/50-wizard-hourly.conf'
+# The Importer's door to the Mac ("On this Mac"): enabled and started on install. Best effort, like trim: without it
+# the Importer only hides its On this Mac section.
+MAC_BRIDGE = 'etc/systemd/system/wizard-mac-bridge.service'
 
 
 def _sha(path):
@@ -167,9 +190,43 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
             run(['systemctl', 'enable', 'wizard-local-routes.path'], check=True, stdout=subprocess.DEVNULL)
         if NET_MSS in targets:
             run(['systemctl', 'enable', 'wizard-net-mss.service'], check=True, stdout=subprocess.DEVNULL)
+        if ZRAM in targets:
+            run(['systemctl', 'enable', 'wizard-zram.service'], check=True, stdout=subprocess.DEVNULL)
+        if MESSENGER in targets:
+            run(['systemctl', 'enable', 'wizard-messenger.service'], check=True, stdout=subprocess.DEVNULL)
+        if MESSENGER_PATH in targets:
+            run(['systemctl', 'enable', 'wizard-messenger.path'], check=True, stdout=subprocess.DEVNULL)
+        for unit in APP_TRUST:
+            if unit in targets:
+                run(['systemctl', 'enable', unit.rsplit('/', 1)[1]], check=True, stdout=subprocess.DEVNULL)
     if NET_MSS in targets:
         # Before anything else goes out: Start free right after this update needs it, not only the next boot.
         run(['systemctl', 'restart', 'wizard-net-mss.service'], check=True)
+    zram_started = False
+    if ZRAM in targets:
+        # Room for the agent right away, not only after the next boot. Swap is extra room, never a reason to roll the
+        # whole update back: a guest whose kernel can't make a zram device keeps running as before, without it.
+        try:
+            run(['systemctl', 'start', 'wizard-zram.service'], check=True)
+            zram_started = True
+        except (subprocess.CalledProcessError, OSError) as exc:
+            print('Compressed swap (wizard-zram) did not start; the update goes on without it: %s' % exc)
+    trim_on = False
+    if TRIM in targets:
+        try:
+            for verb in ('unmask', 'enable', 'start'):
+                run(['systemctl', verb, 'fstrim.timer'], check=True, stdout=subprocess.DEVNULL)
+            trim_on = True
+        except (subprocess.CalledProcessError, OSError) as exc:
+            print('Hourly disk trim (fstrim.timer) could not be turned on; the update goes on without it: %s' % exc)
+    bridge_on = False
+    if MAC_BRIDGE in targets:
+        try:
+            run(['systemctl', 'enable', 'wizard-mac-bridge.service'], check=True, stdout=subprocess.DEVNULL)
+            run(['systemctl', 'restart', 'wizard-mac-bridge.service'], check=True)
+            bridge_on = True
+        except (subprocess.CalledProcessError, OSError) as exc:
+            print('The Importer\'s Mac door (wizard-mac-bridge) did not start; the update goes on without it: %s' % exc)
     if STORE_ACCESS in targets and (root / STORE_APPS).is_dir() and not (root / STORE_APPS).is_symlink():
         run(['chgrp', 'wizard', str(root / STORE_APPS)], check=True)
         run(['chmod', 'g+w', str(root / STORE_APPS)], check=True)
@@ -188,7 +245,12 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
         run(['systemctl', 'start', 'wizard-local-routes.path'], check=True)
     run(['systemctl', 'is-active', '--quiet', 'wizard-local-proxy', 'wizard-setup'], check=True)
 
-    service_cid = check_output(['docker', 'ps', '-q', '--filter', 'label=com.docker.compose.service=wizard-shell'], text=True).strip()
+    service_cid = ''
+    for service in SHELL_SERVICES:
+        service_cid = check_output(['docker', 'ps', '-q', '--filter', 'label=com.docker.compose.service=' + service],
+                                   text=True).strip()
+        if service_cid:
+            break
     if not service_cid or '\n' in service_cid:
         raise SystemExit('Ambiguous WizardOS Service container')
     service_image = check_output(['docker', 'inspect', service_cid, '--format', '{{.Image}}'], text=True).strip()
@@ -202,8 +264,8 @@ def apply(payload, *, apply=True, cold_bootstrap=False, root=Path('/'), run=subp
     env_report = guard.compare_env(before_env, env_path.read_bytes() if env_path.is_file() else b'')
     report = {'patch': PATCH, 'kind': 'code-only', 'at': int(time.time()), 'source_pins': bom.get('sources', {}),
               'runtime_bom_sha256': _sha(payload / 'runtime-bom.json'), 'installed': targets,
-              'restarted': (['wizard-net-mss'] if NET_MSS in targets else []) + (['systemd-resolved'] if DNS in targets else [])
-              + ['wizard-local-proxy', 'wizard-setup'], 'service_image': service_image,
+              'restarted': (['wizard-net-mss'] if NET_MSS in targets else []) + (['wizard-zram'] if zram_started else []) + (['systemd-resolved'] if DNS in targets else [])
+              + ['wizard-local-proxy', 'wizard-setup'] + (['fstrim.timer'] if trim_on else []) + (['wizard-mac-bridge'] if bridge_on else []), 'service_image': service_image,
               'protected_files_byte_unchanged': before == after, 'protected_before_sha256': before,
               'protected_after_sha256': after, 'env': env_report, 'auth': auth_report,
               'permanent_identity_credentials_preserved': auth_report['stable_identity_credentials_preserved']}

@@ -5,17 +5,50 @@
       Build time only. Leaves the factory disk with what's needed to reach a first chat: the App Manager stack,
       the shell, Files, Secret Drop and Hermes. Voice (transcriber), Browser and AI Accounts are uninstalled and
       their images and data removed; voice comes back on its own after first launch (`fetch-voice`), Browser and
-      AI Accounts install from the App Store or as a dependency the first time they're needed. With
-      --hermes-image the Hermes engine runs that image through a stock Runtipi user-config override.
+      AI Accounts install from the App Store or as a dependency the first time they're needed. On a disk from today's
+      WizardOS (stock stack) only voice is left out (try-wizard#339: its speaches image and Whisper model were about
+      2.7 GB of the 12 GB disk); `fetch-voice` installs it again after first launch, like the Linux release would.
+      With --hermes-image the Hermes engine runs that image through a stock Runtipi user-config override.
       The factory also points Hermes' terminal at this VM (stock `terminal.backend: ssh` to wizard@wizard-vm), so the
       agent builds and runs software with the tools installed here, not only what its image carries.
   wizard-apps fetch-voice
       First launch: install the Transcriber app with local Parakeet voice (/opt/wizard/voice, on the Hermes image that
       is already on the box; the model downloads on first start). Idempotent; retries until done. Writes
       /var/lib/wizard/voice.json (state, downloaded/total bytes) for the onboarding/status pages.
+  wizard-apps fetch-messenger
+      First launch of a new Mac: install Messenger (app `messenger`, humanitylabs-org/wizard-messenger) once, from the
+      App Store, so every new Wizard has it (try-wizard#308). Installed here on each Mac, never in the factory disk:
+      Messenger makes its own server keys and tokens when it installs, and a disk copied to every Mac would give them
+      all the same ones. A Mac whose setup was already done when this first ran (an existing Mac that got this in a
+      guest update) is not a new Wizard and gets nothing. Decided once, done once: an owner who uninstalls Messenger
+      never gets it back. Retries (App Index or network not reachable yet) until installed.
+      /var/lib/wizard/messenger.json says what was decided and where it stands.
+      Its container images, and those of the apps its install pulls in, are already on the disk (cache-messenger,
+      try-wizard#340), so the install only
+      makes this Mac's keys and starts the containers instead of downloading gigabytes of images after setup.
+      It installs exactly the releases the disk cached (messenger-images.json), not the App Store's newest at the
+      owner's time (try-wizard#388): Messenger releases several times a day, and a newer one meant pulling about
+      0.3 GB of new layers right after setup while the cached 1 GB sat unused. Later releases arrive through the
+      normal app updates. A cached release that can't be installed after a few tries falls back to the Store's own.
+  wizard-apps cache-messenger
+      Build time (the last factory step; also on its own): pull the container images of Messenger and of every app
+      its install pulls in on this box (Contacts, Calendar, Connected accounts, ...; the App Manager's own `uses`
+      rules) into the disk, without installing any of them (no keys, no data, no containers). Each release is the
+      one `wam install` would pick (release pin or App Store index record) and its images come from that release's
+      compose recipe. Fails when an image can't be pulled: a disk without them is the slow first Messenger start of
+      try-wizard#336/#340. /var/lib/wizard/messenger-images.json names the releases and their images.
+  wizard-apps trust-hosts
+      Every installed app with a host allow-list (WIZARD_TRUSTED_HOSTS: Calendar, Files, ChatGPT, Claude, Tinfoil and
+      every builder-made app) gets the Wizard addresses and owner login a Store install would give it now, and an app
+      whose running copy lacks them is restarted (try-wizard#325). On a Mac nearly every app is installed before the
+      Tailscale sign-in, when there is no tailnet name to trust; the App Manager adds it after the sign-in only to its
+      fresh-install apps, so Calendar and the rest answered every request through Serve (the Mac window and the phone)
+      with 403 untrusted_host_or_site. Uses the App Manager's own rules (keep_trusted_hosts, backfill_owner_login): only
+      adds, never drops a host or replaces an owner. Run at boot and on every App Manager publish (wizard-app-trust.path).
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -24,10 +57,17 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / "wizard-app-manager"))
-from wam import cli, fresh_agent  # noqa: E402
+from wam import cli  # noqa: E402
+try:   # the October Mac App Manager; today's App Manager links the agent in its own installer (relink_fresh_agent)
+    from wam import fresh_agent  # noqa: E402
+except ImportError:
+    fresh_agent = None
 
 LATER = ["transcriber", "browser", "wizard-ai-accounts"]   # installed after first launch / on first use
 VOICE = "transcriber"
+# try-wizard#339: on today's stock stack only voice is left out of the disk; wizard-voice.service (fetch-voice ->
+# fetch_stock_voice) installs it again after first launch. Browser and AI Accounts stay: they have no way back yet.
+LATER_STOCK = [VOICE]
 STATUS = Path("/var/lib/wizard/voice.json")
 
 OVERRIDE = """\
@@ -60,6 +100,14 @@ services:
 VOICE_MODEL = "istupakov/parakeet-tdt-0.6b-v2-onnx"
 VOICE_TOTAL = 661191781      # model bytes (engine.py FILES); the wheels add about 40 MB
 HERMES_IMAGE_FILE = Path("/var/lib/wizard/hermes-image")
+# try-wizard#308: Messenger on every new Wizard. Per Mac (its own keys), so the factory removes it and the first
+# launch installs it (fetch-messenger, wizard-messenger.service).
+MESSENGER = "messenger"
+MESSENGER_REPO = "humanitylabs-org/wizard-messenger"
+MESSENGER_STATUS = Path("/var/lib/wizard/messenger.json")
+SETUP_STATE = Path("/var/lib/wizard/setup.json")
+PER_MAC = [MESSENGER]   # never shipped installed in the factory disk
+ON_DISK = ["importer"]   # installed by the factory: on every new Mac before its first launch
 
 
 def say(*a):
@@ -74,11 +122,22 @@ def installed(c) -> set[str]:
     return set(cli.installed_ids(c.runtipi()))
 
 
+def stock_stack() -> bool:
+    """A disk from today's WizardOS (try-wizard#266): os.sh installed the release exactly as on a Linux Wizard, with
+    no Mac Hermes image. Its default apps stay as the release installed them, except voice (later_apps)."""
+    return fresh_agent is None
+
+
+def later_apps() -> list[str]:
+    """Apps the factory leaves out of the disk because they come back by themselves after first launch."""
+    return LATER_STOCK if stock_stack() else LATER
+
+
 def factory(hermes_image: str | None) -> None:
     c = cli.Config()
     rt = c.runtipi()
     have = installed(c)
-    for app in LATER:
+    for app in later_apps():
         if app in have:
             say("uninstall", app, json.dumps(cli.uninstall(c, app, force=True)))
     if hermes_image:
@@ -113,17 +172,42 @@ def factory(hermes_image: str | None) -> None:
     from wam import builder_bundle
     if builder_bundle.main(["fresh", "--restart"]) != 0:
         raise SystemExit("stock builder provisioning failed; factory is incomplete")
-    for app in LATER:   # app data left behind by the uninstall (the Whisper model lives here)
+    for app in PER_MAC:
+        if app in installed(c):   # e.g. once the App Manager makes Messenger a new-box default: not in the shared disk
+            say("uninstall", app, "(installed per Mac at first launch)", json.dumps(cli.uninstall(c, app, force=True)))
+    # The Importer is on the disk from the start (Miguel, 9 Dec 2026): it left onboarding, so the shell pins it in the
+    # Apps column and opens it once beside the first chat. No per-Mac keys (it relays to the agent's engine with the
+    # dashboard login, like the ChatGPT connection), so the shared disk can carry it.
+    for app in ON_DISK:
+        if app not in installed(c):
+            say("install", app, "(on the disk from the start)", json.dumps(cli.install(c, app))[:300])
+        else:   # an incremental disk build starts from the previous disk: bring its copy to the Store's version
+            try:
+                say("update", app, "(on the disk from the start)", json.dumps(cli.app_update(c, app, backup=False))[:300])
+            except Exception as e:  # noqa: BLE001 - the copy it has still works; the box's app updates catch up
+                say("update", app, "kept the version it has:", str(e)[:200])
+    for app in later_apps() + PER_MAC:   # app data left behind by the uninstall (the Whisper model, Messenger's keys)
         p = c.runtipi_root / "app-data" / cli.STORE / app
         if p.exists():
             subprocess.run(["sudo", "rm", "-rf", str(p)], check=True)
     subprocess.run(['sudo', '/opt/wizard/bin/wizard-product-configure'], check=True)
-    product = fresh_agent.main(c, 'connect')
-    if not product.get('ok'):
-        raise RuntimeError('Wizard product runtime connection failed')
+    if fresh_agent is not None:
+        product = fresh_agent.main(c, 'connect')
+        if not product.get('ok'):
+            raise RuntimeError('Wizard product runtime connection failed')
+    else:   # today's App Manager: the same link its installer makes on every fresh box
+        say("agent link", json.dumps(cli.relink_fresh_agent(c, rt))[:300])
     cli.write_registry(c, rt)
-    say("prune", docker("image", "prune", "-af").stdout.strip().splitlines()[-1:])
+    try:   # what cache_messenger_images keeps below; unknown: prune everything as before, it pulls them again
+        keep = messenger_plan(c)[1]
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        say("prune: Messenger's images unknown, none kept:", str(e)[:200])
+        keep = []
+    prune_keeping(keep)
     docker("builder", "prune", "-af")
+    # After the prune (it removes every image no container uses): Messenger's images ride in the disk, its install
+    # (keys, data, containers) still happens on each Mac at first launch (try-wizard#340).
+    cache_messenger_images(c)
     say("factory apps:", sorted(installed(c)))
 
 
@@ -180,6 +264,74 @@ def voice_health(data: Path) -> dict:
             return {"stage": f"starting engine ({type(e).__name__})"}
 
 
+def stock_voice_health() -> dict:
+    """Today's WizardOS voice: the release's own Transcriber app answers /health (no Mac model override)."""
+    try:
+        cid = engine_container(VOICE)
+        ip = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", cid).stdout.split()[0]
+        with urllib.request.urlopen(f"http://{ip}:8000/health", timeout=10) as r:
+            return {"status": "ok"} if r.status == 200 else {"stage": f"starting engine (HTTP {r.status})"}
+    except Exception as e:  # noqa: BLE001
+        return {"stage": f"starting engine ({type(e).__name__})"}
+
+
+ENGINE_UID = 1000   # the speaches image's user (ubuntu)
+
+
+def own_voice_data(c) -> bool:
+    """try-wizard#368: the Transcriber engine runs as uid 1000 and keeps its model in data/huggingface (a bind
+    mount). The factory deletes the app's data, and a missing bind-mount folder is created by Docker as root:root
+    0755, so the engine can't write its model and crash-loops. Make the folder the engine's own; True when it was not
+    (missing or root-owned)."""
+    data = c.runtipi_root / "app-data" / cli.STORE / VOICE / "data"
+    try:
+        wrong = any(p.stat().st_uid != ENGINE_UID for p in (data, data / "huggingface"))
+    except OSError:
+        wrong = True
+    subprocess.run(["sudo", "install", "-d", "-o", "1000", "-g", "1000", "-m", "0755",
+                    str(data), str(data / "huggingface")], check=True)
+    subprocess.run(["sudo", "chown", "-R", "1000:1000", str(data)], check=True)
+    return wrong
+
+
+def engine_restarts() -> int:
+    try:
+        return int(docker("inspect", "-f", "{{.RestartCount}}", engine_container(VOICE)).stdout.strip())
+    except (IndexError, ValueError):
+        return 0
+
+
+def fetch_stock_voice(c) -> None:
+    urn = f"{VOICE}:{cli.STORE}"
+    was = VOICE in installed(c)
+    repaired = own_voice_data(c) and was   # a Mac stuck today: root-owned folder, engine crash-looping
+    if not was:
+        say("installing", VOICE)
+        write_status(state="preparing", detail="installing voice runtime")
+        cli.install(c, VOICE)
+    elif not docker("ps", "-q", "--filter", "label=com.docker.compose.service=transcriber-engine").stdout.strip():
+        c.runtipi().req("POST", f"/app-lifecycle/{urn}/start", {}, timeout=300)
+    if own_voice_data(c) or repaired:     # also when the install itself left a root-owned folder
+        say("voice model folder repaired; restarting", VOICE)
+        c.runtipi().req("POST", f"/app-lifecycle/{urn}/restart", {}, timeout=300)
+    t0 = time.time()
+    base = engine_restarts()
+    while time.time() - t0 < 3600:
+        h = stock_voice_health()
+        if h.get("status") == "ok":
+            write_status(state="ready")
+            say("voice ready")
+            return
+        n = engine_restarts()
+        base = min(base, n)               # a new container starts counting from 0
+        if n - base >= 3:                 # crash-looping: say so instead of "Starting voice engine" forever
+            write_status(state="retrying", detail=f"voice engine keeps stopping (restarted {n - base} times)")
+        else:
+            write_status(state="preparing", detail=h.get("stage"))
+        time.sleep(5)
+    raise SystemExit("voice engine did not become ready")
+
+
 def fetch_voice() -> None:
     delay = 15
     while True:
@@ -187,6 +339,9 @@ def fetch_voice() -> None:
             c = cli.Config()
             write_status(state="preparing", detail="checking local voice")
             image = HERMES_IMAGE_FILE.read_text().strip() if HERMES_IMAGE_FILE.exists() else ""
+            if not image and stock_stack():
+                fetch_stock_voice(c)
+                return
             if not image:
                 raise SystemExit("no Hermes image recorded (/var/lib/wizard/hermes-image)")
             d = c.runtipi_root / "user-config" / cli.STORE / VOICE
@@ -223,6 +378,477 @@ def fetch_voice() -> None:
         delay = min(delay * 2, 600)
 
 
+def read_json(path: Path) -> dict:
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def write_json(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(doc))
+    tmp.replace(path)
+
+
+MESSENGER_UNIT = Path("/etc/systemd/system/wizard-messenger.service")
+
+
+def set_up_before_messenger() -> bool:
+    """True only on a Mac whose setup finished before this disk had Messenger's install (an existing Mac that got it in
+    a guest update, try-wizard#308). Not "setup.json says done": on a fresh Mac the first run can come after setup is
+    done (8 Dec, 0.8.71: the first-setup WizardOS update and WizardOS's setup page, try-wizard#369/#374/#376, moved
+    setup ahead of it; a run cut short before it decided, an App Manager swapped under it), and that Mac is new. The
+    unit file is on a fresh disk from the factory (or the first install's bundled guest update, before setup), and an
+    existing Mac gets it from a guest update after its setup. A done setup with no finish time is from before those."""
+    setup = read_json(SETUP_STATE)
+    if not setup.get("done"):
+        return False
+    finished = setup.get("finishedAt")
+    if not isinstance(finished, (int, float)):
+        return True
+    try:
+        arrived = MESSENGER_UNIT.stat().st_mtime
+    except OSError:
+        return False
+    return finished < arrived
+
+
+def messenger_decision() -> dict:
+    """Decided once per Mac: due on a new Mac (setup not done, or done after this disk had Messenger's install),
+    skipped on one set up before. A 'skipped' made by the older rule (setup.json done) on a new Mac is decided again."""
+    doc = read_json(MESSENGER_STATUS)
+    if doc.get("state") in ("due", "done"):
+        return doc
+    if doc.get("state") == "skipped" and (doc.get("rule") == 2 or set_up_before_messenger()):
+        return doc
+    new = not set_up_before_messenger()
+    was = doc.get("state")
+    doc = {"app": MESSENGER, "new_box": new, "decided": int(time.time()), "state": "due" if new else "skipped",
+           "rule": 2}
+    if was:
+        doc["was"] = was
+        say("messenger: decided again (was", was + "): this Mac's setup finished after Messenger's install arrived")
+    write_json(MESSENGER_STATUS, doc)
+    return doc
+
+
+def remember_fresh_app(c, app: str) -> None:
+    """Name the app in the App Manager's fresh-install record (wam fresh_apps, WAM#1279) when the disk has one, so the
+    App Manager treats it like an app the installer put on this box: it gets the Wizard's address and owner once the
+    Mac signs in to Tailscale (address_fresh_apps), and is never put back after an uninstall. Best effort."""
+    try:
+        from wam import fresh_apps
+        doc = fresh_apps._read(c.home)
+        if doc is None or app in (doc.get("done") or []):
+            return
+        doc["due"] = [*(doc.get("due") or []), *([] if app in (doc.get("due") or []) else [app])]
+        doc["done"] = [*(doc.get("done") or []), app]
+        fresh_apps._write(c.home, doc)
+    except Exception as e:  # noqa: BLE001 - older App Manager or unreadable record: Messenger is installed anyway
+        say("fresh-install record not updated:", type(e).__name__)
+
+
+WAM = Path.home() / ".local/bin/wam"
+MESSENGER_IMAGES = Path("/var/lib/wizard/messenger-images.json")
+
+
+IMAGE_REF = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._/:@-]+")
+
+
+def release_of(c, ref: str) -> dict:
+    """The release `wam install <ref>` would install, without installing it: the WizardOS release's pin when it pins
+    the app (release_pins), else the App Store's current release (index record -> exact release selection)."""
+    from wam import index, release_pins, store_selection
+    pin = release_pins.resolve(ref)
+    entry = index.resolve(c.index, (pin or {}).get("repo") or ref)
+    rel = {"id": entry.get("id") or ref, "repo": entry.get("repo") or ref, "uses": list(entry.get("uses") or []),
+           "compose": ((entry.get("manifest") or {}).get("runtime") or {}).get("compose") or "runtipi/docker-compose.yml"}
+    if pin:
+        return {**rel, "id": pin["id"], "repo": pin["repo"], "commit": pin["commit"], "image": pin.get("image"),
+                "source": "release"}
+    body = {"source": "standard", "repo": rel["repo"],
+            "commit": entry.get("commit") or (entry.get("install") or {}).get("commit") or "", "operation": "install"}
+    return {**rel, "commit": store_selection.resolve(c, rel["id"], body)["commit"], "image": None, "source": "store"}
+
+
+def recipe_images(rel: dict, fetch=None) -> list[str]:
+    """The images a release's compose recipe runs (its pinned defaults; a release pin's image replaces the main
+    service's, as the App Manager does). (The App Manager's recommended.recipe_images refuses Docker Hub names like
+    `postgres:17-alpine`, which Messenger uses, so the recipe is read here.)"""
+    import yaml
+    path = rel["compose"]
+    if not re.fullmatch(r"[A-Za-z0-9_./-]+", path) or ".." in path.split("/") or path.startswith("/"):
+        raise RuntimeError(f"bad compose path {path!r}")
+    url = f"https://raw.githubusercontent.com/{rel['repo']}/{rel['commit']}/{path}"
+    if fetch is None:
+        def fetch(u):
+            with urllib.request.urlopen(u, timeout=60) as r:
+                return r.read()
+    services = (yaml.safe_load(fetch(url)) or {}).get("services") or {}
+    images = []
+    for svc in services.values():
+        svc = svc or {}
+        if svc.get("build"):
+            continue
+        # ${MESSENGER_IMAGE:-<pinned default>} -> the pinned default, as on a box without an owner override.
+        image = re.sub(r"\$\{[A-Z_][A-Z_0-9]*:-([^}]+)\}", r"\1", str(svc.get("image") or ""))
+        if rel.get("image") and (svc.get("x-runtipi") or {}).get("is_main"):
+            image = rel["image"]
+        if not image:
+            continue
+        if not IMAGE_REF.fullmatch(image):
+            raise RuntimeError(f"unpullable image {image!r} in {rel['repo']} {path}")
+        if image not in images:
+            images.append(image)
+    return images
+
+
+def install_plan(c, ref: str) -> list[dict]:
+    """Every app `wam install <ref>` installs on this box, dependencies first, by the App Manager's own rules
+    (cli.install): each `uses` entry that names a spot no installed app provides becomes the spot's default app; one
+    already installed is skipped, and so is a capability (installed only when the owner picks a provider). A
+    dependency that can't be resolved is left out, as the install leaves it out."""
+    from wam import slots
+    rt = c.runtipi()
+    have = set(cli.installed_ids(rt))
+    defaults = slots.load_defaults()
+    providers = slots.providers(cli.write_registry(c, rt))
+    plan, seen = [], set()
+
+    def walk(ref: str) -> None:
+        rel = release_of(c, ref)
+        if rel["id"] in seen:
+            return
+        seen.add(rel["id"])
+        for dep in rel["uses"]:
+            if dep in defaults:
+                if providers.get(dep):
+                    continue
+                dep = (defaults[dep] or {}).get("app") or dep
+            if dep in have or dep in seen or cli.capability_providers(c, dep) is not None:
+                continue
+            try:
+                walk(dep)
+            except Exception as e:  # noqa: BLE001 - as `wam install`: a dependency that can't be resolved is skipped
+                say("dependency", dep, "left out:", type(e).__name__, str(e)[:160])
+        if rel["id"] not in have:
+            plan.append(rel)
+
+    walk(ref)
+    return plan
+
+
+def have_image(image: str) -> bool:
+    return docker("image", "inspect", image).returncode == 0
+
+
+def messenger_plan(c, fetch=None) -> tuple[list, list]:
+    """The releases Messenger's install pulls in (dependencies first) and the container images they need."""
+    apps, images = [], []
+    for rel in install_plan(c, MESSENGER_REPO):
+        found = recipe_images(rel, fetch)
+        apps.append({"id": rel["id"], "repo": rel["repo"], "commit": rel["commit"], "images": found,
+                     "source": rel.get("source") or "store"})
+        images += [i for i in found if i not in images]
+    return apps, images
+
+
+def prune_keeping(keep: list) -> None:
+    """`docker image prune -af`, except the Messenger images the disk caches next (cache_messenger_images). An
+    incremental disk build starts from a disk that already has them: pruning and pulling them again took 5 minutes.
+    Each kept image is held by a created (never started) container for the prune, then the container goes."""
+    held = []
+    for image in keep:
+        if have_image(image):
+            r = docker("create", "--entrypoint", "/wizard-factory-hold", image)
+            if r.returncode == 0 and r.stdout.strip():
+                held.append(r.stdout.strip())
+    try:
+        say("prune", docker("image", "prune", "-af").stdout.strip().splitlines()[-1:],
+            f"kept {len(held)} cached Messenger image(s)")
+    finally:
+        if held:
+            docker("rm", "-f", *held)
+
+
+def cache_messenger_images(c, attempts: int = 3, fetch=None) -> dict:
+    """Build time: the container images of Messenger and of every app its install pulls in (Contacts, Calendar, ...)
+    into the disk (try-wizard#340), never the apps themselves: their keys and data are made by the install on each
+    Mac (fetch-messenger), so two Macs never share them."""
+    apps, images = messenger_plan(c, fetch)
+    if not any(a["id"] == MESSENGER for a in apps) or not images:
+        raise SystemExit(f"no Messenger release to cache: {[a['id'] for a in apps]}")
+    for image in images:
+        for attempt in range(attempts):
+            if have_image(image):
+                break
+            r = docker("pull", "-q", image)
+            if r.returncode == 0:
+                break
+            say("pull", image, "failed:", (r.stderr or r.stdout).strip()[-200:])
+            time.sleep(10 * (attempt + 1))
+        if not have_image(image):
+            raise SystemExit(f"Messenger image {image} could not be pulled into the disk")
+    doc = {"app": MESSENGER, "repo": MESSENGER_REPO, "apps": apps, "images": images, "cached": int(time.time())}
+    write_json(MESSENGER_IMAGES, doc)
+    say("messenger images in the disk:", len(images), "for", ", ".join(f"{a['id']}@{a['commit'][:8]}" for a in apps))
+    return doc
+
+
+def images_on_disk() -> str:
+    """'<on this disk>/<cached at build>' for the Messenger images the factory put in the disk; '' when it put none."""
+    images = read_json(MESSENGER_IMAGES).get("images") or []
+    return f"{sum(have_image(i) for i in images)}/{len(images)}" if images else ""
+
+
+def wam_install(ref: str) -> None:
+    """`wam install <ref>`, exactly as the owner would run it: the App Manager's own install lock, and its links and
+    apps.json afterwards, so the Mac window routes to the new app (wizard-local-routes.path)."""
+    r = subprocess.run([str(WAM), "install", ref], capture_output=True, text=True, timeout=3600)
+    if r.returncode != 0:
+        raise RuntimeError(((r.stderr or "") + (r.stdout or "")).strip()[-300:] or f"wam install exited {r.returncode}")
+
+
+SHA40 = re.compile(r"[0-9a-f]{40}")
+APP_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
+CACHED_TRIES = 3   # failed rounds on the disk's cached releases before the Store's own release is installed
+
+
+def cached_plan() -> list[dict]:
+    """The releases the factory cached for Messenger's install (messenger-images.json `apps`, dependencies first), or
+    [] when the disk has none or the record is not one this script wrote (then the Store's release is installed)."""
+    apps = read_json(MESSENGER_IMAGES).get("apps")
+    if not isinstance(apps, list) or not apps:
+        return []
+    for a in apps:
+        if not (isinstance(a, dict) and APP_ID.fullmatch(str(a.get("id") or "")) and
+                REPO_NAME.fullmatch(str(a.get("repo") or "")) and SHA40.fullmatch(str(a.get("commit") or ""))):
+            return []
+    if apps[-1]["id"] != MESSENGER or apps[-1]["repo"] != MESSENGER_REPO:
+        return []
+    return apps
+
+
+def wam_env() -> None:
+    """In-process wam sees the WizardOS release as `wam` does: its wrapper (~/.local/bin/wam) exports
+    WIZARD_RELEASE_PINS, which decides the spots' default apps a dependency is installed as."""
+    if os.environ.get("WIZARD_RELEASE_PINS") is not None:
+        return
+    try:
+        m = re.search(r'WIZARD_RELEASE_PINS-([^}"]*)\}', WAM.read_text())
+    except OSError:
+        m = None
+    pins = m.group(1) if m else ""
+    if not pins and (Path.home() / ".wizard-os/release-pins.json").is_file():
+        pins = str(Path.home() / ".wizard-os/release-pins.json")
+    os.environ["WIZARD_RELEASE_PINS"] = pins
+
+
+def install_exact(c, app: dict) -> None:
+    """Install one cached release exactly, the way a Store Get installs a Standard release (wam store_selection: the
+    recipe at that commit, pinned for the install, the pin dropped once it runs so normal updates reach it)."""
+    from wam import store_selection
+    selection = {"source": "standard", "repo": app["repo"], "commit": app["commit"], "operation": "install",
+                 "entry": {"id": app["id"], "repo": app["repo"], "commit": app["commit"]}}
+    store_selection.execute(c, app["id"], selection)
+
+
+def install_cached_messenger(c) -> bool:
+    """Install Messenger and the apps its install pulls in at the releases whose images the disk carries
+    (try-wizard#388), dependencies first so Messenger's own install finds them installed. An app the WizardOS release
+    pins installs as the release says (`wam install <id>`). False when the disk names no cached releases."""
+    plan = cached_plan()
+    if not plan:
+        return False
+    wam_env()
+    for app in plan:
+        if app["id"] in installed(c):
+            continue
+        if app.get("source") == "release":
+            say("installing", app["id"], "(the WizardOS release's pin)")
+            wam_install(app["id"])
+            continue
+        say("installing", app["id"], "at the release on the disk", app["commit"][:12])
+        install_exact(c, app)
+    return True
+
+
+def install_messenger(c, tries: int = 0) -> str:
+    """Messenger's install: the disk's cached releases first; after CACHED_TRIES failed rounds (a cached release
+    that can't be fetched or installed) the Store's current release, as before. Returns which one it used."""
+    if tries < CACHED_TRIES and install_cached_messenger(c):
+        return "cached"
+    wam_install(MESSENGER_REPO)
+    return "store"
+
+
+def messenger_containers_up() -> bool:
+    """Messenger's own containers run (compose project messenger_<store>). Stock Runtipi (WizardOS 0.3.711, For
+    testers) can read an app with a finished one-shot job as 'stopped' while it serves: never reinstall that."""
+    try:
+        return bool(docker("ps", "-q", "--filter", "status=running",
+                           "--filter", f"label=com.docker.compose.project={MESSENGER}_{cli.STORE}").stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def messenger_running(c, wait: int = 1) -> str:
+    """Runtipi's status of Messenger ('running', 'installing', 'stopped', 'missing', ...)."""
+    try:
+        status = c.runtipi().wait_status(f"{MESSENGER}:{cli.STORE}", {"running"}, wait)
+    except Exception as e:  # noqa: BLE001 - App Manager not answering yet
+        status = f"unknown ({type(e).__name__})"
+    if status != "running" and messenger_containers_up():
+        return "running"
+    return status
+
+
+def ensure_messenger_up(c) -> None:
+    """Listed as installed is not enough (Miguel's 0.8.58 Mac, 8 Dec: setup ended with only Wizard in the app rail):
+    Messenger must run and be in the App Manager's links (apps.json, which the app rail and the Mac window read).
+    An install cut short (the guest stopped mid-install, the App Manager restarted) leaves it listed but not running:
+    start it, and if it can't start, install it again."""
+    status = messenger_running(c, wait=300)
+    if status != "running":
+        say("messenger listed but", status, "- starting it")
+        try:
+            c.runtipi().start(f"{MESSENGER}:{cli.STORE}")
+        except Exception as e:  # noqa: BLE001
+            say("start failed:", type(e).__name__, str(e)[:160])
+        status = messenger_running(c, wait=300)
+    if status != "running":
+        say("messenger still", status, "- installing it again")
+        subprocess.run([str(WAM), "uninstall", MESSENGER, "--force"], capture_output=True, text=True, timeout=900)
+        install_messenger(c)
+        status = messenger_running(c, wait=600)
+        if status != "running":
+            raise RuntimeError(f"Messenger is installed but {status}")
+    # The app rail lists what apps.json lists: write it now, not on the next App Manager publish.
+    r = subprocess.run([str(WAM), "links"], capture_output=True, text=True, timeout=300)
+    if r.returncode != 0:
+        raise RuntimeError("wam links: " + ((r.stderr or "") + (r.stdout or "")).strip()[-200:])
+
+
+def fetch_messenger(max_delay: int = 120) -> dict:
+    doc = messenger_decision()
+    if doc["state"] == "done":
+        # Marked done while listed but not running or not linked (before 0.8.59): bring it up now. An owner who
+        # uninstalled it has none listed, and gets nothing back.
+        try:
+            c = cli.Config()
+            if MESSENGER in installed(c):
+                ensure_messenger_up(c)
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - best effort; never a failing unit on a set-up Mac
+            say("messenger check:", type(e).__name__, str(e)[:160])
+    if doc["state"] != "due":
+        say("messenger:", doc["state"])
+        return doc
+    # Short waits (was 30 s doubling to 10 min): setup now ends in about two minutes, and one early failure (App
+    # Manager still starting) must not leave the owner without Messenger for ten.
+    delay = 10
+    tries = 0
+    while True:
+        try:
+            c = cli.Config()
+            if MESSENGER not in installed(c):
+                say("installing", MESSENGER, "from", MESSENGER_REPO)
+                write_json(MESSENGER_STATUS, {**doc, "detail": "installing", "images_on_disk": images_on_disk(),
+                                              "updated": int(time.time())})
+                tries += 1
+                doc = {**doc, "release": install_messenger(c, tries - 1)}
+            if MESSENGER not in installed(c):
+                raise RuntimeError("Messenger is not listed as installed after its install")
+            ensure_messenger_up(c)
+            remember_fresh_app(c, MESSENGER)
+            doc = {**doc, "state": "done", "detail": "", "updated": int(time.time())}
+            write_json(MESSENGER_STATUS, doc)
+            say("messenger installed")
+            return doc
+        except (Exception, SystemExit) as e:  # noqa: BLE001  (App Index or network not reachable yet, App Manager starting)
+            doc = {**doc, "detail": f"retrying: {type(e).__name__}: {str(e)[:200]}", "updated": int(time.time())}
+            write_json(MESSENGER_STATUS, doc)
+            say("messenger not installed yet:", doc["detail"])
+        time.sleep(delay)
+        delay = min(delay * 2, max_delay)
+
+
+TRUST_KEYS = ("WIZARD_TRUSTED_HOSTS", "WIZARD_TRUSTED_ORIGINS")
+
+
+def _env(path: Path) -> dict:
+    from wam.runtipi import read_env
+    try:
+        return read_env(path)
+    except OSError:
+        return {}
+
+
+def running_env(app_id: str) -> list[dict]:
+    """The environment of each running container of the app (its compose project `<id>_<store>`): what it runs with
+    now. Runtipi passes the user-config app.env to the containers itself, so its generated app-data app.env never shows
+    those values."""
+    ids = docker("ps", "-q", "--filter", f"label=com.docker.compose.project={app_id}_{cli.STORE}").stdout.split()
+    out = []
+    for cid in ids:
+        r = docker("inspect", "--format", "{{json .Config.Env}}", cid)
+        try:
+            env = json.loads(r.stdout) if r.returncode == 0 else []
+        except ValueError:
+            env = []
+        out.append(dict(v.split("=", 1) for v in env or [] if "=" in v))
+    return out
+
+
+def runs_without(c, app_id: str) -> bool:
+    """A running container of the app takes trusted hosts (or the owner login) but lacks one its user-config names.
+    A stopped app picks them up when it starts; an app whose containers take none of these settings is never stale."""
+    user = _env(c.runtipi_root / "user-config" / cli.STORE / app_id / "app.env")
+    running = running_env(app_id)
+    for k in TRUST_KEYS:
+        want = {v.strip() for v in (user.get(k) or "").split(",") if v.strip()}
+        takes = [env[k] for env in running if k in env]
+        have = {v.strip() for value in takes for v in value.split(",") if v.strip()}
+        if want and takes and want - have:
+            return True
+    owner = (user.get("WIZARD_OWNER_LOGINS") or "").strip()
+    takes = [env["WIZARD_OWNER_LOGINS"].strip() for env in running if "WIZARD_OWNER_LOGINS" in env]
+    return bool(owner and takes and owner not in takes)
+
+
+def trust_hosts() -> list[str]:
+    """`wizard-apps trust-hosts`: see the module doc. Returns the ids of the apps it restarted. Never fails on one app;
+    raises only when the App Manager or Runtipi can't be read at all (the unit retries)."""
+    keep = getattr(cli, "keep_trusted_hosts", None)
+    backfill = getattr(cli, "backfill_owner_login", None)
+    recreate = getattr(cli, "recreate_apps", None)
+    if not (keep and backfill and recreate):
+        say("trust-hosts: this App Manager has no trusted-host rules; nothing to do")
+        return []
+    c = cli.Config()
+    rt = c.runtipi()
+    stale = []
+    for app_id in sorted(cli.installed_ids(rt)):
+        try:
+            wrote = keep(c, app_id)
+            owner = backfill(c, app_id)
+            if runs_without(c, app_id):
+                stale.append(app_id)
+        except Exception as e:  # noqa: BLE001 - one app's unreadable recipe or env never stops the others
+            say("trust-hosts:", app_id, "skipped:", type(e).__name__, str(e)[:160])
+            continue
+        if wrote or owner:
+            # Only key names: the env holds secrets, never echo it.
+            say("trust-hosts:", app_id, "now trusts", ", ".join(sorted(wrote)) or "-", "owner" if owner else "")
+    if stale:
+        for app_id, result in recreate(c, rt, stale).items():
+            say("trust-hosts:", app_id, result)
+    return stale
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args[:1] == ["factory"]:
@@ -232,6 +858,12 @@ if __name__ == "__main__":
         write_status(state="preparing", detail="checking local voice")
     elif args[:1] == ["fetch-voice"]:
         fetch_voice()
+    elif args[:1] == ["fetch-messenger"]:
+        fetch_messenger()
+    elif args[:1] == ["cache-messenger"]:
+        cache_messenger_images(cli.Config())
+    elif args[:1] == ["trust-hosts"]:
+        trust_hosts()
     else:
         print(__doc__)
         sys.exit(2)

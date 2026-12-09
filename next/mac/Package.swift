@@ -11,6 +11,8 @@ let package = Package(
         .testTarget(name: "WizardRollbackRetirementTests", dependencies: ["WizardRollbackRetirement"], path: "Tests/RollbackRetirement"),
         .target(name: "WizardBundleName", path: "Shared", exclude: ["Shared.swift"], sources: ["BundleName.swift"]),
         .testTarget(name: "WizardBundleNameTests", dependencies: ["WizardBundleName"], path: "Tests/BundleName"),
+        .target(name: "WizardBringFromMac", path: "Shared", exclude: ["Shared.swift"], sources: ["BringFromMac.swift"]),
+        .testTarget(name: "WizardBringFromMacTests", dependencies: ["WizardBringFromMac"], path: "Tests/BringFromMac"),
         .target(name: "WizardHostHandover", path: "Shared", exclude: ["Shared.swift"], sources: ["HostHandover.swift"]),
         .testTarget(name: "WizardHostHandoverTests", dependencies: ["WizardHostHandover"], path: "Tests/HostHandover"),
         .target(name: "WizardAppLocation", path: "Shared", exclude: ["Shared.swift"], sources: ["AppLocation.swift"]),
@@ -25,6 +27,8 @@ let package = Package(
         .testTarget(name: "WizardDragRegionsTests", dependencies: ["WizardDragRegions"], path: "Tests/DragRegions"),
         .target(name: "WizardBundledGuestUpdate", path: "Shared", exclude: ["Shared.swift"], sources: ["BundledGuestUpdate.swift"]),
         .testTarget(name: "WizardBundledGuestUpdateTests", dependencies: ["WizardBundledGuestUpdate"], path: "Tests/BundledGuestUpdate"),
+        .target(name: "WizardFreshGuestCode", path: "Shared", exclude: ["Shared.swift"], sources: ["FreshGuestCode.swift"]),
+        .testTarget(name: "WizardFreshGuestCodeTests", dependencies: ["WizardFreshGuestCode"], path: "Tests/FreshGuestCode"),
         .target(name: "WizardShellToken", path: "Shared", exclude: ["Shared.swift"], sources: ["ShellToken.swift"]),
         .testTarget(name: "WizardShellTokenTests", dependencies: ["WizardShellToken"], path: "Tests/ShellToken"),
         .target(name: "WizardOSDownload", path: "Shared", exclude: ["Shared.swift"], sources: ["OSDownload.swift"]),
@@ -34,7 +38,7 @@ let package = Package(
         .target(name: "WizardReadyUpdate", path: "Shared", exclude: ["Shared.swift"], sources: ["ReadyUpdate.swift"]),
         .testTarget(name: "WizardReadyUpdateTests", dependencies: ["WizardReadyUpdate"], path: "Tests/ReadyUpdate"),
         .target(name: "WizardLeaseRetry", path: "Shared", exclude: ["Shared.swift"], sources: ["LeaseRetry.swift"]),
-        .testTarget(name: "WizardLeaseRetryTests", dependencies: ["WizardLeaseRetry"], path: "Tests/LeaseRetry"),
+        .testTarget(name: "WizardLeaseRetryTests", dependencies: ["WizardLeaseRetry", "WizardStandardAdmission"], path: "Tests/LeaseRetry"),
         .target(name: "WizardGuestUpdateNotice", path: "Shared", exclude: ["Shared.swift"], sources: ["GuestUpdateNotice.swift"]),
         .testTarget(name: "WizardGuestUpdateNoticeTests", dependencies: ["WizardGuestUpdateNotice"], path: "Tests/GuestUpdateNotice"),
         .target(name: "WizardLaunchSafety", path: "Shared", exclude: ["Shared.swift"], sources: ["LaunchSafety.swift"]),
@@ -44,7 +48,15 @@ let package = Package(
         .target(name: "WizardInstallLocation", path: "Shared", exclude: ["Shared.swift"], sources: ["InstallLocation.swift"]),
         .testTarget(name: "WizardInstallLocationTests", dependencies: ["WizardInstallLocation"], path: "Tests/InstallLocation"),
         .target(name: "WizardResetPlan", path: "Shared", exclude: ["Shared.swift"], sources: ["ResetPlan.swift"]),
-        .testTarget(name: "WizardResetPlanTests", dependencies: ["WizardResetPlan"], path: "Tests/ResetPlan")
+        .testTarget(name: "WizardResetPlanTests", dependencies: ["WizardResetPlan"], path: "Tests/ResetPlan"),
+        .target(name: "WizardLocalVoiceBar", path: "Shared", exclude: ["Shared.swift"], sources: ["LocalVoiceBar.swift"]),
+        .testTarget(name: "WizardLocalVoiceBarTests", dependencies: ["WizardLocalVoiceBar"], path: "Tests/LocalVoiceBar"),
+        .target(name: "WizardFirstInstallProgress", path: "Shared", exclude: ["Shared.swift"], sources: ["FirstInstallProgress.swift"]),
+        .testTarget(name: "WizardFirstInstallProgressTests", dependencies: ["WizardFirstInstallProgress"], path: "Tests/FirstInstallProgress"),
+        .target(name: "WizardEarlySetup", path: "Shared", exclude: ["Shared.swift"], sources: ["EarlySetup.swift"]),
+        .testTarget(name: "WizardEarlySetupTests", dependencies: ["WizardEarlySetup"], path: "Tests/EarlySetup"),
+        .target(name: "WizardSignInWindow", path: "Shared", exclude: ["Shared.swift"], sources: ["SignInWindow.swift"]),
+        .testTarget(name: "WizardSignInWindowTests", dependencies: ["WizardSignInWindow"], path: "Tests/SignInWindow")
     ],
     swiftLanguageModes: [.v5]
 )

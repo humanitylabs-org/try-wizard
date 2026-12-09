@@ -17,7 +17,8 @@ import FoundationNetworking
 ///   - an agent is working while the Hermes engine answers (a turn, a busy backend), a Hermes session started outside
 ///     managed launching, an agent-runtime operation in flight,
 ///   - the lease belongs to someone else or this guest can't give one at all,
-///   - anything that is not the Mac-line lease answering (the standard-install check, a token the Mac couldn't keep).
+///   - anything that is not the Mac-line lease answering (a token the Mac couldn't keep), except the standard-install
+///     check's "can't tell yet" and boot work (`standardSettling`, try-wizard#306), which wait like the lease does.
 /// A refusal that says the guest kept a half-taken lease (`maintenance_recovery_required_cancel_with_same_token`) is
 /// released with the same token first, which is what the guest asks for, then tried again.
 ///
@@ -58,13 +59,25 @@ enum WizardLeaseRetry {
         "managed_maintenance_unconfigured", "unknown_runtime_fail_closed", "owner_required", "access_required",
     ]
     static let recoveryRequired = "maintenance_recovery_required"
+    /// A standard-install guest (today's WizardOS, e.g. the 0.6.0 Mac disk) has no lease route: the Host asks it what
+    /// is running instead (Shared/StandardAdmission.swift, whose `unknownText` and `busyText` start with these).
+    /// Right after the boot the app makes for its guest update, its answers are about that boot itself
+    /// (try-wizard#306): the App Manager can't read the Agent Service yet ("couldn't check what is running"), then
+    /// its own boot-time `wam app-updates` run is "App updates". The window is frozen while the update runs, so no
+    /// owner work can start: asked again for the same window as the lease, and still final once it ends.
+    static let standardSettling = [
+        "Wizard couldn't check what is running",            // WizardStandardAdmission.unknownText
+        "Wizard is working on ",                             // WizardStandardAdmission.busyText
+    ]
 
     enum Step: Equatable { case done, retry, releaseThenRetry }
 
     /// What to do with one answer of the lease: nil (granted) or the refusal the Host got. `engineStarting`: the guest
     /// said its Hermes engine isn't reachable yet (asked only for a `working` refusal).
     static func step(_ reason: String?, elapsed: TimeInterval, window: TimeInterval = window, engineStarting: Bool = false) -> Step {
-        guard let reason, reason.hasPrefix(leasePrefix), elapsed < window else { return .done }
+        guard let reason, elapsed < window else { return .done }
+        if standardSettling.contains(where: { reason.hasPrefix($0) }) { return .retry }
+        guard reason.hasPrefix(leasePrefix) else { return .done }
         if settling.contains(where: { reason.contains($0) }) { return .retry }
         if isWorking(reason) { return engineStarting ? .retry : .done }
         if final.contains(where: { reason.contains($0) }) { return .done }

@@ -11,6 +11,8 @@ Try Wizard is Wizard for the Mac: a native Mac app that runs WizardOS in its own
   - Native Mac app changes rebuild and test only the native app and DMG.
   - The guest is rebuilt from current sources when a significant release is cut: a tester or customer build, a scheduled MVP release, a security fix, or a change that only the guest can carry.
 - **Tester builds:** every DMG or VM image handed to a tester is built from commits already on GitHub. Its release notes name the branch and commit, plus the pinned revision of every companion repo.
+- **Mac checks (James, 9 Dec 2026, #387):** quick checks gate merges: CI, the Mac release build with its hosted launch tests, and the Builder's tester. The full Fresh Mac check on Thales is advisory: it runs once a day on the newest tester build (and on demand), never blocks a merge, and files one bug when it fails. Run the quick checks on any branch of this repo with `next/mac/tools/quick-check.sh <branch>`.
+  - **A PR that changes a setup screen or step updates the Fresh Mac test in the same PR** (`next/mac/tools/fresh-mac-check.sh` and, for guest-side setup, `next/guest/fresh-guest-scenarios/`). It is the only copy of the test. See next/mac/tools/FRESH-MAC.md.
 - **Keeping secrets and private data out of the app:** host names, accounts and private download URLs live in config, never in the app or the guest image.
 
 ## Native app and guest verification (inherited from Try Omarchy)

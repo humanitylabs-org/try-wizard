@@ -1,0 +1,12 @@
+[Unit]
+Description=Compressed swap in RAM (zram), so a 4 GiB Wizard packs idle app memory away instead of running out
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=swap.target docker.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/wizard/bin/wizard-zram start
+ExecStop=/opt/wizard/bin/wizard-zram stop
+[Install]
+WantedBy=swap.target multi-user.target

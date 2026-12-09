@@ -127,4 +127,17 @@ final class AppUpdateStatusTests: XCTestCase {
         XCTAssertNil(object("ready", urgent: true, latest: nil)["urgent"])
         XCTAssertTrue(JSONSerialization.isValidJSONObject(object("ready", urgent: true)))
     }
+    func testNoticeOnlyWhenTheBarHasOne() {
+        // try-wizard#335: the page that shows the bar's notice as a notification reads it from the status; without a
+        // notice the key is absent, so the object is exactly what it was before.
+        let notice: [String: Any] = ["text": "Update 0.8.51 available — ready to restart", "state": "ready",
+                                     "button": "Update and restart", "buttonEnabled": true, "later": true, "laterEnabled": true]
+        let with = S.object(installedVersion: "0.8.50", installedBuild: "361", phase: "ready", latest: ("0.8.51", "362"),
+                            progress: nil, checkedAt: nil, waitingFor: nil, manualURL: nil, error: nil, notice: notice)
+        XCTAssertEqual((with["notice"] as? [String: Any])?["text"] as? String, "Update 0.8.51 available — ready to restart")
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(with))
+        let without = S.object(installedVersion: "0.8.50", installedBuild: "361", phase: "ready", latest: ("0.8.51", "362"),
+                               progress: nil, checkedAt: nil, waitingFor: nil, manualURL: nil, error: nil)
+        XCTAssertNil(without["notice"])
+    }
 }

@@ -1,0 +1,368 @@
+name: WizardOS disk for Mac
+
+# try-wizard#266 (James, 4 Dec 2026: "the builder should be able to release the OS ... Don't deploy old UX"): every new
+# Mac downloads its WizardOS disk from downloads.aiwizards.com/os/latest.json. Until now that was the 16 Oct 0.4.0
+# disk, built by hand, whose Wizard shell is a frozen October image that never updates. This workflow builds the disk
+# from today's WizardOS instead: next/guest/build-image.sh boots a real VM that runs the same os.sh install as a Linux
+# box (the WizardOS release's pins; afterwards the box follows WizardOS updates like any Linux Wizard).
+#
+# Jobs:
+#  1. build    self-hosted Apple Silicon Mac (labels self-hosted, macOS, ARM64, thales, try-wizard; it takes main-branch
+#              publication jobs only, never PR code). No secrets. Builds the disk (about three hours), refuses one that
+#              was not installed from a WizardOS release or still carries the October shell, splits it into parts
+#              (split-release.sh, minAppBuild below), then installs it the way a new Mac does and boots it in a real VM
+#              (os-boot-test.sh): the front door and the Wizard shell must answer. Uploads the parts as an artifact.
+#  2. publish  ubuntu-latest, environment mac-publish (main only, the temporary R2 credentials, which cover os/, os-beta/
+#              and os-dryrun/). Uploads the parts to os-beta/<version>/ (os-dryrun/ for a dry run), 4 at a time, reads
+#              each back through downloads.aiwizards.com, then writes os-beta/latest.json last (os-feed.py publish).
+#              A promotion disk (its wizardosRelease is WizardOS For everyone, releases/stable) goes to os/<version>/
+#              in the same upload and, when the promote rules below hold, os/latest.json switches right away: no
+#              server-side copy in the promote job. A tester disk (any other release) stays on os-beta/; the promote
+#              job never moves it to os/ either.
+#  3. promote  the release train for the disk, every 6 hours and after each publish: os-beta/latest.json goes to
+#              os/latest.json once it is newer than the public disk, the public Mac app (mac/appcast.xml) already
+#              accepts it (build >= the feed's minAppBuild; older apps refuse a disk newer than 0.4.0) and no
+#              release-blocker issue is open in the org. The replaced feed is kept as os/rollback/latest-before-<v>.json.
+#
+# Full or incremental (disk-plan.py, input `mode`): auto starts from the previous published disk and updates it to
+# today's WizardOS like a new Mac's first setup (build-image.sh incremental, about 10 instead of 27 minutes in the VM)
+# unless there is no previous disk, the guest base changed since it, or its chain's last full build is a week old.
+#
+# Every night (try-wizard#338, Miguel 7 Dec: a new Mac's first update should have next to nothing to do) the plan job
+# picks the next free disk version by itself and the run builds, boot-tests, publishes and promotes a disk from that
+# day's WizardOS; nobody starts it. The 6-hourly train does the same whenever WizardOS releases/stable has moved past
+# the wizardosRelease of os/ and os-beta/latest.json (os-feed.py plan), so the disk lags stable by hours, not days. By hand: Actions > WizardOS disk for Mac > Run workflow on main, with `next` or a
+# new version (0.6.0 or higher, never reused). Promotion needs no person.
+on:
+  schedule:
+    # The release train; builds a disk too when WizardOS stable is newer than the disks.
+    - cron: '17 */6 * * *'
+    # The nightly disk (NIGHTLY below must be this same line): done (about 3 h) before the European morning.
+    - cron: '23 1 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Disk to build and publish to os-beta/: next (the next free version) or a new version (0.6.0 or higher, never reused). Empty: only run the release train.'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Dry run: publish to os-dryrun/ only, never promoted'
+        type: boolean
+        default: false
+      mode:
+        description: 'auto: incremental from the previous disk when safe, else full. full: install from scratch. incremental: force it.'
+        type: choice
+        options: [auto, full, incremental]
+        default: auto
+      from_feed:
+        description: 'Incremental only, for tests: start from this feed (e.g. os/rollback/latest-before-0.6.11.json). Empty: os/latest.json.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wizardos-mac-disk
+  cancel-in-progress: false
+
+env:
+  DOWNLOADS: https://downloads.aiwizards.com
+  BUCKET: aiwizards-downloads
+  # The first Mac app build that accepts a disk above 0.4.0 (WizardOS 0.8.43 for Mac, try-wizard#266).
+  MIN_APP_BUILD: '354'
+  # The colima profile build-image.sh starts (its default); the build job stops it on every outcome.
+  COLIMA_PROFILE: wb
+  # The nightly disk's cron line (on.schedule above): only this schedule builds a disk.
+  NIGHTLY: '23 1 * * *'
+
+jobs:
+  plan:
+    name: Which disk does this run build?
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      mode: ${{ steps.mode.outputs.mode }}
+      target: ${{ steps.mode.outputs.target }}
+      base_inputs: ${{ steps.mode.outputs.base_inputs }}
+      full_build_at: ${{ steps.mode.outputs.full_build_at }}
+      chain: ${{ steps.mode.outputs.chain }}
+      from_feed: ${{ steps.mode.outputs.from_feed }}
+      from_disk: ${{ steps.mode.outputs.from_disk }}
+      from_release: ${{ steps.mode.outputs.from_release }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Pick the version (nightly and `next`) or check the one typed in
+        id: plan
+        env:
+          # Never interpolated into a script: read as variables and checked by os-feed.py.
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          WANTED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 next/guest/os-feed.py plan --event "$EVENT" --schedule "${SCHEDULE:-}" --nightly "$NIGHTLY" \
+            --version "${WANTED:-}"
+      - name: Full or incremental?
+        id: mode
+        if: steps.plan.outputs.version != ''
+        env:
+          MODE: ${{ inputs.mode || 'auto' }}
+          FROM_FEED: ${{ inputs.from_feed }}
+        run: |
+          set -euo pipefail
+          python3 next/guest/disk-plan.py plan --mode "$MODE" --from-feed "${FROM_FEED:-}"
+
+  build:
+    name: Build the disk (self-hosted Apple Silicon, no secrets)
+    needs: plan
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.version != ''
+    runs-on: [self-hosted, macOS, ARM64, thales, try-wizard]
+    timeout-minutes: 330
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check the version
+        id: version
+        env:
+          # Picked and checked by the plan job; checked again here, never interpolated into a script.
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must look like 0.6.0"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Build the disk from today's WizardOS (full or incremental)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          # From the plan job (disk-plan.py); never interpolated into a script.
+          BUILD_MODE: ${{ needs.plan.outputs.mode }}
+          TARGET_RELEASE: ${{ needs.plan.outputs.target }}
+          BASE_INPUTS: ${{ needs.plan.outputs.base_inputs }}
+          FULL_BUILD_AT: ${{ needs.plan.outputs.full_build_at }}
+          CHAIN: ${{ needs.plan.outputs.chain }}
+          FROM_FEED: ${{ needs.plan.outputs.from_feed }}
+          FROM_DISK: ${{ needs.plan.outputs.from_disk }}
+          FROM_RELEASE: ${{ needs.plan.outputs.from_release }}
+        run: |
+          set -euo pipefail
+          for tool in colima docker xcrun xz python3 curl; do
+            command -v "$tool" > /dev/null || { echo "::error::the build Mac has no $tool"; exit 1; }
+          done
+          # Inside colima's shared mount (the home folder); one folder per run, removed by the last step.
+          W="$HOME/wizard-os-build/$VERSION-$GITHUB_RUN_ID"
+          echo "W=$W" >> "$GITHUB_ENV"
+          if [[ "$BUILD_MODE" == incremental ]]; then
+            # The previous disk, updated to WizardOS $TARGET_RELEASE like a new Mac's first setup, then packed.
+            VER="$VERSION" W="$W" BUILD_SOURCE_SHA="$GITHUB_SHA" bash next/guest/build-image.sh incremental
+          else
+            # Empty pins: os.sh installs the WizardOS release exactly as on a Linux box (build-image.sh).
+            BUILD_MODE=full VER="$VERSION" W="$W" WAM_COMMIT= WAM_IMAGE= BUILD_SOURCE_SHA="$GITHUB_SHA" \
+              bash next/guest/build-image.sh all
+          fi
+
+      - name: Refuse a disk that is not today's WizardOS
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD_MODE: ${{ needs.plan.outputs.mode }}
+          TARGET_RELEASE: ${{ needs.plan.outputs.target }}
+        run: |
+          set -euo pipefail
+          python3 - "$W/out/provision-$VERSION.json" "$W/work/provision-containers.txt" <<'PY'
+          import json, os, sys
+          p = json.load(open(sys.argv[1]))
+          if p.get("result") != "ok":
+              sys.exit(f"::error::provisioning did not finish: {p.get('error')}")
+          if not p.get("wizardos_release"):
+              sys.exit("::error::the disk was not installed from a WizardOS release (release-pins.json missing)")
+          if "wizard-shell:mac-mvp" in open(sys.argv[2]).read():
+              sys.exit("::error::the disk carries the October Mac shell image")
+          rel, want = p["wizardos_release"], os.environ.get("TARGET_RELEASE", "")
+          key = lambda v: tuple(int(x) for x in v.split("."))
+          # Incremental: exactly the release it updated to. Full: os.sh's stable, which may have moved on since the plan.
+          if os.environ.get("BUILD_MODE") == "incremental" and rel != want:
+              sys.exit(f"::error::the incremental disk carries WizardOS {rel}, not {want}")
+          if want and key(rel) < key(want):
+              sys.exit(f"::error::the disk carries WizardOS {rel}, older than stable {want}")
+          print(f"WizardOS release {rel} ({os.environ.get('BUILD_MODE') or 'full'} build)")
+          PY
+          echo "Disk $VERSION carries WizardOS $(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["wizardos_release"])' "$W/out/provision-$VERSION.json")" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Split into download parts
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          MIN_APP_BUILD="$MIN_APP_BUILD" bash next/guest/split-release.sh "$W/out/wizard-os-$VERSION.tar.xz" "$W/feed" 240 "$VERSION/"
+          cp "$W/out/provision-$VERSION.json" "$W/feed/"
+
+      - name: Install it like a new Mac and boot it
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash next/guest/os-boot-test.sh "$W/out/wizard-os-$VERSION.tar.xz" "$W/boot"
+
+      - name: Keep the boot console
+        if: always() && env.W != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wizardos-disk-evidence
+          path: |
+            ${{ env.W }}/boot/boot-console.log
+            ${{ env.W }}/work/provision-console.log
+            ${{ env.W }}/feed/latest.json
+            ${{ env.W }}/feed/provision-*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Hand the parts to publish
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wizardos-disk
+          path: ${{ env.W }}/feed
+          compression-level: 0
+          retention-days: 3
+
+      - name: Clean up
+        if: always() && env.W != ''
+        run: rm -rf "$W"
+
+      # build-image.sh starts colima profile wb and leaves it running; stop it on every outcome (also a failed or
+      # cancelled build) so the Thales runner never keeps a VM up between runs.
+      - name: Stop the build VM (colima wb)
+        if: always()
+        run: |
+          if command -v colima > /dev/null && colima status -p "$COLIMA_PROFILE" > /dev/null 2>&1; then
+            colima stop -p "$COLIMA_PROFILE" || colima stop -f -p "$COLIMA_PROFILE"
+          fi
+
+  publish:
+    name: Publish to os-beta/, and os/ for a promotion disk (mac-publish)
+    needs: build
+    runs-on: ubuntu-latest
+    environment: mac-publish
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Download the parts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wizardos-disk
+          path: feed
+      - name: Public Mac app build and release-blocker issues (direct promotion)
+        id: read
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The read job's checks, made here so os/latest.json can switch in this job. Unreadable: no direct promotion
+          # (the parts still go to os/, the promote job decides).
+          live=$(curl -fsS "$DOWNLOADS/mac/appcast.xml?train=$GITHUB_RUN_ID" \
+            | grep -o '<sparkle:version>[0-9]*</sparkle:version>' | tr -dc '0-9\n' | sort -n | tail -1 || true)
+          held=$(gh api -X GET search/issues -f q="org:${GITHUB_REPOSITORY%%/*} label:release-blocker state:open is:issue" --jq .total_count || true)
+          if [[ ! "$live" =~ ^[0-9]+$ || ! "$held" =~ ^[0-9]+$ ]]; then
+            echo "Could not read the public Mac app build or release-blockers: no direct promotion" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif (( held > 0 )); then
+            echo "HELD: $held open release-blocker issue(s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "public_build=$live" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload, read back, then switch the tester feed (and os/ for a promotion disk)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.R2_SESSION_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          AWS_PAGER: ''
+          CHANNEL: ${{ inputs.dry_run && 'os-dryrun' || 'os-beta' }}
+          PUBLIC_BUILD: ${{ steps.read.outputs.public_build }}
+        run: |
+          set -euo pipefail
+          for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+            [[ -n "${!v}" ]] || { echo "::error::the R2 credentials are not all set in environment mac-publish"; exit 1; }
+          done
+          python3 next/guest/os-feed.py publish feed --channel "$CHANNEL" --public auto --public-build "${PUBLIC_BUILD:-}"
+
+  read:
+    name: Is a tester disk due for everyone?
+    needs: publish
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && !inputs.dry_run
+      && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      public_build: ${{ steps.read.outputs.public_build }}
+    steps:
+      - name: Public Mac app build and release-blocker issues
+        id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          live=$(curl -fsS "$DOWNLOADS/mac/appcast.xml?train=$GITHUB_RUN_ID" \
+            | grep -o '<sparkle:version>[0-9]*</sparkle:version>' | tr -dc '0-9\n' | sort -n | tail -1 || true)
+          [[ "$live" =~ ^[0-9]+$ ]] || { echo "::error::could not read the live mac/appcast.xml build"; exit 1; }
+          # Fails closed: an unreadable answer stops the promotion.
+          held=$(gh api -X GET search/issues -f q="org:${GITHUB_REPOSITORY%%/*} label:release-blocker state:open is:issue" --jq .total_count)
+          [[ "$held" =~ ^[0-9]+$ ]] || { echo "::error::could not read release-blocker issues"; exit 1; }
+          if (( held > 0 )); then echo "HELD: $held open release-blocker issue(s)" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          echo "public_build=$live" >> "$GITHUB_OUTPUT"
+
+  promote:
+    name: Promote the tester disk to os/ (mac-publish)
+    needs: read
+    # !cancelled(): on a train-only run build and publish are skipped, and without it GitHub skips this job too.
+    if: "!cancelled() && needs.read.result == 'success' && needs.read.outputs.public_build != ''"
+    runs-on: ubuntu-latest
+    environment: mac-publish
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Copy the tester disk to os/, read back, then switch os/latest.json
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.R2_SESSION_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: 'true'
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          AWS_PAGER: ''
+          PUBLIC_BUILD: ${{ needs.read.outputs.public_build }}
+        run: |
+          set -euo pipefail
+          for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+            [[ -n "${!v}" ]] || { echo "::error::the R2 credentials are not all set in environment mac-publish"; exit 1; }
+          done
+          python3 next/guest/os-feed.py promote --public-build "$PUBLIC_BUILD"

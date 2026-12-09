@@ -1,6 +1,64 @@
 #!/bin/bash
+# The guest's setup page and front door (wizard-setup.service). The page itself is WizardOS's: the WizardOS release
+# pins humanitylabs-org/wizard-setup and every WizardOS install/update puts that copy at
+# ~wizard/.local/share/wizard-setup/current (`wam setup-page`), so onboarding fixes ship as WizardOS updates, not Mac
+# app releases. A WizardOS copy hands over to a newer `current` by itself once setup is idle (its server.py).
+# A disk from before that carried its own copy (/opt/wizard/setup), which cannot hand over: it runs here as a child
+# until WizardOS has installed a copy and setup is done or idle (setup.json untouched for SETUP_IDLE seconds), then
+# this script switches to WizardOS's copy. The state lives in setup.json, so the new copy carries on.
 set -euo pipefail
-. /opt/wizard/bin/wizard-env
+. "${WIZARD_ENV_FILE:-/opt/wizard/bin/wizard-env}"
 export WIZARD_SETUP_HOST=127.0.0.1 WIZARD_SETUP_PORT=8930
 export WIZARD_SHELL_ORIGIN="http://127.0.0.1:8924" # authenticated local-owner ingress
-exec /usr/bin/python3 /opt/wizard/setup/server.py
+CURRENT=${WIZARD_SETUP_CURRENT:-/home/wizard/.local/share/wizard-setup/current}
+DISK=${WIZARD_SETUP_DISK:-/opt/wizard/setup}
+PY=${WIZARD_SETUP_PYTHON:-/usr/bin/python3}
+CHECK=${SETUP_CHECK:-30}; IDLE=${SETUP_IDLE:-600}
+
+wizardos_copy() { [ -f "$CURRENT/wizard-setup.json" ] && [ -f "$CURRENT/server.py" ] && [ -f "$CURRENT/static/index.html" ]; }
+
+setup_idle() {   # setup done, nothing saved for IDLE seconds, or nothing done in WizardOS's setup yet
+  "$PY" - "${WIZARD_ROOT:-/var/lib/wizard}/setup.json" "$IDLE" <<'PY'
+import json, os, sys, time
+path, idle = sys.argv[1], float(sys.argv[2])
+try:
+    st = os.stat(path)
+    state = json.load(open(path))
+except (OSError, ValueError):
+    sys.exit(0)                     # no setup started yet
+if not isinstance(state, dict) or state.get("done") or time.time() - st.st_mtime >= idle:
+    sys.exit(0)
+# Only the answers a Mac gave while WizardOS installed (name, brain, its wake-up check): the owner has not moved past
+# them in this copy yet, so WizardOS's copy carries on from setup.json (try-wizard#376: a fresh Mac kept the disk's old
+# copy, with its phone step, because the handed-over answers counted as setup in progress).
+past = ("bring", "firstSessionId", "firstSessionOpened", "finishedAt")
+sys.exit(1 if any(state.get(k) for k in past) else 0)
+PY
+}
+
+said=
+while :; do
+  if wizardos_copy; then
+    echo "wizard-setup: WizardOS copy $(readlink "$CURRENT" 2>/dev/null || echo current)"
+    exec "$PY" "$CURRENT/server.py"
+  fi
+  if [ -f "$DISK/server.py" ]; then
+    echo "wizard-setup: no WizardOS copy yet; the disk's copy ($DISK) until WizardOS installs one"
+    "$PY" "$DISK/server.py" & pid=$!
+    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; exit 0' TERM INT
+    while kill -0 "$pid" 2>/dev/null; do
+      sleep "$CHECK" & wait $! || true
+      if wizardos_copy && setup_idle; then
+        echo "wizard-setup: WizardOS installed the setup page; switching to it"
+        kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+        trap - TERM INT
+        exec "$PY" "$CURRENT/server.py"
+      fi
+    done
+    wait "$pid" && rc=0 || rc=$?
+    exit "$rc"
+  fi
+  # Neither yet (WizardOS is still installing it): wait here rather than exit, so systemd's start limit never gives up.
+  [ -n "$said" ] || { echo "wizard-setup: waiting for WizardOS to install the setup page (wam setup-page)" >&2; said=1; }
+  sleep 3
+done

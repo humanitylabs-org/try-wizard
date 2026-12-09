@@ -1,6 +1,8 @@
 [Unit]
 Description=Wizard local VM owner ingress (loopback/vsock only)
 After=network.target docker.service tailscaled.service
+# Not while the image is built (os.sh installs Tailscale and the apps then); from the first real boot on.
+ConditionKernelCommandLine=!wizard.provision=1
 [Service]
 # The shell port, the owner's tailnet login and Serve's path table (wizard-local-routes) before nginx reads them.
 ExecStartPre=/opt/wizard/bin/wizard-local-routes

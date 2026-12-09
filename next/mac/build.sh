@@ -24,8 +24,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$HOST/Contents/MacOS" 
 
 mkdir -p "$APP/Contents/Frameworks"
 ditto "$SPARKLE_DIR/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
-"${SWIFTC[@]}" Shared/Shared.swift Shared/LoopbackOwner.swift Shared/DiskIdentity.swift Shared/Brand.swift Shared/UpdateContract.swift Shared/StandardAdmission.swift Shared/LeaseRetry.swift Shared/GuestPatchCommand.swift Shared/HostTermination.swift Shared/ResetPlan.swift Shared/ResetFlow.swift Host/OSUpdates.swift Host/main.swift -framework Virtualization -framework AppKit -framework IOKit -o "$HOST/Contents/MacOS/Wizard Host"
-"${SWIFTC[@]}" Shared/Shared.swift Shared/LoopbackOwner.swift Shared/DiskIdentity.swift Shared/Brand.swift Shared/UpdateContract.swift Shared/ShellToken.swift Shared/OSDownload.swift Shared/AppUpdateStatus.swift Shared/ReadyUpdate.swift Shared/BackupContract.swift Shared/DownloadDestinations.swift Shared/FrontDoorHandoff.swift Shared/RollbackRetirement.swift Shared/DragRegions.swift Shared/BundledGuestUpdate.swift Shared/GuestUpdateNotice.swift Shared/LaunchSafety.swift Shared/ResetPlan.swift Shared/ResetFlow.swift Shared/InstallLocation.swift Shared/BundleName.swift Shared/DockApps.swift Shared/NowPlaying.swift Shared/AppLocation.swift Shared/HostHandover.swift App/WizardBackup.swift App/WizardKeys.swift App/MeetingCapture.swift App/MeetingUI.swift App/WizardGuestActivation.swift App/WizardRollbackCleanup.swift App/WizardDockApps.swift App/WizardUpdater.swift App/WizardNowPlaying.swift App/main.swift -F "$SPARKLE_DIR" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks -framework Security -framework UniformTypeIdentifiers -framework CryptoKit -framework WebKit -framework AppKit -framework ServiceManagement -framework Carbon -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework ScreenCaptureKit -framework ApplicationServices -framework CoreLocation -framework MediaPlayer -o "$APP/Contents/MacOS/Wizard"
+"${SWIFTC[@]}" Shared/Shared.swift Shared/LoopbackOwner.swift Shared/DiskIdentity.swift Shared/Brand.swift Shared/UpdateContract.swift Shared/StandardAdmission.swift Shared/LeaseRetry.swift Shared/GuestPatchCommand.swift Shared/HostTermination.swift Shared/ResetPlan.swift Shared/ResetFlow.swift Shared/BringFromMac.swift Host/OSUpdates.swift Host/main.swift -framework Virtualization -framework AppKit -framework IOKit -o "$HOST/Contents/MacOS/Wizard Host"
+"${SWIFTC[@]}" Shared/Shared.swift Shared/LoopbackOwner.swift Shared/DiskIdentity.swift Shared/Brand.swift Shared/UpdateContract.swift Shared/ShellToken.swift Shared/OSDownload.swift Shared/AppUpdateStatus.swift Shared/ReadyUpdate.swift Shared/BackupContract.swift Shared/DownloadDestinations.swift Shared/FrontDoorHandoff.swift Shared/RollbackRetirement.swift Shared/DragRegions.swift Shared/BundledGuestUpdate.swift Shared/FreshGuestCode.swift Shared/GuestUpdateNotice.swift Shared/LaunchSafety.swift Shared/ResetPlan.swift Shared/ResetFlow.swift Shared/InstallLocation.swift Shared/LocalVoiceBar.swift Shared/FirstInstallProgress.swift Shared/EarlySetup.swift Shared/SignInWindow.swift Shared/BundleName.swift Shared/DockApps.swift Shared/NowPlaying.swift Shared/AppLocation.swift Shared/HostHandover.swift App/WizardBackup.swift App/WizardEarlySetupPage.swift App/WizardSignIn.swift App/WizardKeys.swift App/MeetingCapture.swift App/MeetingUI.swift App/WizardGuestActivation.swift App/WizardRollbackCleanup.swift App/WizardDockApps.swift App/WizardUpdater.swift App/WizardNowPlaying.swift App/main.swift -F "$SPARKLE_DIR" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks -framework Security -framework UniformTypeIdentifiers -framework CryptoKit -framework WebKit -framework AppKit -framework ServiceManagement -framework Carbon -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework ScreenCaptureKit -framework ApplicationServices -framework CoreLocation -framework MediaPlayer -o "$APP/Contents/MacOS/Wizard"
 # Stop here rather than ship an app that macOS 14 kills at launch (a required symbol it doesn't have).
 python3 check-launch-symbols.py "$APP/Contents/MacOS/Wizard" "$HOST/Contents/MacOS/Wizard Host"
 
@@ -135,17 +135,47 @@ du -sh "$APP"
 
 if [[ "${DMG:-1}" == 1 ]]; then
   STAGE=$OUT/obj/dmg; rm -rf "$STAGE"; mkdir -p "$STAGE"
-  # try-wizard#250: no /Applications shortcut. Some Macs (macOS 26/27) hold an ad-hoc app in /Applications before it
-  # starts; opened from here, WizardOS installs itself into ~/Applications (Shared/InstallLocation.swift).
-  ditto "$APP" "$STAGE/WizardOS.app"
+  # try-wizard#250: no /Applications shortcut and no app to double-click. Some Macs (macOS 26/27) hold an ad-hoc, not
+  # yet notarized app at _dyld_start in /Applications and when it is opened from the DMG, before any of our code
+  # runs; the same bytes start from ~/Applications when something else put them there without quarantine. So the DMG
+  # offers "Install WizardOS": a package Apple's Installer runs (for this user only, no admin password) that writes
+  # WizardOS.app into ~/Applications and opens it (install/postinstall). The app bundle stays in the DMG under the
+  # hidden name .WizardOS.app for what reads it there: the release checks (codesign of the DMG's app, the launch
+  # test's /Applications passes) and the aiwizards.com/mac Terminal installer. Not `chflags hidden`: on HFS+ that is
+  # a com.apple.FinderInfo xattr, which `codesign --verify --strict` rejects and every copy would carry.
+  ditto "$APP" "$STAGE/.WizardOS.app"
+  PKGROOT=$OUT/obj/pkgroot; PKGSCRIPTS=$OUT/obj/pkgscripts; PKGS=$OUT/obj/pkgs
+  rm -rf "$PKGROOT" "$PKGSCRIPTS" "$PKGS"; mkdir -p "$PKGROOT" "$PKGSCRIPTS" "$PKGS"
+  ditto "$APP" "$PKGROOT/WizardOS.app"
+  install -m 755 "$SRC/install/postinstall" "$PKGSCRIPTS/postinstall"
+  # Installer must write ~/Applications/WizardOS.app, never "relocate" onto another copy with the same bundle id
+  # (one in /Applications, or the DMG itself): every bundle in the package is marked not relocatable.
+  pkgbuild --analyze --root "$PKGROOT" "$OUT/obj/component.plist"
+  python3 - "$OUT/obj/component.plist" <<'PY'
+import plistlib, sys
+p = sys.argv[1]
+with open(p, 'rb') as f:
+    bundles = plistlib.load(f)
+assert bundles and any(b.get('RootRelativeBundlePath') == 'WizardOS.app' for b in bundles), bundles
+for b in bundles:
+    b['BundleIsRelocatable'] = False
+with open(p, 'wb') as f:
+    plistlib.dump(bundles, f)
+PY
+  pkgbuild --root "$PKGROOT" --component-plist "$OUT/obj/component.plist" --scripts "$PKGSCRIPTS" \
+    --identifier org.humanitylabs.wizard.mvp.install --version "$VER" --install-location /Applications \
+    "$PKGS/WizardOS-app.pkg"
+  sed "s/@VERSION@/$VER/g" "$SRC/install/distribution.xml" > "$OUT/obj/distribution.xml"
+  productbuild --distribution "$OUT/obj/distribution.xml" --package-path "$PKGS" "$STAGE/Install WizardOS.pkg"
   cat > "$STAGE/How to install WizardOS.txt" <<'TXT'
-To install WizardOS, double-click WizardOS in this window.
+To install WizardOS, double-click Install WizardOS in this window, then Continue and Install.
 
-The first time, macOS may say it can't check the app: open System Settings > Privacy & Security, choose Open Anyway,
-then double-click WizardOS here again.
+The first time, macOS may say it can't check "Install WizardOS": open System Settings > Privacy & Security, choose
+Open Anyway, then confirm. No admin password is needed.
 
-WizardOS then installs itself into the Applications folder in your home folder (~/Applications) and opens from there.
-Please don't drag it into the main Applications folder: on some Macs (macOS 26 and 27) an app that is not yet
+It installs WizardOS for you only, into the Applications folder in your home folder (~/Applications), and opens it.
+Next time, open WizardOS from there (or from the Dock).
+Please don't copy WizardOS into the main Applications folder: on some Macs (macOS 26 and 27) an app that is not yet
 notarized by Apple never opens from there.
 TXT
   rm -f "$OUT/Wizard-$VER.dmg"

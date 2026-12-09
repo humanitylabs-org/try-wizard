@@ -1,0 +1,34 @@
+#!/bin/bash
+# wizard-update-to <version>: start the update to exactly WizardOS <version> (run as the owner, wizard; wizard-ctl
+# update-to). A fresh Mac's first setup ends on the release whose setup page the Mac showed (Miguel, 8 Dec 2026: a
+# fresh Mac stayed on its disk's 0.3.707 while the page it showed was 0.3.710's). `wam updates --apply` only takes the
+# channel's pointer, which may lag behind the release the Mac resolved, so this calls the App Manager's own
+# updates.apply(target=<version>) through the owner's `wam` launcher (its folder, Python and release pins): the same
+# install path as Update now, pinned to <version> (WIZARD_RELEASE), never older than what is installed.
+# Prints apply's JSON ({"started": true, ...}) or {"error": ...}.
+set -u
+v=${1:-}
+[[ "$v" =~ ^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] || { echo '{"error": "update-to <version>"}'; exit 0; }
+w=${WAM_LAUNCHER:-$HOME/.local/bin/wam}
+# The App Manager's release mirror can trail wizard-os by a few minutes after a cut or promotion: wait for <version>
+# there (at most UPDATE_TO_WAIT seconds, default 8 min) so the installer does not fail on a missing release file.
+base=${WIZARD_RELEASE_BASE:-https://raw.githubusercontent.com/humanitylabs-org/wizard-app-manager/main/releases}
+end=$(( $(date +%s) + ${UPDATE_TO_WAIT:-480} ))
+until curl -fs --max-time 15 -o /dev/null "$base/$v.json"; do
+  (( $(date +%s) < end )) || { echo "{\"error\": \"WizardOS $v is not in the release mirror yet\"}"; exit 0; }
+  sleep 20
+done
+grep -q -- '-m wam "\$@"' "$w" 2>/dev/null || { echo '{"error": "no App Manager launcher"}'; exit 0; }
+export WIZARD_UPDATE_TO="$v" WIZARD_UPDATE_TO_PY='
+import json, os, sys
+from wam import updates
+v = os.environ["WIZARD_UPDATE_TO"]
+st = updates.status(fresh=True)
+inst = st.get("installed")
+if inst and updates._key(inst) >= updates._key(v):
+    print(json.dumps({**st, "started": False, "update_available": False, "note": f"{inst} is installed (not older than {v})"}))
+    sys.exit(0)
+print(json.dumps(updates.apply(target=v, anyway=True)))
+'
+out=$(bash <(sed 's/-m wam "\$@"/-c "$WIZARD_UPDATE_TO_PY"/' "$w") </dev/null 2>/dev/null)
+if [ -n "$out" ]; then printf '%s\n' "$out" | tail -1; else echo '{"error": "the App Manager did not answer"}'; fi

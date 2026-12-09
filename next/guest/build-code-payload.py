@@ -4,7 +4,7 @@
 Since the Mac release moved to GitHub Actions (try-wizard#102) a release had no guest update, so fixes in
 next/guest/overlay never reached a Mac that updates. The full mac-stack-v1 payload (build-runtime-payload.py:
 Service image, managed Hermes image, WAM) can only be built on the owned arm64 build machine. This one is code
-only: this repo's guest files for the setup page (front door) and the Mac window door, a few hundred KB, no
+only: this repo's guest files for the setup launcher (front door) and the Mac window door, a few hundred KB, no
 images and no agent changes. The app's existing guest update installs it (next/mac/UPDATER.md, Bounded guest
 activation): stopped-disk copy first, put back on failure.
 
@@ -33,13 +33,27 @@ INSTALLER = ('upgrade-mvp-stack.py', 'code-update.py', 'stack-preservation.py')
 # Left out on purpose: the agent side (product-plugin, wizard-product-configure, wizard-runtime-configure,
 # wizard-agent-ssh-migrate, agent-runtime) needs configure runs and image changes that only the full payload makes.
 CODE = (
-    # The setup page and front door (wizard-setup.service) and the tools it calls.
-    'opt/wizard/setup',
+    # The setup page's launcher (wizard-setup.service) and the tools it calls. The page itself is WizardOS's
+    # (humanitylabs-org/wizard-setup, pinned in the WizardOS release, installed by `wam setup-page`): this payload no
+    # longer carries it, so onboarding fixes ship as WizardOS updates. A disk that has no WizardOS copy yet keeps
+    # running the copy it carried (/opt/wizard/setup) until WizardOS installs one (wizard-setup-start).
     'opt/wizard/bin/wizard-setup-start',
     'opt/wizard/bin/wizard-env',
     'opt/wizard/bin/wizard-open-url',
     'opt/wizard/bin/wizard-import-hermes',
     'opt/wizard/bin/wizard-apps',
+    # The Mac's control channel: a tester install (mac.sh beta) moves the guest to the For testers channel with it.
+    'opt/wizard/bin/wizard-ctl',
+    # First setup ends on exactly the release whose setup page the Mac showed (wizard-ctl update-to).
+    'opt/wizard/bin/wizard-update-to',
+    # Messenger on a new Mac (try-wizard#308): installed once at first launch; a Mac already set up gets nothing.
+    'etc/systemd/system/wizard-messenger.service',
+    # ...and checked again whenever setup.json changes (a Mac whose setup finishes on this boot gets it too).
+    'etc/systemd/system/wizard-messenger.path',
+    # Apps installed before the Tailscale sign-in trust the tailnet name after it (try-wizard#325): `wizard-apps
+    # trust-hosts` at boot and on every App Manager publish.
+    'etc/systemd/system/wizard-app-trust.service',
+    'etc/systemd/system/wizard-app-trust.path',
     'opt/wizard/bin/wizard-phone-access',
     'opt/wizard/private-access',
     # The Mac window door (wizard-local-proxy.service) with the route generator and units it needs since #98.
@@ -58,9 +72,17 @@ CODE = (
     # TCP packets small enough for every path through the Mac's NAT, so TLS to Nous works (try-wizard#208).
     'opt/wizard/net',
     'etc/systemd/system/wizard-net-mss.service',
+    # Compressed swap in RAM, so a 4 GiB Wizard with its usual apps has room to start chat turns (try-wizard#265).
+    'opt/wizard/bin/wizard-zram',
+    'etc/systemd/system/wizard-zram.service',
     # The agent runtime may write new agents (the private Tinfoil agent setup makes) into the store (try-wizard#254).
     # It takes effect when the VM restarts at the end of the update; the runtime holds the update's lease meanwhile.
     'etc/systemd/system/wizard-agent-runtime.service.d',
+    # Freed space goes back to the Mac's disk.img (try-wizard#377): hourly fstrim, unmasked and enabled on install.
+    'etc/systemd/system/fstrim.timer.d/50-wizard-hourly.conf',
+    # The Importer's "On this Mac" door (wizard-importer): Hermes and Claude Code on the Mac, bring-* commands only.
+    'opt/wizard/bin/wizard-mac-bridge',
+    'etc/systemd/system/wizard-mac-bridge.service',
 )
 # Files only a Mac app's own guest update installs, never the guest image (build-image.sh copies overlay/ whole, and an
 # older Mac app may boot a newer image). host-capabilities.json says what this Mac app does for the guest: its own
@@ -106,6 +128,17 @@ def revision():
         return 'unknown'
 
 
+def commit_time(rev):
+    """Commit time (Unix seconds) of the source the payload is built from, or None. A Mac compares it with the disk's
+    (try-wizard#390): a disk built from later code than the app keeps its own files."""
+    try:
+        out = subprocess.check_output(['git', '-C', str(REPO), 'log', '-1', '--format=%ct', rev], text=True,
+                                      stderr=subprocess.DEVNULL).strip()
+        return int(out) if out.isdigit() else None
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def build(out, source_rev=None):
     out = Path(out)
     if out.exists():
@@ -130,9 +163,14 @@ def build(out, source_rev=None):
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         files['overlay/' + rel] = sha(dst)
+    source = source_rev or revision()
+    sources = {'source': source}
+    when = commit_time(source)
+    if when is not None:
+        sources['sourceTime'] = when
     bom = {'schema': 1, 'kind': 'code-only', 'architecture': 'arm64',
-           'sources': {'source': source_rev or revision()},
-           'recipe': 'try-wizard guest files only (setup page and Mac window door); no images, no agent changes',
+           'sources': sources,
+           'recipe': 'try-wizard guest files only (setup launcher and Mac window door); no images, no agent changes',
            'files': dict(sorted(files.items()))}
     (out / 'runtime-bom.json').write_text(json.dumps(bom, indent=2, sort_keys=True) + '\n')
     return bom

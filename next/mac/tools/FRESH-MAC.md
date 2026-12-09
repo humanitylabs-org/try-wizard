@@ -1,0 +1,53 @@
+# Fresh Mac check and quick Mac checks
+
+James, 9 Dec 2026 (try-wizard#387): quick checks gate merges; the full fresh-Mac run is advisory and happens once a
+day. The Builder owns this test and it lives only here (Archimedes' private Thales harness is retired), so there is no
+second copy to drift.
+
+## Quick checks (what a merge waits for)
+
+For a pull request that touches `next/mac/` or `next/guest/`: CI (Tests and Build on macos-15), the Mac release build
+(`release.yml` in check mode) with its hosted fresh-Mac launch tests and, for real releases, the upgrade test, plus the
+Builder's tester. Nothing else.
+
+Run them on any branch of this repository before handing work to the Builder:
+
+    next/mac/tools/quick-check.sh <branch>
+
+It dispatches `ci.yml` and `release.yml` on the branch (a branch dispatch of `release.yml` builds and launch-tests like
+a pull request; nothing is signed or published), waits, and prints both runs. Side work that passed it can be taken
+as it is.
+
+## Full fresh-Mac check (advisory)
+
+`.github/workflows/fresh-mac.yml` sets a Wizard.app up like a new owner's Mac on Thales, end to end:
+`next/mac/tools/fresh-mac-check.sh` (steps install, boot, guest, name, brain, phone, chat, store, install-app,
+messenger). Guest-side scenarios for the same flow are `next/guest/fresh-guest-scenarios/` (`fresh-guest.yml`).
+
+- **Once a day** (05:23 UTC) on the newest tester build: the newest `mac-beta` DMG and the `os-beta` disk.
+- **On demand:** Actions > Fresh Mac check > Run workflow on main, with `pr=<n>`, `dmg_url=<published DMG>`, or nothing
+  (the newest tester build); `full` starts from zero. `gh workflow run fresh-mac.yml -f pr=<n>`.
+- **Never blocks anything.** A PR run sets the commit status `Fresh Mac check (advisory)`, information only; `main`
+  keeps no required check for it.
+- **A failing daily run files one bug.** Verdict FAIL (a product failure) opens one try-wizard `bug` with the failing
+  steps, the screenshot names and the log tail, or adds a comment to the open bug with the same failing steps
+  (`next/mac/tools/fresh-mac-file-bug.py`). BLOCKED (no brain key) and TEST-FAULT are never filed.
+- **Waits like a person** (`next/mac/tools/fresh-mac-wait.sh`, tested on Linux by `tests/test-fresh-mac-wait.py`).
+  Every step waits until its screen reports ready (setup `/api/state` answers 200 twice in a row and the field is
+  shown in the window), acts, and when the action does not take, waits for ready again and retries. Only a step still
+  not done at its time limit is a FAIL. A step the test itself could not drive (the window's QA hook does not answer,
+  an answer it can't read) is **TEST-FAULT**: fix the test, never file it as a product bug.
+- **Starts from a saved installed Mac.** A from-zero run whose disk downloaded, booted and took its bundled guest update
+  saves the data home under `WizardCI/fresh-mac-snapshot/disk-<version>` on Thales's media disk, then restarts the
+  app and carries on. Later runs start from that copy (an APFS clone) and skip the download and first boot. A run goes
+  from zero again when the disk version changes, once the snapshot is a week old, or with `full`.
+- Verdicts: PASS (exit 0), FAIL (1), BLOCKED (2), TEST-FAULT (3). Evidence: the `fresh-mac-check-evidence` artifact
+  (`VERDICT.md`, `results.json`, screenshots, host and guest updater logs) and `Acceptance/fresh-mac-check/run-<id>/`
+  on Thales.
+
+## Changing the setup flow
+
+**A pull request that changes a setup screen or step updates this test in the same pull request**:
+`fresh-mac-check.sh` (and the field ids it waits for) and, for guest-side changes, the scenario in
+`next/guest/fresh-guest-scenarios/`. A change that leaves the test behind makes the daily run fail as a TEST-FAULT or
+a false FAIL the next morning.

@@ -15,7 +15,7 @@ name: Mac release
 #              CLOUDFLARE_ACCOUNT_ID: temporary R2 S3 credentials scoped to mac/, mac-beta/ and mac-dryrun/ (7 days at most,
 #              try-wizard#115). Uploads with the runner's aws CLI to downloads.aiwizards.com/<channel>/<build>/,
 #              never overwrites a versioned key, checks every file byte for byte through the public URL, then
-#              switches the appcast last (a real release writes only mac-beta/; promote.yml writes mac/). No checkout, no project code.
+#              switches the appcast last (a real release writes mac-beta/, then mac/ with the same bytes). No checkout, no project code.
 #  upgrade-test (try-wizard#129) macos-15, no secrets, no environment. Every real and dry-run release, before publish:
 #              the app the live mac/appcast.xml offers is installed and updates to the candidate, then the installed
 #              candidate updates itself to a test-only copy with the build raised by one (built by build, signed by
@@ -38,10 +38,11 @@ name: Mac release
 # key that does not match the app's public key (next/mac/release/sparkle-public-key.txt) is a warning there and an
 # error in a real release. Pull requests that touch next/mac run the build job only, as a native compile check.
 #
-# Release lanes (wizard-os#720, on for everyone): a real release is a tester build. It publishes to downloads.aiwizards.com/mac-beta/ (its signed feed and landing page also kept immutable
-# under mac-beta/<build>/), never touches mac/, and its GitHub release is a prerelease. Installed apps read only
-# mac/appcast.xml, so nobody is updated to it until the release train (promote.yml, every 6h, no person) finds it soaked
-# 72h with no release-blocker open and copies that build's signed feed to mac/ with the same bytes, no rebuild.
+# One release line (Miguel, 8 Dec 2026: no For testers / For everyone split for the Mac app): a real release goes to
+# everyone at once. It publishes to downloads.aiwizards.com/mac-beta/ (its signed feed and landing page also kept
+# immutable under mac-beta/<build>/, and mac-beta/index.html + appcast.xml so old links keep working), then writes the
+# same bytes to mac/index.html and mac/appcast.xml (the feed every installed app reads) last, and its GitHub release is
+# the latest release. promote.yml no longer runs on a schedule; it stays as a manual repair for an older build.
 on:
   push:
     branches: [main]
@@ -53,6 +54,14 @@ on:
         description: 'Dry run: publish to mac-dryrun/ only (untick for a real release)'
         type: boolean
         default: true
+      on_thales:
+        description: 'Sprint mode (Miguel): build and sign on the self-hosted Mac (Thales) and skip the hosted launch tests'
+        type: boolean
+        default: false
+      skip_upgrade_test:
+        description: 'Sprint mode (Miguel): skip the upgrade test; fresh-install launch tests still gate publish'
+        type: boolean
+        default: false
       dmg_url:
         description: 'Launch test only: a published DMG under https://downloads.aiwizards.com/ (no build, nothing published)'
         type: string
@@ -68,7 +77,8 @@ permissions:
 
 concurrency:
   # A dmg_url launch test gets its own group, so it never waits on or holds up a release on main.
-  group: mac-release-${{ github.event_name == 'pull_request' && github.event.pull_request.number || inputs.dmg_url != '' && format('launch-{0}', github.run_id) || 'main' }}
+  # A quick check on a branch (try-wizard#387) gets one per branch, so it never queues behind a release either.
+  group: mac-release-${{ github.event_name == 'pull_request' && github.event.pull_request.number || inputs.dmg_url != '' && format('launch-{0}', github.run_id) || github.ref != 'refs/heads/main' && format('check-{0}', github.ref_name) || 'main' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -84,7 +94,7 @@ jobs:
     name: Build next/mac (macos-15, no secrets)
     # A dmg_url run tests a published DMG only: no build, so sign, upgrade-test, publish and tag are skipped too.
     if: inputs.dmg_url == '' || inputs.dmg_url == null
-    runs-on: macos-15
+    runs-on: ${{ inputs.on_thales && fromJSON('["self-hosted","macOS","ARM64","thales"]') || 'macos-15' }}
     timeout-minutes: 45
     outputs:
       mode: ${{ steps.settings.outputs.mode }}
@@ -103,6 +113,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           DRY_RUN: ${{ inputs.dry_run }}
+          ON_THALES: ${{ inputs.on_thales }}
         run: |
           set -euo pipefail
           version=$(python3 -c 'import json;print(json.load(open("next/mac/release/version.json"))["version"])')
@@ -111,6 +122,10 @@ jobs:
           [[ "$build" =~ ^[1-9][0-9]*$ ]] || { echo "::error::bad build $build"; exit 1; }
           if [[ "$EVENT" == pull_request ]]; then
             mode=check
+          elif [[ "$EVENT" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main && "$ON_THALES" != true ]]; then
+            # Quick check on a branch (try-wizard#387, next/mac/tools/quick-check.sh): build and launch-test it on
+            # GitHub's Macs exactly like a pull request; nothing is signed or published (the environments admit main only).
+            mode=check
           elif [[ "$GITHUB_REF" != refs/heads/main ]]; then
             echo "::error::Mac releases run from main only (got $GITHUB_REF)"; exit 1
           elif [[ "$EVENT" == workflow_dispatch && "$DRY_RUN" == true ]]; then
@@ -118,7 +133,7 @@ jobs:
           else
             mode=release
           fi
-          # Release lanes (wizard-os#720): a real release is a tester build on mac-beta/, made public by promote.yml after 72h.
+          # One release line (8 Dec 2026): a real release is published under mac-beta/<build>/ and made public on mac/ at once.
           channel=$([[ "$mode" == dry-run ]] && echo mac-dryrun || echo mac-beta)
           if [[ "$mode" == release ]]; then
             live=$(curl -fsS "$DOWNLOADS/mac/appcast.xml?check=$GITHUB_RUN_ID" \
@@ -133,6 +148,7 @@ jobs:
           # The upgrade test (try-wizard#129) runs on every real and dry-run release (where something is signed).
           upgrade=no
           [[ "$mode" != check ]] && upgrade=yes
+          [[ "${{ inputs.skip_upgrade_test }}" == true ]] && upgrade=no
           printf 'mode=%s\nchannel=%s\nversion=%s\nbuild=%s\nupgrade=%s\n' "$mode" "$channel" "$version" "$build" "$upgrade" >> "$GITHUB_OUTPUT"
           echo "### WizardOS $version (build $build): $mode" >> "$GITHUB_STEP_SUMMARY"
           [[ "$upgrade" == yes ]] && echo "Upgrade test: on (live app -> $build -> $((build + 1)) before publishing)" >> "$GITHUB_STEP_SUMMARY"
@@ -321,6 +337,9 @@ jobs:
           ID=$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
           [[ -n "$ID" ]] || { echo "::error::no Developer ID Application identity in MACOS_CERT_P12"; exit 1; }
           echo "Signing as: $ID" >> "$GITHUB_STEP_SUMMARY"
+          # The DMG's Install WizardOS package (try-wizard#250) is signed with the Developer ID Installer identity when
+          # MACOS_CERT_P12 carries one too; without it the package stays unsigned, as today, around the notarized app.
+          INST=$(security find-identity -v "$kc" | sed -n 's/.*"\(Developer ID Installer: [^"]*\)".*/\1/p' | head -1)
           notary() { xcrun notarytool submit "$1" --key "$RUNNER_TEMP/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" \
                        --issuer "$APPLE_NOTARY_ISSUER" --wait --timeout 40m --output-format json | tee "$RUNNER_TEMP/notary.json"
                      python3 -c "import json,sys; s=json.load(open(sys.argv[1]))['status']; sys.exit(0 if s=='Accepted' else 1)" \
@@ -363,18 +382,58 @@ jobs:
             rm -f "$zip"; ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
             repoint "$osha" "$obytes" "$zip"; echo "$app"
           }
+          repkg() { # $1 the DMG's Install WizardOS package, $2 the notarized app: the same package around that app
+            local w x c info id ver loc name; w=$(mktemp -d); x="$w/x"
+            pkgutil --expand "$1" "$x"
+            c=$(find "$x" -maxdepth 1 -name '*.pkg' -print -quit)
+            [[ -n "$c" && -f "$c/PackageInfo" ]] || { echo "::error::no component package in $1"; exit 1; }
+            info=$(python3 - "$c/PackageInfo" <<'PY'
+          import sys, xml.etree.ElementTree as E
+          r = E.parse(sys.argv[1]).getroot(); b = next(r.iter('bundle'))
+          print(r.get('identifier'), r.get('version'), r.get('install-location'), b.get('path').split('/')[-1])
+          PY
+            )
+            read -r id ver loc name <<< "$info"
+            [[ "$name" == *.app && -n "$loc" ]] || { echo "::error::unexpected package layout: $info"; exit 1; }
+            mkdir "$w/root"; ditto "$2" "$w/root/$name"
+            # As build.sh: Installer writes ~/Applications/<name>, never relocating onto another copy.
+            pkgbuild --analyze --root "$w/root" "$w/component.plist"
+            python3 - "$w/component.plist" <<'PY'
+          import plistlib, sys
+          p = sys.argv[1]; bundles = plistlib.load(open(p, 'rb'))
+          for b in bundles: b['BundleIsRelocatable'] = False
+          plistlib.dump(bundles, open(p, 'wb'))
+          PY
+            local scripts=(); [[ ! -d "$c/Scripts" ]] || scripts=(--scripts "$c/Scripts")
+            pkgbuild --root "$w/root" --component-plist "$w/component.plist" ${scripts[@]+"${scripts[@]}"} --identifier "$id" \
+              --version "$ver" --install-location "$loc" "$w/component.pkg"
+            rm -rf "$c"; pkgutil --expand "$w/component.pkg" "$c"
+            rm -f "$1"; pkgutil --flatten "$x" "$1"
+            if [[ -n "$INST" ]]; then
+              productsign --sign "$INST" --keychain "$kc" --timestamp "$1" "$w/signed.pkg"; mv "$w/signed.pkg" "$1"
+              notary "$1"; xcrun stapler staple "$1"; spctl -a -vv -t install "$1"
+              echo "Install WizardOS package: signed ($INST), notarized and stapled" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::MACOS_CERT_P12 holds no Developer ID Installer identity: the Install WizardOS package stays unsigned (it carries the notarized app)"
+              echo "Install WizardOS package: unsigned (no Developer ID Installer identity loaded); the app inside is notarized" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
           zip=$(find stage -maxdepth 2 -name 'Wizard-*.zip' -print -quit)
           dmg=$(find stage -maxdepth 2 -name 'Wizard-*.dmg' -print -quit)
           [[ -f "$zip" && -f "$dmg" ]] || { echo "::error::staged zip or DMG missing"; ls -R stage; exit 1; }
           app=$(rezip "$zip" | tail -1)
-          # DMG: the same contents as the build's DMG, with the notarized app swapped in.
+          # DMG: the same contents as the build's DMG (build.sh), with the notarized app swapped in everywhere it sits:
+          # the hidden .WizardOS.app and the app inside the Install WizardOS package (try-wizard#250).
           osha=$(shasum -a 256 "$dmg" | cut -d' ' -f1); obytes=$(stat -f %z "$dmg")
-          vol=$(hdiutil imageinfo "$dmg" | sed -n 's/^.*Volume name: //p' | head -1); src=$(mktemp -d); mnt=$(mktemp -d)
+          src=$(mktemp -d); mnt=$(mktemp -d)
           hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$dmg" >/dev/null
           ditto "$mnt" "$src/root"; hdiutil detach "$mnt" >/dev/null
           inner=$(find "$src/root" -maxdepth 1 -name '*.app' -print -quit)
+          [[ -n "$inner" ]] || { echo "::error::no app in the DMG"; ls -la "$src/root"; exit 1; }
           rm -rf "$inner"; ditto "$app" "$inner"
-          rm -f "$dmg"; hdiutil create -quiet -volname "${vol:-WizardOS}" -srcfolder "$src/root" -format UDZO -ov "$dmg"
+          pkg=$(find "$src/root" -maxdepth 1 -name '*.pkg' -print -quit)
+          [[ -z "$pkg" ]] || repkg "$pkg" "$app"
+          rm -f "$dmg"; hdiutil create -quiet -volname WizardOS -srcfolder "$src/root" -fs HFS+ -format UDZO -ov "$dmg"
           codesign --force --timestamp --sign "$ID" --keychain "$kc" "$dmg"
           notary "$dmg"; xcrun stapler staple "$dmg"
           repoint "$osha" "$obytes" "$dmg"
@@ -410,7 +469,7 @@ jobs:
     name: Sign the appcast (mac-sign)
     needs: [build, notarize]
     if: needs.notarize.result == 'success' && (needs.build.outputs.mode == 'release' || needs.build.outputs.mode == 'dry-run')
-    runs-on: macos-15
+    runs-on: ${{ inputs.on_thales && fromJSON('["self-hosted","macOS","ARM64","thales"]') || 'macos-15' }}
     environment: mac-sign
     timeout-minutes: 20
     outputs:
@@ -585,7 +644,7 @@ jobs:
     # Every run that built something, pull requests included, and a dmg_url run (build skipped on purpose).
     # After notarize when it runs (release / dry run), so the DMG under test is the one that gets published.
     if: >-
-      !cancelled() && needs.notarize.result != 'failure' && (needs.build.result == 'success'
+      !cancelled() && !inputs.on_thales && needs.notarize.result != 'failure' && (needs.build.result == 'success'
       || (github.event_name == 'workflow_dispatch' && inputs.dmg_url != '' && needs.build.result == 'skipped'))
     # try-wizard#250: also on the newest macOS image GitHub offers (xcode-27 runs macOS 27); publish needs every leg.
     strategy:
@@ -643,12 +702,28 @@ jobs:
     if: >-
       !cancelled() && needs.build.result == 'success' && needs.sign.result == 'success'
       && needs.sign.outputs.signed == 'true'
-      && needs.upgrade-test.result == 'success'
-      && needs.launch-test.result == 'success'
+      && (needs.upgrade-test.result == 'success' || (inputs.skip_upgrade_test && needs.upgrade-test.result == 'skipped'))
+      && (needs.launch-test.result == 'success' || (inputs.on_thales && needs.launch-test.result == 'skipped'))
     runs-on: ubuntu-latest
     environment: mac-publish
     timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      held: ${{ steps.hold.outputs.held }}
     steps:
+      - name: Release-blocker hold (one release line goes to everyone only while none is open)
+        id: hold
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          held=$(gh api -X GET search/issues -f q="org:${GITHUB_REPOSITORY%%/*} label:release-blocker state:open is:issue" --jq .total_count)
+          [[ "$held" =~ ^[0-9]+$ ]] || { echo "::error::could not read release-blocker issues"; exit 1; }
+          echo "held=$held" >> "$GITHUB_OUTPUT"
+          if (( held > 0 )); then echo "HELD: $held open release-blocker issue(s): this build stays on mac-beta/ (a prerelease); Actions > Mac promote makes it public later." | tee -a "$GITHUB_STEP_SUMMARY"; fi
+
       - name: Download staged release
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -679,6 +754,7 @@ jobs:
           CHANNEL: ${{ needs.build.outputs.channel }}
           BUILD: ${{ needs.build.outputs.build }}
           SIGNED_SHA256: ${{ needs.sign.outputs.archive_sha256 }}
+          HELD: ${{ steps.hold.outputs.held }}
         run: |
           set -euo pipefail
           for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN CLOUDFLARE_ACCOUNT_ID; do
@@ -765,6 +841,12 @@ jobs:
             put "$CHANNEL/index.html" stage/index.html 'text/html; charset=utf-8' no-cache no
           fi
           put "$CHANNEL/appcast.xml" signed/appcast.xml application/xml no-cache no
+          if [[ "$MODE" == release && "${HELD:-0}" == 0 ]]; then
+            # One release line (Miguel, 8 Dec 2026): every release is public at once (no release-blocker open). The same signed bytes as
+            # mac-beta/<build>/, landing page first, the feed every installed app reads last.
+            put mac/index.html stage/index.html 'text/html; charset=utf-8' no-cache no
+            put mac/appcast.xml signed/appcast.xml application/xml no-cache no
+          fi
 
   tag:
     name: Tag v<version>
@@ -783,9 +865,10 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
           BUILD: ${{ needs.build.outputs.build }}
           CHANNEL: ${{ needs.build.outputs.channel }}
+          HELD: ${{ needs.publish.outputs.held }}
         run: |
           set -euo pipefail
-          # A real release is always a tester build on mac-beta/ (wizard-os#720).
+          # A real release's files live under mac-beta/<build>/; mac/appcast.xml points at them (one release line).
           CHANNEL="${CHANNEL:-mac-beta}"
           tag="v$VERSION"
           # gh prints GitHub's 404 body on stdout, so only its output on success is a tag (try-wizard#182).
@@ -801,8 +884,14 @@ jobs:
           Download: $DOWNLOADS/$CHANNEL/$BUILD/Wizard-$VERSION.dmg
           In-app update feed: $DOWNLOADS/mac/appcast.xml (Sparkle-signed)
           Ad-hoc signed and not notarised until the Apple Developer ID exists."
-          # A tester build (wizard-os#720): a prerelease until promote.yml makes it public after its 72h soak.
-          notes="$notes
-          Tester build: installed apps are offered it once it has soaked 72h with no release-blocker open (promote.yml)."
-          gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 || gh release create "$tag" -R "$GITHUB_REPOSITORY" \
-            --verify-tag --title "WizardOS $VERSION for Mac (build $BUILD)" --notes "$notes" --prerelease --latest=false
+          # One release line (Miguel, 8 Dec 2026): every release is public at once, so it is the latest release;
+          # with a release-blocker open, publish wrote only mac-beta/, so it is a prerelease until Mac promote runs.
+          if [[ "${HELD:-0}" != 0 ]]; then
+            gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 || gh release create "$tag" -R "$GITHUB_REPOSITORY" \
+              --verify-tag --title "WizardOS $VERSION for Mac (build $BUILD)" --notes "$notes" --prerelease --latest=false
+          elif gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release edit "$tag" -R "$GITHUB_REPOSITORY" --prerelease=false --latest
+          else
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" \
+              --verify-tag --title "WizardOS $VERSION for Mac (build $BUILD)" --notes "$notes" --latest
+          fi

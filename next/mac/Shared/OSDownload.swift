@@ -7,6 +7,11 @@ import CryptoKit
 #else
 import Crypto
 #endif
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 /// Downloads a WizardOS archive, or its ordered parts, into a folder on this Mac before anything is unpacked
 /// (try-wizard#177). The installer used to write each received chunk straight into `tar -xJf -`: the end of the
@@ -16,6 +21,9 @@ import Crypto
 /// Here the network only ever writes to a file. Each part is checked against its own hash, a part that fails (lost
 /// connection, timeout, HTTP error, wrong hash) is fetched again up to `attempts` times, parts already downloaded and
 /// checked are kept for the next try, and the whole archive is checked against the feed's hash at the end.
+///
+/// Each part is handed on (`onPartReady`) as soon as it is in place and checked, so the installer unpacks it while the
+/// next part downloads (try-wizard#328). The unpack reads the finished files; the network still never waits on tar.
 final class WizardOSDownload: NSObject, URLSessionDataDelegate {
     struct Item: Equatable {
         let url: URL
@@ -39,6 +47,8 @@ final class WizardOSDownload: NSObject, URLSessionDataDelegate {
     var onRetry: ((Int, Int, String) -> Void)?
     /// The archive's files in order, every hash checked; or the reason it couldn't be downloaded.
     var onDone: ((Result<[URL], Error>) -> Void)?
+    /// Part (from 0) is in place and matches its own hash: called once per part, in order, before the next is fetched.
+    var onPartReady: ((Int, URL) -> Void)?
 
     private let queue: OperationQueue = { let q = OperationQueue(); q.maxConcurrentOperationCount = 1; return q }()
     private var session: URLSession?
@@ -103,7 +113,7 @@ final class WizardOSDownload: NSObject, URLSessionDataDelegate {
             if FileManager.default.fileExists(atPath: f.path) {
                 if !want.isEmpty, (try? Self.sha256(of: f)) == want {
                     keptBytes += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-                    onProgress?(keptBytes, total); index += 1; attempt = 1; continue
+                    onProgress?(keptBytes, total); onPartReady?(index, f); index += 1; attempt = 1; continue
                 }
                 try? FileManager.default.removeItem(at: f)
             }
@@ -113,6 +123,7 @@ final class WizardOSDownload: NSObject, URLSessionDataDelegate {
     }
 
     private func fetch() {
+        guard !finished else { return }
         let p = partial(index)
         try? FileManager.default.removeItem(at: p)
         guard FileManager.default.createFile(atPath: p.path, contents: nil),
@@ -141,6 +152,7 @@ final class WizardOSDownload: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard !finished else { return }   // cancelled
         try? handle?.close(); handle = nil
         var problem = failure ?? error?.localizedDescription
         let want = items[index].sha256.isEmpty ? (items.count == 1 ? wholeSHA256 : "") : items[index].sha256.lowercased()
@@ -163,6 +175,7 @@ final class WizardOSDownload: NSObject, URLSessionDataDelegate {
             try FileManager.default.moveItem(at: partial(index), to: file(index))
         } catch { return done(.failure(Self.error("Couldn't save the \(name) download on this Mac: \(error.localizedDescription)"))) }
         keptBytes += partReceived; partReceived = 0
+        onPartReady?(index, file(index))
         index += 1; attempt = 1
         next()
     }
@@ -186,10 +199,151 @@ final class WizardOSDownload: NSObject, URLSessionDataDelegate {
         done(.success(files))
     }
 
+    /// Stop without calling onDone (the unpack failed, so the rest isn't needed). Parts already checked stay.
+    func cancel() {
+        queue.addOperation { [self] in
+            guard !finished else { return }
+            finished = true
+            session?.invalidateAndCancel(); session = nil
+            try? handle?.close(); handle = nil
+            if index < items.count { try? FileManager.default.removeItem(at: partial(index)) }
+        }
+    }
+
     private func done(_ result: Result<[URL], Error>) {
         guard !finished else { return }
         finished = true
         session?.finishTasksAndInvalidate(); session = nil
         onDone?(result)
+    }
+}
+
+// MARK: - Unpacking on every core (try-wizard#339)
+
+/// try-wizard#339: the WizardOS disk (xz, about 3.3 GB) unpacked on one core. macOS's tar decodes xz single-threaded,
+/// so on an Apple Silicon Mac the unpack (226 s on a 3-core GitHub Mac) took longer than the download (29 s). The disk
+/// is written as many independent xz blocks (`xz -T0`, 24 MiB each), so it decodes on every core with liblzma's
+/// multi-threaded decoder: the same file, the same bytes out, a few times faster. tar then gets plain tar (`-xSf`, holes
+/// kept sparse).
+///
+/// macOS ships liblzma (/usr/lib/liblzma.5.dylib, 5.4.3 on macOS 15, with `lzma_stream_decoder_mt`) but no header, so
+/// it is loaded with dlopen and driven through its stable C ABI (lzma_stream and lzma_mt layouts are fixed for liblzma
+/// 5.x on 64-bit). zstd was not an option: macOS's tar reads it only by running a `zstd` program, which a Mac without
+/// Homebrew lacks. If the library or its threaded decoder can't be loaded, `init` returns nil and the installer falls
+/// back to `tar -xJSf` exactly as before.
+public final class WizardXZ {
+    public struct Failure: Error, CustomStringConvertible {
+        public let code: Int32
+        public var description: String {
+            switch code {
+            case 5, 6: return "xz: out of memory (\(code))"
+            case 7: return "xz: not an xz file"
+            case 9: return "xz: the data is damaged"
+            case 10: return "xz: the file ends too early"
+            default: return "xz: error \(code)"
+            }
+        }
+    }
+
+    /// Where liblzma lives: macOS's own copy first, then the usual Linux name (tests on Linux).
+    public static let libraryPaths = ["/usr/lib/liblzma.5.dylib", "liblzma.so.5"]
+
+    private typealias DecoderMT = @convention(c) (UnsafeMutableRawPointer, UnsafeRawPointer) -> Int32
+    private typealias Code = @convention(c) (UnsafeMutableRawPointer, Int32) -> Int32
+    private typealias End = @convention(c) (UnsafeMutableRawPointer) -> Void
+    private typealias Version = @convention(c) () -> UnsafePointer<CChar>
+
+    // lzma.h constants and the lzma_stream field offsets (64-bit).
+    private static let ok: Int32 = 0, streamEnd: Int32 = 1, run: Int32 = 0, finishAction: Int32 = 3
+    private static let concatenated: UInt32 = 0x08
+    private static let nextIn = 0, availIn = 8, nextOut = 24, availOut = 32
+
+    private let strm: UnsafeMutableRawPointer
+    private let code: Code
+    private let end: End
+    private let out: UnsafeMutableRawPointer
+    private let outSize: Int
+    /// Threads the decoder may use, and liblzma's version (for the log).
+    public let threads: Int
+    public let version: String
+    /// The whole xz stream has been decoded.
+    public private(set) var finished = false
+
+    /// A multi-threaded xz decoder, or nil when this system's liblzma has none (the caller keeps `tar -xJ`).
+    /// `memoryLimit`: above it liblzma decodes the next block on one thread instead of failing.
+    public init?(threads: Int = ProcessInfo.processInfo.activeProcessorCount,
+                 memoryLimit: UInt64 = WizardXZ.defaultMemoryLimit(),
+                 outputSize: Int = 4 << 20, libraries: [String] = WizardXZ.libraryPaths) {
+        guard threads > 0, outputSize > 0 else { return nil }
+        var handle: UnsafeMutableRawPointer?
+        for path in libraries {
+            if let h = dlopen(path, RTLD_NOW | RTLD_LOCAL), dlsym(h, "lzma_stream_decoder_mt") != nil { handle = h; break }
+        }
+        guard let h = handle, let decoderSym = dlsym(h, "lzma_stream_decoder_mt"), let codeSym = dlsym(h, "lzma_code"),
+              let endSym = dlsym(h, "lzma_end"), let versionSym = dlsym(h, "lzma_version_string") else { return nil }
+        let decoder = unsafeBitCast(decoderSym, to: DecoderMT.self)
+        code = unsafeBitCast(codeSym, to: Code.self)
+        end = unsafeBitCast(endSym, to: End.self)
+        version = String(cString: unsafeBitCast(versionSym, to: Version.self)())
+        // LZMA_STREAM_INIT is all zeros (136 bytes in liblzma 5.x; room to spare).
+        strm = calloc(1, 256)!
+        // lzma_mt (128 bytes): flags @0, threads @4, memlimit_threading @64, memlimit_stop @72; the rest stays zero.
+        let mt = calloc(1, 256)!
+        defer { free(mt) }
+        mt.storeBytes(of: Self.concatenated, toByteOffset: 0, as: UInt32.self)
+        mt.storeBytes(of: UInt32(min(threads, 64)), toByteOffset: 4, as: UInt32.self)
+        mt.storeBytes(of: memoryLimit, toByteOffset: 64, as: UInt64.self)
+        mt.storeBytes(of: UInt64.max, toByteOffset: 72, as: UInt64.self)
+        guard decoder(strm, mt) == Self.ok else { free(strm); return nil }
+        self.threads = min(threads, 64)
+        outSize = outputSize
+        out = malloc(outputSize)!
+    }
+
+    deinit { end(strm); free(strm); free(out) }
+
+    /// An eighth of this Mac's memory, between 256 MiB and 2 GiB (each thread holds about one 24 MiB block in and out).
+    public static func defaultMemoryLimit() -> UInt64 {
+        min(max(ProcessInfo.processInfo.physicalMemory / 8, 256 << 20), 2 << 30)
+    }
+
+    /// Decode the next piece of the archive; `sink` gets the plain bytes in order (valid only during the call).
+    public func decode(_ data: Data, _ sink: (UnsafeRawBufferPointer) throws -> Void) throws {
+        try data.withUnsafeBytes { try decode($0, sink) }
+    }
+
+    public func decode(_ input: UnsafeRawBufferPointer, _ sink: (UnsafeRawBufferPointer) throws -> Void) throws {
+        guard input.count > 0, let base = input.baseAddress else { return }
+        if finished { throw Failure(code: 9) }   // bytes after the end of the stream
+        strm.storeBytes(of: base, toByteOffset: Self.nextIn, as: UnsafeRawPointer.self)
+        strm.storeBytes(of: input.count, toByteOffset: Self.availIn, as: Int.self)
+        defer {   // never keep a pointer into the caller's buffer
+            strm.storeBytes(of: nil, toByteOffset: Self.nextIn, as: UnsafeRawPointer?.self)
+            strm.storeBytes(of: 0, toByteOffset: Self.availIn, as: Int.self)
+        }
+        try step(Self.run, sink)
+    }
+
+    /// No more input: hand on what liblzma still holds. Throws when the stream ended early or is damaged.
+    public func finish(_ sink: (UnsafeRawBufferPointer) throws -> Void) throws {
+        if finished { return }
+        try step(Self.finishAction, sink)
+        if !finished { throw Failure(code: 10) }
+    }
+
+    private func step(_ action: Int32, _ sink: (UnsafeRawBufferPointer) throws -> Void) throws {
+        while true {
+            strm.storeBytes(of: out, toByteOffset: Self.nextOut, as: UnsafeMutableRawPointer.self)
+            strm.storeBytes(of: outSize, toByteOffset: Self.availOut, as: Int.self)
+            let ret = code(strm, action)
+            let left = strm.load(fromByteOffset: Self.availOut, as: Int.self)
+            if left < outSize { try sink(UnsafeRawBufferPointer(start: out, count: outSize - left)) }
+            if ret == Self.streamEnd { finished = true; return }
+            guard ret == Self.ok else { throw Failure(code: ret) }
+            let inputLeft = strm.load(fromByteOffset: Self.availIn, as: Int.self)
+            // RUN: back for more input once this piece is taken and the output buffer wasn't filled.
+            // FINISH: liblzma keeps going (OK) until the stream ends or reports an error.
+            if action == Self.run && inputLeft == 0 && left > 0 { return }
+        }
     }
 }

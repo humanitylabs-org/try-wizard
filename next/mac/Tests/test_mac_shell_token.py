@@ -76,8 +76,10 @@ class MacShellToken(unittest.TestCase):
         self.assertIs(caps['shell_token'], True)
         payload = (ROOT / 'next/guest/build-code-payload.py').read_text()
         self.assertIn("HOST_ONLY = ('opt/wizard/host-capabilities.json',)", payload)
-        # Never in the guest image: build-image.sh copies overlay/ whole, and an older Mac app may boot a newer image.
+        # Not in overlay/: the Mac disk build copies it in on its own (try-wizard#390). Safe there: only Mac apps
+        # from build 354 accept a current disk, and every app since 319 sends the token.
         self.assertFalse((ROOT / 'next/guest/overlay/opt/wizard/host-capabilities.json').exists())
+        self.assertIn('cp -a /w/g/host-update/. $R/', (ROOT / 'next/guest/build-image.sh').read_text())
 
 
 if __name__ == '__main__':

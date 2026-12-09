@@ -33,6 +33,26 @@ class ZoomTests(unittest.TestCase):
     def test_saved_zoom_is_restored_on_the_main_web_view(self):
         self.assertRegex(self.src, r'web\.pageZoom = WizardZoom\.saved')
 
+    def test_a_new_wizardos_disk_starts_at_actual_size(self):
+        # try-wizard#266: the saved zoom outlives deleting the app and its WizardOS folder, so a Mac zoomed in once
+        # opened its brand-new Wizard zoomed in. Installing a disk (download or a chosen file) clears it.
+        reset = self.src[self.src.find('static func resetForFreshInstall'):]
+        reset = reset[:reset.find('\n    }')]
+        self.assertIn('UserDefaults.standard.removeObject(forKey: key)', reset)
+        self.assertIn('web.pageZoom = 1', reset)
+        done = self.src[self.src.find('installer.onDone = {'):]
+        done = done[:done.find('installer.install()')]
+        ok = done[done.find('} else {'):]
+        self.assertRegex(ok, r'if self\.installer\.installedNewDisk \{\s*WizardZoom\.resetForFreshInstall\(self\.web\)')
+        self.assertLess(ok.find('WizardZoom.resetForFreshInstall'), ok.find('admitFreshGuestUpdate'))
+        # Only a new disk resets it: a reinstall that keeps the Wizard's disk keeps its zoom. Both install paths note
+        # the disk they started from.
+        self.assertEqual(self.src.count('diskBefore = WizardDiskIdentity.read(Self.diskURL)'), 2)
+        new = self.src[self.src.find('var installedNewDisk: Bool {'):]
+        self.assertIn('return now != diskBefore', new[:new.find('\n    }')])
+        # Only one onDone: the download and "Choose WizardOS File…" both finish through it.
+        self.assertEqual(self.src.count('installer.onDone = {'), 1)
+
     def test_steps_include_actual_size_and_are_sorted(self):
         m = re.search(r'static let steps: \[CGFloat\] = \[([^\]]+)\]', self.src)
         steps = [float(x) for x in m.group(1).split(',')]

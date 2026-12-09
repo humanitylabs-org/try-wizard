@@ -11,7 +11,7 @@ import Foundation
 /// raw reason still goes to the log (`NSLog`) for whoever looks into it.
 enum WizardGuestUpdateNotice {
     /// Shown for the whole rollback after a failed try, instead of the old "stopping safely to restore the prior disk".
-    static let rollingBack = "The update didn't go in this time. Putting WizardOS back the way it was, with all your data; this can take a few minutes…"
+    static let rollingBack = "The update didn't go in. Putting WizardOS back as it was, with all your data (a few minutes)…"
 
     /// The activation's own rollback line (App/WizardGuestActivation.swift `finish`), which the bar used to show as is.
     static let activationFailedPrefix = "Activation failed; stopping safely"

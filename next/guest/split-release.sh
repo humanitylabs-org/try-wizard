@@ -9,12 +9,29 @@
 #   - Refuses an archive whose rootfs.img would unpack dense (free space stored as data) or whose installBytes is the
 #     full disk size: the app shows installBytes as the space Wizard takes, and the Mac writes what the archive stores.
 #
+#   - Refuses an archive with xz blocks over 64 MiB of tar (try-wizard#339): the Mac app decodes the blocks on every
+#     core at once (WizardXZ); one big block (plain `xz`, no -T) would unpack on a single core again, several times
+#     slower than the download. build-image.sh writes 24 MiB blocks.
+#
+#   - MIN_APP_BUILD=<build> adds `minAppBuild`: the first Mac app build that accepts this disk (try-wizard#266: disks
+#     above 0.4.0 need build 354+). os-feed.py promote waits until the public app is at least that build.
+#
 #   split-release.sh <wizard-os-x.tar.xz> <out dir> [part MiB, default 240] [url prefix, default relative]
 set -euo pipefail
 OS=${1:?wizard-os tar.xz}; OUT=${2:?out dir}; MIB=${3:-240}; PREFIX=${4:-}
-# Voice = local Parakeet (TDT 0.6B v2, INT8): 661 MB model + about 40 MB of Python wheels to download; 0.63 GB model
-# + 0.12 GB wheels on disk. It runs on the Hermes image already on the box (no extra image).
-BACKGROUND_JSON=${BACKGROUND_JSON:-'[{"label":"voice","bytes":705000000,"installBytes":790000000}]'}
+# Voice = the WizardOS release's Transcriber app, left out of the disk by the factory and installed again after first
+# launch (try-wizard#339, wizard-apps fetch-voice): 616 MB speaches image (arm64) + 464 MB faster-whisper-small model to
+# download; 1.8 GB image + 0.93 GB model cache on disk.
+BACKGROUND_JSON=${BACKGROUND_JSON:-'[{"label":"voice","bytes":1080000000,"installBytes":2730000000}]'}
+# Blocks the Mac can decode in parallel: at most 64 MiB of tar in each.
+read -r BLOCKS RAW < <(xz --robot --list "$OS" | awk '$1 == "totals" { print $3, $5 }')
+[ -n "${BLOCKS:-}" ] && [ -n "${RAW:-}" ] || { echo "can't read the xz blocks of $OS" >&2; exit 1; }
+if [ $(( RAW / BLOCKS )) -gt $(( 64 * 1024 * 1024 )) ]; then
+  echo "$OS has $BLOCKS xz block(s) for $(( RAW / 1048576 )) MiB of tar: a Mac would unpack it on one core." >&2
+  echo "Compress it in blocks (build-image.sh: xz -T0 -6 --block-size=24MiB)." >&2
+  exit 1
+fi
+echo "xz blocks: $BLOCKS for $(( RAW / 1048576 )) MiB of tar"
 mkdir -p "$OUT"
 NAME=$(basename "$OS")
 VER=$(basename "$OS" .tar.xz | sed 's/^wizard-os-//')
@@ -25,9 +42,9 @@ if [ "$SIZE" -le $(( MIB * 1024 * 1024 )) ]; then
 else
   split -b "${MIB}m" -a 2 -d "$OS" "$OUT/$NAME.part"
 fi
-python3 - "$OS" "$OUT" "$NAME" "$VER" "$PREFIX" "$BACKGROUND_JSON" <<'PY'
+python3 - "$OS" "$OUT" "$NAME" "$VER" "$PREFIX" "$BACKGROUND_JSON" "${MIN_APP_BUILD:-}" <<'PY'
 import hashlib, json, os, sys, glob
-src, out, name, ver, prefix, background = sys.argv[1:]
+src, out, name, ver, prefix, background, min_app = sys.argv[1:]
 def sha(p):
     h = hashlib.sha256()
     with open(p, 'rb') as f:
@@ -61,6 +78,22 @@ if stored > install + (256 << 20):
                      "write it all; punch it into holes first (next/guest/punch-zero-holes.sh)")
 feed = {"version": ver, "sha256": whole, "bytes": os.path.getsize(src), "installBytes": manifest.get("installBytes"),
         "background": json.loads(background)}
+# What the disk carries (try-wizard#338: a disk is rebuilt every night, so its feed says from what), when known.
+release = (manifest.get("provision") or {}).get("wizardos_release")
+if release:
+    feed["wizardosRelease"] = release
+if manifest.get("sourceCommit"):
+    feed["sourceCommit"] = manifest["sourceCommit"]
+# The guest code it carries (try-wizard#390): the Mac app budgets no upgrade stage when it will skip its own update.
+for key in ("guestCode", "sourceTime"):
+    if manifest.get(key):
+        feed[key] = manifest[key]
+# Full or incremental, its guest base and chain (disk-plan.py reads it back from os/latest.json for the next build).
+if manifest.get("build"):
+    feed["build"] = manifest["build"]
+if min_app:
+    assert min_app.isdigit() and int(min_app) > 0, "MIN_APP_BUILD must be a Mac app build number"
+    feed["minAppBuild"] = int(min_app)
 parts = sorted(glob.glob(os.path.join(out, name + '.part*')))
 if parts:
     joined = hashlib.sha256(); rows = []

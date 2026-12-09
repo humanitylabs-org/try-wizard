@@ -1,0 +1,11 @@
+[Unit]
+Description=Importer's door to the Mac (Hermes and Claude Code on this Mac): a unix socket in the Importer's data folder -> vsock 9101 bring-* only
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/wizard/bin/wizard-mac-bridge
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -49,11 +49,30 @@ final class OSInstaller: NSObject {
     /// The version the feed offers, once it has been read (the Get WizardOS screen names that file).
     private(set) var feedVersion: String?
     private var tar: Process?
+    /// The Wizard disk in place when this install began (nil: none), so the window can tell a brand-new Wizard
+    /// from a reinstall that kept the existing disk (try-wizard#266).
+    private var diskBefore: String?
+    static var diskURL: URL { WizardShared.osDir.appendingPathComponent("disk.img") }
+    /// After a successful install: true when a new disk is in place (a first install, or a different stack that set
+    /// the old disk aside), false when the existing Wizard's disk was kept.
+    var installedNewDisk: Bool {
+        guard let now = WizardDiskIdentity.read(Self.diskURL) else { return false }
+        return now != diskBefore
+    }
+    /// A Wizard disk was in place when this install began (a reinstall may keep it).
+    var hadDiskBefore: Bool { diskBefore != nil }
+    /// The identity of the disk this install unpacked, set only when that disk is the one now in place (nil when the
+    /// existing disk was kept). Only then does os/manifest.json describe the disk that will boot (try-wizard#390).
+    private(set) var unpackedDisk: String?
     private var tarIn: FileHandle?
     private var tarErr: Pipe?
     /// The finished download (try-wizard#177): removed once WizardOS is in place, kept for Try Again otherwise.
     private var download: WizardOSDownload?
     private var downloadFolder: URL?
+    /// The one bar across the whole first install (try-wizard#328): the window owns it, the installer feeds it.
+    var progress: WizardFirstInstall?
+    /// The feed as read, before the download starts (try-wizard#390: the window reads which guest code the disk carries).
+    var onFeed: (([String: Any]) -> Void)?
 
     /// A feed names one archive, or the same archive split into ordered parts (each small enough for Cloudflare to
     /// cache at its edge). `sha256` is always the hash of the whole archive; each part also carries its own hash.
@@ -72,11 +91,12 @@ final class OSInstaller: NSObject {
 
     /// "WizardOS will use about 6.4 GB on this Mac: 1.1 GB to download now, then 1.3 GB for voice in the background."
     static func sizeNote(_ f: Feed) -> String {
-        var s = "\(WizardOSName.text) will use about \(gb(f.totalInstallBytes)) on this Mac"
-        if let b = f.bytes { s += ": \(gb(b)) to download now" }
+        // Short (try-wizard#327): what it takes on disk, what downloads now, what follows later.
+        var s = "Uses about \(gb(f.totalInstallBytes))"
+        if let b = f.bytes { s += ", \(gb(b)) to download" }
         let extra = (f.background ?? []).filter { ($0.bytes ?? 0) > 0 }
         if !extra.isEmpty {
-            s += ", then " + extra.map { "\(gb($0.bytes ?? 0)) for \($0.label)" }.joined(separator: " and ") + " in the background"
+            s += ", then " + extra.map { "\(gb($0.bytes ?? 0)) for \($0.label)" }.joined(separator: " and ") + " later"
         }
         return s + "."
     }
@@ -125,6 +145,7 @@ final class OSInstaller: NSObject {
         let files = files.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         guard let first = files.first else { return }
         if let problem = Self.partsProblem(files) { onDone?(Self.error(problem)); return }
+        diskBefore = WizardDiskIdentity.read(Self.diskURL); unpackedDisk = nil
         onProgress?("Setting up \(WizardOSName.text) from \(files.count == 1 ? first.lastPathComponent : "\(files.count) files")…", nil)
         do {
             // Reject insufficient capacity before creating staging or touching the current OS.
@@ -132,29 +153,69 @@ final class OSInstaller: NSObject {
         } catch { onDone?(error); return }
         busy = true
         downloadFolder = nil
-        unpack(files)
+        let total = files.reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        progress?.sizes(archive: total, install: 11 << 30, part: total)
+        progress?.skipDownload()
+        let parts = PartQueue()
+        files.forEach(parts.add); parts.close(nil)
+        _ = unpack(parts, total: total, picked: first)
     }
 
-    /// Stream the archive's files, in order, into tar; then check the manifest and move the OS into place.
-    private func unpack(_ files: [URL]) {
-        guard let first = files.first else { busy = false; onDone?(Self.error("Nothing to unpack.")); return }
-        do { try startTar() } catch { busy = false; onDone?(error); return }
+    /// The archive's files in order, as they become ready: a download hands on each part once it is checked, so tar
+    /// unpacks it while the next part downloads (try-wizard#328). Before, the unpack only began at 100 %.
+    final class PartQueue {
+        private let c = NSCondition()
+        private var files: [URL] = []
+        private var closed = false
+        private var failure: Error?
+        func add(_ file: URL) { c.lock(); files.append(file); c.broadcast(); c.unlock() }
+        /// No more files: the list is complete (nil) or the download failed (its error).
+        func close(_ error: Error?) { c.lock(); closed = true; failure = error; c.broadcast(); c.unlock() }
+        /// Blocks until file `i` is ready (.file), every file has come (.end), or the download failed (.failed).
+        enum Next { case file(URL), end, failed(Error) }
+        func wait(_ i: Int) -> Next {
+            c.lock(); defer { c.unlock() }
+            while i >= files.count && !closed { c.wait() }
+            if let failure { return .failed(failure) }
+            return i < files.count ? .file(files[i]) : .end
+        }
+    }
+
+    /// Stream the archive's files, in order and as each becomes ready, into tar; then check the manifest and move the OS
+    /// into place. `picked`: the file the person chose (macOS may hold its read for a permission answer). False when
+    /// tar couldn't start (onDone has the reason).
+    private func unpack(_ parts: PartQueue, total: Int64, picked first: URL?) -> Bool {
+        // try-wizard#339: decode xz on every core here and hand tar plain tar; nil (no threaded liblzma) = tar -xJ.
+        let xz = WizardXZ()
+        if let xz { NSLog("Wizard: unpacking WizardOS with %d threads (liblzma %@)", xz.threads, xz.version) }
+        else { NSLog("Wizard: no threaded xz decoder on this Mac; tar decodes on one core") }
+        do { try startTar(plain: xz != nil) } catch { busy = false; onDone?(error); return false }
         // The read state decides whether the permission notice may show: only while still waiting to open the file.
         enum ReadState { case waiting, reading, finished }
         let lock = NSLock(); var state = ReadState.waiting
         func set(_ s: ReadState) { lock.lock(); state = s; lock.unlock() }
         DispatchQueue.global(qos: .userInitiated).async {
-            let where_ = Self.locationKind(first)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.permissionWait) { [self] in
-                lock.lock(); let st = state; lock.unlock()
-                guard st == .waiting else { return }
-                self.onProgress?(Self.permissionMessage(volume: where_.name, kind: where_.kind), nil)
+            if let first {
+                let where_ = Self.locationKind(first)
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.permissionWait) { [self] in
+                    lock.lock(); let st = state; lock.unlock()
+                    guard st == .waiting else { return }
+                    self.onProgress?(Self.permissionMessage(volume: where_.name, kind: where_.kind), nil)
+                }
             }
             var failure: Error?
+            var tarStopped = false   // tar refused input: completeTar reports tar's own error
             var done: Int64 = 0
-            let total = files.reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+            var busySeconds = 0.0    // time tar spent taking bytes, not waiting for the next part
             var last = Date.distantPast
-            for file in files where failure == nil {
+            var index = 0
+            reading: while failure == nil, !tarStopped {
+                let file: URL
+                switch parts.wait(index) {
+                case .end: break reading
+                case .failed(let error): failure = error; break reading
+                case .file(let ready): file = ready; index += 1
+                }
                 let h: FileHandle
                 do { h = try FileHandle(forReadingFrom: file) }   // blocks here while macOS asks for drive access
                 catch {
@@ -167,19 +228,37 @@ final class OSInstaller: NSObject {
                     while true {
                         // FileHandle bridges autoreleased NSData. Drain per chunk,
                         // not at the end of a multi-GB background install.
+                        let began = Date()
                         let count: Int = try autoreleasepool {
                             guard let chunk = try h.read(upToCount: 8 << 20), !chunk.isEmpty else { return 0 }
-                            do { try self.tarIn?.write(contentsOf: chunk) }
-                            catch { return 0 } // completeTar reports tar's error
+                            do {
+                                if let xz {
+                                    try xz.decode(chunk) { plain in
+                                        try self.tarIn?.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: plain.baseAddress!),
+                                                                               count: plain.count, deallocator: .none))
+                                    }
+                                } else { try self.tarIn?.write(contentsOf: chunk) }
+                            }
+                            catch let bad as WizardXZ.Failure {
+                                failure = Self.error("Unpacking \(WizardOSName.text) failed (\(bad)). Download it again.")
+                                return 0
+                            }
+                            catch { tarStopped = true; return 0 }
                             return chunk.count
                         }
+                        busySeconds += Date().timeIntervalSince(began)
                         if count == 0 { break }
                         done += Int64(count)
                         if total > 0, Date().timeIntervalSince(last) > 0.25 {
                             last = Date()
-                            let frac = Double(done) / Double(total), mb = Double(done) / 1_048_576, all = Double(total) / 1_048_576
+                            let fed = done, busy = busySeconds
+                            let mb = Double(done) / 1_048_576, all = Double(total) / 1_048_576
                             DispatchQueue.main.async {
-                                self.onProgress?(String(format: "Unpacking \(WizardOSName.text)… %.0f of %.0f MB", mb, all), frac)
+                                self.progress?.unpack(fed, busySeconds: busy)
+                                // While parts still download, the download's line speaks for both.
+                                guard self.download == nil else { return }
+                                self.onProgress?(String(format: "Unpacking \(WizardOSName.text)… %.0f of %.0f MB", mb, all),
+                                                 min(1, Double(fed) / Double(total)))
                             }
                         }
                     }
@@ -188,8 +267,20 @@ final class OSInstaller: NSObject {
                 }
             }
             set(.finished)
+            // The end of the archive: what the decoder still holds goes to tar (a short archive fails here).
+            if failure == nil, !tarStopped, let xz {
+                do {
+                    try xz.finish { plain in
+                        try self.tarIn?.write(contentsOf: Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: plain.baseAddress!),
+                                                               count: plain.count, deallocator: .none))
+                    }
+                } catch let bad as WizardXZ.Failure {
+                    failure = Self.error("Unpacking \(WizardOSName.text) failed (\(bad)). Download it again.")
+                } catch { tarStopped = true }
+            }
             self.completeTar(error: failure)
         }
+        return true
     }
 
     /// Selected files must be one archive, or the ordered parts of one archive (name.part00, name.part01, … with no
@@ -240,6 +331,7 @@ final class OSInstaller: NSObject {
     func install() {
         guard !busy else { onProgress?("\(WizardOSName.text) is already being set up…", nil); return }
         busy = true   // held from here: the feed request can take seconds and must not race a file install
+        diskBefore = WizardDiskIdentity.read(Self.diskURL); unpackedDisk = nil
         onProgress?("Finding the latest \(WizardOSName.text)…", nil)
         var req = URLRequest(url: Store.osFeedURL); req.timeoutInterval = 8
         req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -252,6 +344,7 @@ final class OSInstaller: NSObject {
                     self.onDone?(Self.error("Couldn't reach the \(WizardOSName.text) download\(err.map { " (\($0.localizedDescription))" } ?? ""). Check your connection and try again.")); return
                 }
                 self.feedVersion = feed.version
+                self.onFeed?((try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:])
                 let partSum = (feed.parts ?? []).reduce(Int64(0)) { $0 + ($1.bytes ?? 0) }
                 let archiveBytes = feed.bytes ?? partSum
                 let version = feed.version.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }
@@ -264,6 +357,8 @@ final class OSInstaller: NSObject {
                 for old in (try? FileManager.default.contentsOfDirectory(at: Self.downloads, includingPropertiesForKeys: nil)) ?? []
                 where old.lastPathComponent != folder.lastPathComponent { try? FileManager.default.removeItem(at: old) }
                 self.onProgress?("Downloading \(WizardOSName.text) \(feed.version)… \(Self.sizeNote(feed))", 0)
+                self.progress?.sizes(archive: archiveBytes, install: feed.installBytes ?? (11 << 30),
+                                     part: items.compactMap(\.bytes).max() ?? archiveBytes)
                 let dl = WizardOSDownload(items: items, folder: folder, wholeSHA256: feed.sha256, name: WizardOSName.text)
                 var last = Date.distantPast
                 dl.onProgress = { received, total in
@@ -273,7 +368,8 @@ final class OSInstaller: NSObject {
                     let mb = Double(received) / 1_048_576, totalMB = Double(all) / 1_048_576
                     DispatchQueue.main.async {
                         guard self.download === dl else { return }
-                        self.onProgress?(String(format: "Downloading \(WizardOSName.text) %@… %.0f of %.0f MB", feed.version, mb, totalMB),
+                        self.progress?.download(received)
+                        self.onProgress?(String(format: "Downloading and unpacking \(WizardOSName.text) %@… %.0f of %.0f MB", feed.version, mb, totalMB),
                                          all > 0 ? min(1, Double(received) / Double(all)) : nil)
                     }
                 }
@@ -283,19 +379,26 @@ final class OSInstaller: NSObject {
                         self.onProgress?("The download was interrupted (\(why)). Trying again, attempt \(attempt) of \(dl.attempts)…", nil)
                     }
                 }
+                // Each checked part goes to tar while the next downloads (try-wizard#328). The network only ever writes
+                // files (try-wizard#177): a slow unpack waits on its own thread, never on the download.
+                let parts = PartQueue()
+                dl.onPartReady = { _, file in parts.add(file) }
                 dl.onDone = { result in
                     DispatchQueue.main.async {
+                        guard self.download === dl else { return }   // cancelled after the unpack failed
                         self.download = nil
                         switch result {
                         case .failure(let error):
-                            self.busy = false; self.onDone?(error)
-                        case .success(let files):
-                            self.downloadFolder = folder
+                            parts.close(error)   // the unpack stops and reports this reason
+                        case .success:
+                            self.progress?.downloadFinished()
                             self.onProgress?("Unpacking \(WizardOSName.text) \(feed.version)…", nil)
-                            self.unpack(files)
+                            parts.close(nil)
                         }
                     }
                 }
+                self.downloadFolder = folder
+                guard self.unpack(parts, total: archiveBytes, picked: nil) else { return }
                 self.download = dl
                 dl.start()
             }
@@ -306,11 +409,13 @@ final class OSInstaller: NSObject {
     /// factory archive stores ~10.6 GiB of zeros as data, which without it took ~16 GB on the Mac instead of ~5.2 GB
     /// (try-wizard#231). The bytes read back the same, so the manifest hashes still match.
     static let tarArguments = ["-xJSf", "-", "-C"]
+    /// The same, for plain tar: the app already decoded the xz on every core (WizardXZ, try-wizard#339). Still `-S`.
+    static let plainTarArguments = ["-xSf", "-", "-C"]
 
-    private func startTar() throws {
+    private func startTar(plain: Bool) throws {
         let staging = try Self.freshStaging()
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        p.arguments = Self.tarArguments + [staging.path]
+        p.arguments = (plain ? Self.plainTarArguments : Self.tarArguments) + [staging.path]
         let input = Pipe(), err = Pipe()
         p.standardInput = input; p.standardOutput = FileHandle.nullDevice; p.standardError = err
         do { try p.run() } catch { try? FileManager.default.removeItem(at: staging); throw error }
@@ -339,15 +444,30 @@ final class OSInstaller: NSObject {
         if result == nil && p.terminationStatus != 0 { result = Self.error("Unpacking \(WizardOSName.text) failed: \(tarText.suffix(200))") }
         if let result {
             try? FileManager.default.removeItem(at: Self.staging)
-            DispatchQueue.main.async { self.busy = false; self.onDone?(result) }
+            DispatchQueue.main.async {
+                // The unpack failed while parts still download: the rest isn't needed (checked parts stay for Try Again).
+                self.download?.cancel(); self.download = nil
+                self.busy = false; self.onDone?(result)
+            }
             return
         }
-        DispatchQueue.main.async { self.onProgress?("Setting up \(WizardOSName.text) on this Mac…", nil) }
+        DispatchQueue.main.async { self.onProgress?("Checking \(WizardOSName.text)…", nil) }
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = Result { try Self.finish(Self.staging) }
+            var last = Date.distantPast
+            let r = Result<String?, Error> { try Self.finish(Self.staging) { done, total in
+                // The check reads every unpacked byte (15+ GB): it shows how far it is instead of a bare spinner.
+                guard Date().timeIntervalSince(last) > 0.25 else { return }
+                last = Date()
+                DispatchQueue.main.async {
+                    self.progress?.check(done, total: total)
+                    self.onProgress?(String(format: "Checking \(WizardOSName.text)… %.1f of %.1f GB", Double(done) / 1e9, Double(total) / 1e9),
+                                     total > 0 ? Double(done) / Double(total) : nil)
+                }
+            } }
             DispatchQueue.main.async {
                 // WizardOS is in place: its download is no longer needed. After a failure it stays for Try Again.
                 if case .success = r, let folder = self.downloadFolder { try? FileManager.default.removeItem(at: folder) }
+                if case .success(let unpacked) = r { self.unpackedDisk = unpacked }
                 self.downloadFolder = nil
                 self.busy = false
                 if case .failure(let e) = r { self.onDone?(e) } else { self.onDone?(nil) }
@@ -368,28 +488,38 @@ final class OSInstaller: NSObject {
     }
 
     /// Streaming SHA-256 (CryptoKit): about 5x faster than shasum on multi-GB disk images.
-    static func sha256(of url: URL) throws -> String {
+    static func sha256(of url: URL, read: ((Int64) -> Void)? = nil) throws -> String {
         let h = try FileHandle(forReadingFrom: url); defer { try? h.close() }
         var hasher = SHA256()
+        var bytes: Int64 = 0
         while try autoreleasepool(invoking: {
             guard let chunk = try h.read(upToCount: 8 << 20), !chunk.isEmpty else { return false }
             hasher.update(data: chunk)
+            bytes += Int64(chunk.count); read?(bytes)
             return true
         }) {}
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    static func verifyManifest(in dir: URL) throws {
+    static func verifyManifest(in dir: URL, progress: ((Int64, Int64) -> Void)? = nil) throws {
         let bad = error("This file isn't a valid \(WizardOSName.text) image. Download it again from the release page.")
         guard let data = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")),
               let m = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let imageVersion = m["version"] as? String,
-              ["0.3.0", "0.4.0"].contains(imageVersion),
+              // 0.3.0/0.4.0: the October disks. Newer: a standard-install WizardOS disk built by os-image.yml
+              // (try-wizard#266) on the same Runtipi stack; any other stack can't boot this app's guest updates.
+              ["0.3.0", "0.4.0"].contains(imageVersion)
+                || (WizardShared.diskVersion(imageVersion, atLeast: [0, 6, 0])
+                    && m["stack"] as? String == WizardShared.runtipiStack),
               let files = m["files"] as? [String: String], !files.isEmpty else { throw bad }
+        let size = { (rel: String) in Int64((try? dir.appendingPathComponent(rel).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+        let total = files.keys.reduce(Int64(0)) { $0 + size($1) }
+        var checked: Int64 = 0
         for (rel, want) in files {
             guard !rel.contains(".."), FileManager.default.fileExists(atPath: dir.appendingPathComponent(rel).path) else { throw bad }
-            let got = try sha256(of: dir.appendingPathComponent(rel))
+            let got = try sha256(of: dir.appendingPathComponent(rel)) { progress?(checked + $0, total) }
             guard got == want.lowercased() else { throw bad }
+            checked += size(rel)
         }
     }
 
@@ -400,16 +530,20 @@ final class OSInstaller: NSObject {
         return staging
     }
 
-    /// Check the unpacked image, then move it into place (keeping an existing Wizard's disk).
-    static func finish(_ staging: URL) throws {
+    /// Check the unpacked image, then move it into place (keeping an existing Wizard's disk). Returns the identity of
+    /// the unpacked disk when it is the one now in place, nil when the existing disk was kept (the new manifest.json
+    /// moves in either way, so only a non-nil answer lets it speak for the disk; try-wizard#390).
+    @discardableResult
+    static func finish(_ staging: URL, progress: ((Int64, Int64) -> Void)? = nil) throws -> String? {
         let fm = FileManager.default
         let dest = WizardShared.osDir
-        try verifyManifest(in: staging)
+        try verifyManifest(in: staging, progress: progress)
         let rootfs = staging.appendingPathComponent("rootfs.img")
         let disk = staging.appendingPathComponent("disk.img")
         try fm.moveItem(at: rootfs, to: disk)
         // Sparse 64 GB disk: only blocks Wizard actually writes take space on the Mac.
         let h = try FileHandle(forWritingTo: disk); try h.truncate(atOffset: 64 << 30); try h.close()
+        var unpacked = WizardDiskIdentity.read(disk)
         if fm.fileExists(atPath: dest.path) {
             // Keep the existing disk (the Wizard's memory, chats and installed apps); only replace boot files.
             // A disk from a different stack (0.1/0.2 bundled Hermes vs the Runtipi-based WizardOS) can't boot the new
@@ -423,6 +557,7 @@ final class OSInstaller: NSObject {
             if fm.fileExists(atPath: old.path) {
                 if stack(dest) == stack(staging) {
                     try fm.removeItem(at: disk); try fm.moveItem(at: old, to: disk)
+                    unpacked = nil   // the existing disk stays: the new manifest doesn't describe it
                 } else {
                     let keep = staging.appendingPathComponent("disk-previous.img")
                     try? fm.removeItem(at: keep); try fm.moveItem(at: old, to: keep)
@@ -434,6 +569,8 @@ final class OSInstaller: NSObject {
             try fm.removeItem(at: dest)
         }
         try fm.moveItem(at: staging, to: dest)
+        // A move across volumes would copy (a new identity): then nothing ties the manifest to the disk.
+        return unpacked != nil && WizardDiskIdentity.read(dest.appendingPathComponent("disk.img")) == unpacked ? unpacked : nil
     }
 }
 
@@ -557,7 +694,9 @@ final class NativeBridge: NSObject, WKScriptMessageHandler {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let web = message.webView, let body = message.body as? [String: Any],
               let method = body["method"] as? String else { return }
-        let admitted = owner?.web === web && owner?.allowsNative(message.frameInfo) == true
+        // Setup's sign-in window is also asked for by the setup page this app carries (wizard-setup://, App/WizardSignIn.swift).
+        let admitted = owner?.web === web && (owner?.allowsNative(message.frameInfo) == true
+            || (method.hasPrefix("signin.") && owner?.allowsSetupSignIn(message.frameInfo) == true))
         // The committed main document that sent this message. A reply is delivered only while that same document is
         // still the one on screen: a reload or same-origin navigation in between drops it (wizard-os issue 387).
         let generation = owner?.documentGeneration
@@ -597,36 +736,9 @@ final class NativeBridge: NSObject, WKScriptMessageHandler {
     }
 }
 
-// MARK: - Local voice presentation (Foundation-only; tested separately)
+// MARK: - Local voice presentation
 
-struct LocalVoiceStatus: Decodable {
-    let state: String
-    let stage: String
-    let downloaded: Int64
-    let total: Int64
-
-    var isReady: Bool { state == "ready" }
-    var canRetry: Bool { ["preparing", "retrying", "error"].contains(state) }
-    var summary: String {
-        let heading: String
-        switch state {
-        case "ready": heading = "Local voice ready"
-        case "preparing": heading = "Preparing local voice"
-        case "retrying": heading = "Local voice retrying"
-        default: heading = "Local voice needs attention"
-        }
-        var parts = [heading]
-        if !stage.isEmpty && stage != heading { parts.append(stage) }
-        if total > 0 && downloaded >= 0 {
-            // Model download is not total preparation: even 100% is not ready
-            // until the producer confirms engine/model health.
-            let bytes = ByteCountFormatter.string(fromByteCount: downloaded, countStyle: .file)
-            let size = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
-            parts.append("Model: \(bytes) / \(size)")
-        }
-        return parts.joined(separator: " · ")
-    }
-}
+// Presentation: Shared/LocalVoiceBar.swift (LocalVoiceStatus, WizardLocalVoiceBar; try-wizard#267).
 
 // MARK: - Native title-bar dragging
 
@@ -901,10 +1013,10 @@ enum WizardTitleBarDoubleClick {
     }
 }
 
-/// How much room the window buttons take at the top left, told to the page (issue #19).
-/// Wizard UX reserves `--wz-titlebar-left` before the desktop bar's content (96px when unset). The native value
-/// follows page zoom (CSS px shrink and grow with it) and is 0 in full screen, where the buttons are hidden.
-/// Behind the same off-by-default `TitleBarDoubleClick` switch as the title-bar double-click.
+/// How much room the window buttons take at the top left, told to the page (issue #19, try-wizard#319).
+/// Wizard UX reserves `--wz-titlebar-left` (where the buttons end, plus `gap`) and `--wz-titlebar-top` (how far down
+/// they reach, plus the same gap). Both are page (CSS) px, so they follow page zoom, and both are 0 in full screen,
+/// where the buttons are hidden. Always on for Wizard pages: the double-click keeps its own `TitleBarDoubleClick` switch.
 enum WizardTitleBarInset {
     static let gap: CGFloat = 12
     static func cssLeft(buttonsMaxX: CGFloat, pageZoom: CGFloat, fullScreen: Bool) -> Int {
@@ -912,8 +1024,32 @@ enum WizardTitleBarInset {
         let zoom = pageZoom > 0 ? pageZoom : 1
         return Int(((buttonsMaxX + gap) / zoom).rounded(.up))
     }
-    static func script(left: Int) -> String {
-        "document.documentElement.style.setProperty('--wz-titlebar-left','\(left)px')"
+    /// `buttonsMinY` is the buttons' lowest edge in window coordinates (origin bottom left), so the distance from the
+    /// window's top edge is `windowHeight - buttonsMinY`.
+    static func cssTop(buttonsMinY: CGFloat, windowHeight: CGFloat, pageZoom: CGFloat, fullScreen: Bool) -> Int {
+        let reach = windowHeight - buttonsMinY
+        if fullScreen || windowHeight <= 0 || reach <= 0 { return 0 }
+        let zoom = pageZoom > 0 ? pageZoom : 1
+        return Int(((reach + gap) / zoom).rounded(.up))
+    }
+    static func script(left: Int, top: Int) -> String {
+        "document.documentElement.style.setProperty('--wz-titlebar-left','\(left)px');" +
+        "document.documentElement.style.setProperty('--wz-titlebar-top','\(top)px')"
+    }
+}
+
+/// Setup finished: the Wizard opens filling the screen's visible area (zoomed, not a separate full-screen Space), the
+/// first time only (Miguel, sprint mode). Setup itself keeps the window's size. After that the owner's own size is kept:
+/// the window's frame autosave ("WizardMainWindow") stores every resize, and this never runs again on this Mac.
+enum WizardWindowFill {
+    static let doneKey = "WizardFilledScreenAfterSetup"
+    static func afterSetup(_ window: NSWindow) {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: doneKey) else { return }
+        defaults.set(true, forKey: doneKey)
+        guard !window.styleMask.contains(.fullScreen), let screen = window.screen ?? NSScreen.main else { return }
+        window.setFrame(screen.visibleFrame, display: true, animate: true)
+        window.saveFrame(usingName: "WizardMainWindow")
     }
 }
 
@@ -929,6 +1065,13 @@ enum WizardZoom {
             return v >= steps.first! && v <= steps.last! ? v : 1
         }
         set { UserDefaults.standard.set(Double(newValue), forKey: key) }
+    }
+    /// A new WizardOS disk starts at Actual Size (try-wizard#266). The saved zoom lives in the app's settings, which
+    /// outlive deleting the app and its WizardOS folder, so without this a Mac zoomed in once opened every new Wizard
+    /// zoomed in. Zooming again afterwards is kept as before.
+    @MainActor static func resetForFreshInstall(_ web: WKWebView) {
+        UserDefaults.standard.removeObject(forKey: key)
+        web.pageZoom = 1
     }
     /// The next step above (by > 0) or below (by < 0) the current zoom, clamped to the ends.
     static func step(from current: CGFloat, by: Int) -> CGFloat {
@@ -953,7 +1096,8 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     var loadedAt: Date?
     let installer = OSInstaller()
     private let voiceBar = NSView()
-    private let voiceLabel = NSTextField(wrappingLabelWithString: "")
+    private let voiceLabel = NSTextField(labelWithString: "")
+    private let voiceProgress = NSProgressIndicator()
     private let voiceRetry = NSButton(title: "Retry", target: nil, action: nil)
     private var voiceHeight: NSLayoutConstraint!
     private var voiceTimer: Timer?
@@ -963,9 +1107,15 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     private var voiceConnectionGeneration = UUID()
     private var voiceRetryPending = false
     private var qaVoiceOrigin: URL?
+    private var voiceProgressQA: Any {
+        if voiceProgress.isHidden { return NSNull() }
+        return voiceProgress.isIndeterminate ? "indeterminate" : voiceProgress.doubleValue
+    }
     var localVoiceQAState: [String: Any] {
         ["visible": !voiceBar.isHidden, "summary": voiceLabel.stringValue,
-         "retryEnabled": voiceRetry.isEnabled, "retryPending": voiceRetryPending,
+         "retryEnabled": voiceRetry.isEnabled && !voiceRetry.isHidden, "retryVisible": !voiceRetry.isHidden,
+         "progress": voiceProgressQA,
+         "retryPending": voiceRetryPending,
          "polling": voiceTimer != nil, "height": voiceHeight?.constant ?? 0,
          "connectionGeneration": voiceConnectionGeneration.uuidString,
          "webHeight": web.bounds.height, "contentHeight": window?.contentView?.bounds.height ?? 0]
@@ -983,6 +1133,11 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         cfg.userContentController.addUserScript(WKUserScript(source: WizardDockApps.portJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         // Music and Podcasts in Now Playing (try-wizard#142, on for everyone).
         WizardNowPlayingCenter.install(into: cfg.userContentController)
+        // Connect brain's Claude/ChatGPT sign-in opens in a window of this app and its code is filled in
+        // (App/WizardSignIn.swift, NativeBridge "signin."); the setup page looks for this flag.
+        cfg.userContentController.addUserScript(WKUserScript(source: "window.wizardSignInWindow = 1", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        // The setup page this app carries, answered by the app while WizardOS still installs (try-wizard#341).
+        cfg.setURLSchemeHandler(WizardSetupSchemeHandler.shared, forURLScheme: WizardEarlySetup.scheme)
         web = WKWebView(frame: .zero, configuration: cfg)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -1000,6 +1155,10 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         super.init(window: window)
         NativeBridge.shared.owner = self
         WizardNowPlayingCenter.shared.owner = self
+        WizardSignIn.shared.owner = self
+        NativeBridge.shared.register("signin.") { method, params, reply in
+            WizardSignIn.shared.handle(method, params); reply(nil)
+        }
         // files.save: the shell's Save button (photo viewer, file cards) hands over the bytes it holds (try-wizard#139).
         NativeBridge.shared.register("files.") { [weak self] method, params, reply in
             guard method == "files.save", let self else { reply(["status": "failed", "error": "unsupported"]); return }
@@ -1013,10 +1172,15 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         WizardDockApps.shared.install(window: window)
         // updates.*: the Mac app's own update state for the page (try-wizard#126; on for every Mac, the old `AppUpdates`
         // switch is gone). Every change also reaches the trusted page as `wizard:app-update` (sendAppUpdate).
-        NativeBridge.shared.register("updates.") { method, _, reply in
+        NativeBridge.shared.register("updates.") { method, params, reply in
             let updater = WizardUpdater.shared
             switch method {
             case "updates.status": reply(updater.status)
+            // The page shows the bar's notice as a notification (wizard-ux core/notify.js): the bar steps aside.
+            case "updates.notices": updater.pageNotices = (params["on"] as? Bool) == true; reply(updater.status)
+            case "updates.action": reply(updater.actionFromPage())
+            case "updates.later": reply(updater.laterFromPage())
+            case "updates.dismiss": reply(updater.dismissFromPage())
             case "updates.check": updater.checkFromPage { reply($0) }
             case "updates.install": reply(updater.installFromPage())
             case "updates.download": reply(updater.downloadFromPage())
@@ -1046,16 +1210,29 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                                      voiceBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
                                      voiceBar.bottomAnchor.constraint(equalTo: root.bottomAnchor), voiceHeight])
         voiceBar.isHidden = true
-        voiceLabel.font = .systemFont(ofSize: 12)
-        voiceLabel.maximumNumberOfLines = 3
+        // A slim strip (try-wizard#267): one short line, a small real progress bar, Retry only after a failure.
+        voiceLabel.font = .systemFont(ofSize: 11)
+        voiceLabel.textColor = .secondaryLabelColor
+        voiceLabel.lineBreakMode = .byTruncatingTail
+        voiceLabel.maximumNumberOfLines = 1
         voiceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        voiceProgress.style = .bar
+        voiceProgress.controlSize = .small
+        voiceProgress.minValue = 0; voiceProgress.maxValue = 1
+        voiceProgress.isDisplayedWhenStopped = true
         voiceRetry.target = self; voiceRetry.action = #selector(retryLocalVoice)
         voiceRetry.bezelStyle = .rounded
-        for v in [voiceLabel, voiceRetry] { v.translatesAutoresizingMaskIntoConstraints = false; voiceBar.addSubview(v) }
-        NSLayoutConstraint.activate([voiceLabel.leadingAnchor.constraint(equalTo: voiceBar.leadingAnchor, constant: 14),
+        voiceRetry.controlSize = .small
+        voiceRetry.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        voiceRetry.isHidden = true
+        for v in [voiceLabel, voiceProgress, voiceRetry] { v.translatesAutoresizingMaskIntoConstraints = false; voiceBar.addSubview(v) }
+        NSLayoutConstraint.activate([voiceLabel.leadingAnchor.constraint(equalTo: voiceBar.leadingAnchor, constant: 12),
                                      voiceLabel.centerYAnchor.constraint(equalTo: voiceBar.centerYAnchor),
-                                     voiceLabel.trailingAnchor.constraint(equalTo: voiceRetry.leadingAnchor, constant: -10),
-                                     voiceRetry.trailingAnchor.constraint(equalTo: voiceBar.trailingAnchor, constant: -14),
+                                     voiceProgress.leadingAnchor.constraint(equalTo: voiceLabel.trailingAnchor, constant: 10),
+                                     voiceProgress.centerYAnchor.constraint(equalTo: voiceBar.centerYAnchor),
+                                     voiceProgress.widthAnchor.constraint(equalToConstant: 120),
+                                     voiceProgress.trailingAnchor.constraint(lessThanOrEqualTo: voiceRetry.leadingAnchor, constant: -10),
+                                     voiceRetry.trailingAnchor.constraint(equalTo: voiceBar.trailingAnchor, constant: -10),
                                      voiceRetry.centerYAnchor.constraint(equalTo: voiceBar.centerYAnchor)])
         for v in [web, overlay] {
             v.translatesAutoresizingMaskIntoConstraints = false
@@ -1176,16 +1353,31 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         voiceTimer?.invalidate(); voiceTimer = nil
         voiceTask?.cancel(); voiceTask = nil
         voiceRetryPending = false
-        voiceBar.isHidden = true; voiceHeight.constant = 0
-        voiceLabel.stringValue = ""; voiceLabel.toolTip = nil
-        voiceRetry.isEnabled = false
+        showLocalVoice(.hidden)
+    }
+
+    /// The one place the strip changes; what it shows is WizardLocalVoiceBar's rule.
+    private func showLocalVoice(_ view: WizardLocalVoiceBar.View) {
+        // Under setup the page's own status line shows local voice getting ready (try-wizard#376); the strip shows
+        // there only when something failed (its Retry).
+        var view = view
+        if !view.showsRetry, showsLocalSetup || web.url?.scheme == WizardEarlySetup.scheme { view = .hidden }
+        voiceBar.isHidden = !view.visible; voiceHeight.constant = CGFloat(view.height)
+        voiceLabel.stringValue = view.text; voiceLabel.toolTip = view.text.isEmpty ? nil : view.text
+        voiceRetry.isHidden = !view.showsRetry; voiceRetry.isEnabled = view.showsRetry
+        voiceProgress.isHidden = !view.visible || view.showsRetry
+        if let progress = view.progress {
+            voiceProgress.stopAnimation(nil); voiceProgress.isIndeterminate = false; voiceProgress.doubleValue = progress
+        } else {
+            voiceProgress.isIndeterminate = true
+            if view.visible && !view.showsRetry { voiceProgress.startAnimation(nil) } else { voiceProgress.stopAnimation(nil) }
+        }
     }
 
     private func startLocalVoice() {
         clearLocalVoice()
         guard Store.active?.kind == .thisMac else { return }
-        voiceBar.isHidden = false; voiceHeight.constant = 64
-        voiceLabel.stringValue = "Checking local voice preparation…"
+        // Nothing shows until the guest says voice isn't ready yet: no placeholder row while it boots.
         pollLocalVoice()
         voiceTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.pollLocalVoice() }
     }
@@ -1226,11 +1418,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                 guard let self, self.voiceGeneration == generation, Store.active?.kind == .thisMac else { return }
                 self.voiceTask = nil
                 // While WizardOS updates, local voice is down on purpose: no error bar for that.
-                let ready = status?.isReady == true || WizardUpdater.osUpdating
-                self.voiceBar.isHidden = ready; self.voiceHeight.constant = ready ? 0 : 64
-                self.voiceLabel.stringValue = ready ? "" : status?.summary ?? "Local voice status unavailable — Retry to request preparation."
-                self.voiceLabel.toolTip = self.voiceLabel.stringValue
-                self.voiceRetry.isEnabled = status?.canRetry ?? true
+                self.showLocalVoice(WizardLocalVoiceBar.view(status, osUpdating: WizardUpdater.osUpdating))
             }
         }
         voiceTask?.resume()
@@ -1251,10 +1439,11 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             DispatchQueue.main.async {
                 guard let self, self.voiceGeneration == generation, Store.active?.kind == .thisMac else { return }
                 self.voiceTask = nil; self.voiceRetryPending = false
-                self.voiceLabel.stringValue = accepted ? "Preparation requested — waiting for local voice status."
-                    : "Could not request local voice preparation. Try again."
-                self.voiceLabel.toolTip = self.voiceLabel.stringValue
-                self.voiceRetry.isEnabled = true
+                if accepted {
+                    self.showLocalVoice(.init(visible: true, text: "Trying local voice again…"))
+                } else {
+                    self.showLocalVoice(.init(visible: true, text: "Could not ask local voice to try again", showsRetry: true))
+                }
                 // A queued systemd start is never labelled ready. Poll the sole
                 // producer again on the timer, without manufacturing progress.
             }
@@ -1283,7 +1472,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             guard WizardShared.filesFolder != nil else { askFilesFolder(); return }
             guard WizardShared.osInstalled else { installOnThisMac(); return }
             guard !WizardUpdater.shared.admitLegacyBootstrap() else { return }
-            guard !WizardUpdater.shared.admitFreshGuestUpdate() else { return }   // try-wizard#137
+            guard WizardUpdater.shared.admitFreshGuestUpdate() != .activating else { return }   // try-wizard#137
             guard !WizardUpdater.shared.admitBundledGuestUpdate() else { return }   // try-wizard#162
             connectLocal()
         case .remote:
@@ -1386,7 +1575,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     func showChooser() {
         clearLocalVoice()
         showOverlay("Where should Wizard live?",
-                    "Wizard is your own AI with its own computer. Run it on this Mac, or connect to a Wizard you already have on another computer.",
+                    "Run it on this Mac, or connect to a Wizard on another computer.",
                     spinning: false,
                     actions: [("On this Mac", #selector(chooseThisMac)),
                               ("On another computer…", #selector(chooseRemote))])
@@ -1428,9 +1617,8 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         let home = WizardShared.defaultFilesFolder
         let title = "Choose your shared folder"
         showOverlay(title,
-                    "Documents, images, audio, videos and transcripts you or your Wizard save here. "
-                    + "Open this shared folder in Finder, or add files for your Wizard to use.\n\n"
-                    + "Folder: \((home.path as NSString).abbreviatingWithTildeInPath)" + (sizeNote.map { "\n\n" + $0 } ?? ""),
+                    "Documents, images, audio, videos and transcripts you or your Wizard save.\n\n"
+                    + "Folder: \((home.path as NSString).abbreviatingWithTildeInPath)" + (sizeNote.map { "\n" + $0 } ?? ""),
                     spinning: false,
                     actions: [("Use This Folder", #selector(useDefaultFilesFolder)),
                               ("Choose Folder…", #selector(chooseFilesFolder)),
@@ -1505,13 +1693,224 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     }
 
 
+    // MARK: One bar for the whole first install (try-wizard#328)
+
+    /// From Install (or a picked file) until the first setup page: download, unpack, check, first upgrade and start
+    /// all fill the same bar under one title, with the time left. Before, each step drew its own bar from 0 or a bare
+    /// spinner, so after "Downloading 100 %" the person waited again with no idea how long.
+    private(set) var firstInstall: WizardFirstInstall?
+    private var firstInstallTimer: Timer?
+    private var firstInstallLine = ""
+    static let firstInstallTitle = "Setting up Wizard on this Mac"
+
+    func beginFirstInstall() {
+        endFirstInstall(reachedSetup: false)
+        let p = WizardFirstInstall()
+        firstInstall = p; installer.progress = p
+    }
+
+    /// Shows the bar; `line` says what happens now (kept until the next one). The time left updates every second.
+    func showFirstInstall(_ line: String? = nil) {
+        guard let p = firstInstall else { return }
+        if let line { firstInstallLine = line }
+        // With the setup page up (try-wizard#341) the bar is its slim install line, not a screen over it.
+        if earlySetup != nil { overlay.isHidden = true; pushEarlyInstall() }
+        // Only the bar, no minutes (Miguel, 8 Dec): the estimate leaned on fixed upgrade/start times and said 7 min for a
+        // 2 min install. The bar itself never moves back.
+        else { showOverlay(Self.firstInstallTitle, firstInstallLine, progress: p.fraction()) }
+        if firstInstallTimer == nil {
+            firstInstallTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tickFirstInstall() }
+        }
+    }
+
+    private func tickFirstInstall() {
+        if earlySetup != nil, overlay.isHidden { pushEarlyInstall(); return }
+        // Only while the bar is what the window shows: an error or another screen stays as it is.
+        guard let p = firstInstall, !overlay.isHidden, title.stringValue == Self.firstInstallTitle, !progress.isHidden else { return }
+        subtitle.stringValue = firstInstallLine
+        progress.isIndeterminate = false; progress.doubleValue = p.fraction() * 100
+    }
+
+    /// The setup page is up (reachedSetup) or the install stopped. A finished install logs how long each stage took,
+    /// so the wait can be measured on real Macs (logs/first-install.json).
+    func endFirstInstall(reachedSetup: Bool) {
+        firstInstallTimer?.invalidate(); firstInstallTimer = nil
+        earlySetupFetch = nil
+        guard let p = firstInstall else { return }
+        firstInstall = nil; installer.progress = nil; firstInstallLine = ""
+        guard reachedSetup else { return }
+        // try-wizard#390: download, unpack, check, upgrade (or "skipped") and first start, measured on this Mac.
+        let took = p.stageLog()
+        NSLog("Wizard: first install reached setup in %d s (%@)", took["total"] as? Int ?? 0,
+              took.sorted { $0.key < $1.key }.map { $0.value is Int ? "\($0.key) \($0.value) s" : "\($0.key) \($0.value)" }.joined(separator: ", "))
+        let record: [String: Any] = ["seconds": took, "archiveBytes": p.archiveBytes, "version": installer.feedVersion ?? "",
+                                     "finishedAt": ISO8601DateFormatter().string(from: Date())]
+        if let data = try? JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys]) {
+            try? FileManager.default.createDirectory(at: WizardShared.logsDir, withIntermediateDirectories: true)
+            try? data.write(to: WizardShared.logsDir.appendingPathComponent("first-install.json"))
+        }
+    }
+
+    // MARK: Name and brain while WizardOS installs (try-wizard#341)
+
+    /// The answers given on WizardOS's setup page while WizardOS installs, until WizardOS's own setup has them.
+    var earlySetup: WizardEarlySetup? {
+        get { WizardSetupSchemeHandler.shared.session }
+        set { WizardSetupSchemeHandler.shared.session = newValue }
+    }
+    var showingEarlySetup: Bool { web.url?.scheme == WizardEarlySetup.scheme }
+    /// The install whose setup page is being fetched; cleared once WizardOS's setup opens or the install stops, so a
+    /// page that arrives late never covers them.
+    private var earlySetupFetch: UUID?
+
+    /// Shows Name your Wizard and Connect brain as soon as WizardOS's setup page is here (fetched at the commit the
+    /// current WizardOS release pins; the bar shows meanwhile). Answers already given are kept (a retried download shows
+    /// them again). Offline, the bar stays as before.
+    func beginEarlySetup() {
+        guard Store.active?.kind == .thisMac else { return }
+        if earlySetup != nil { if !showingEarlySetup { load(WizardEarlySetup.home) }; return }
+        let fetch = UUID()
+        earlySetupFetch = fetch
+        WizardEarlySetup.forThisInstall { [weak self] early in
+            guard let self, let early, self.earlySetupFetch == fetch, self.earlySetup == nil, self.firstInstall != nil,
+                  Store.active?.kind == .thisMac else { return }
+            self.earlySetupFetch = nil
+            // Only over the install bar: an error or another screen stays as it is.
+            guard self.overlay.isHidden || self.title.stringValue == Self.firstInstallTitle else { return }
+            self.earlySetup = early
+            self.load(WizardEarlySetup.home)
+            self.showFirstInstall()
+        }
+    }
+
+    /// The install bar, as the page's slim line.
+    func pushEarlyInstall() {
+        guard let early = earlySetup else { return }
+        if let p = firstInstall {
+            // One bar across download, unpack, update and start; the page puts what happens now and the time left
+            // (from the bar's own pace) on the one line under it (try-wizard#376).
+            let held = Self.holdForTesterUpdate()
+            if !held { p.heldSeconds = 0 }   // the update is over (WizardOS restarts): only the start stage is left
+            early.install = (p.fraction(), held ? Self.firstSetupUpdateLine(p) : Self.stageWords(p.stage))
+        }
+        guard showingEarlySetup else { return }
+        let line = early.applying ?? early.install.line
+        let text = (try? JSONSerialization.data(withJSONObject: line, options: .fragmentsAllowed)).map { String(decoding: $0, as: UTF8.self) } ?? "\"\""
+        web.evaluateJavaScript("window.wizardInstall && window.wizardInstall(\(early.install.fraction), \(text))")
+    }
+
+    /// What the line under the bar says for each stage of a first install.
+    static func stageWords(_ stage: WizardFirstInstall.Stage) -> String {
+        switch stage {
+        case .download: return "Downloading \(WizardOSName.text)"
+        case .unpack: return "Unpacking \(WizardOSName.text)"
+        case .check: return "Checking \(WizardOSName.text)"
+        case .upgrade: return "Updating \(WizardOSName.text)"
+        case .start: return "Starting \(WizardOSName.text)"
+        }
+    }
+
+    /// WizardOS is up: its setup gets the answers, then the window opens it (it goes on to waking the Wizard).
+    /// While the owner is still answering on the page the app carries, the hand-over waits for the brain, so setup
+    /// never asks again and a Claude sign-in in progress is not lost (try-wizard#341).
+    func openSetupAfterInstall() {
+        if let early = earlySetup, showingEarlySetup, early.brain == nil {
+            NSLog("Wizard: WizardOS is ready; waiting for the owner to finish Name and Connect brain")
+            early.applying = "\(WizardOSName.text) is ready"
+            pushEarlyInstall()
+            early.onAnswered = { [weak self, weak early] in
+                guard let self, let early, self.earlySetup === early else { return }
+                early.onAnswered = nil
+                DispatchQueue.main.async { self.openSetupAfterInstall() }
+            }
+            return
+        }
+        earlySetupFetch = nil
+        earlySetup?.onAnswered = nil
+        earlySetup?.applying = "Starting \(WizardOSName.text)"
+        pushEarlyInstall()
+        // WizardOS's own setup page first (try-wizard#376): the guest switches from an older disk's copy (with the old
+        // phone step) to WizardOS's once it is installed; the answers and the window wait for that, at most 2 minutes.
+        waitForWizardOSSetupPage(until: Date().addingTimeInterval(120)) { [weak self] in
+            guard let self else { return }
+            guard let early = self.earlySetup, early.hasAnswers else {
+                self.earlySetup = nil
+                self.load(WizardPrivateFirstSetup.setupURL)
+                self.watchSetupCopy()
+                return
+            }
+            early.handOver(to: WizardPrivateFirstSetup.setupURL) { [weak self] target in
+                guard let self else { return }
+                if self.earlySetup === early { self.earlySetup = nil }
+                self.load(target)
+                self.watchSetupCopy()
+            }
+        }
+    }
+
+    /// Which setup page the guest serves: "wizardos:<commit>" for WizardOS's copy, "disk" for an older disk's own copy
+    /// (no /api/version there), nil when nothing answers.
+    static func setupCopy(_ done: @escaping (String?) -> Void) {
+        guard let url = URL(string: "/api/version", relativeTo: WizardPrivateFirstSetup.setupURL)?.absoluteURL else { done(nil); return }
+        URLSession.shared.dataTask(with: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)) { data, resp, _ in
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] ?? [:]
+            let copy: String? = status == 200 && json["from"] as? String == "wizardos" ? "wizardos:\(json["commit"] as? String ?? "")"
+                : status == 0 ? nil : "disk"
+            DispatchQueue.main.async { done(copy) }
+        }.resume()
+    }
+
+    private func waitForWizardOSSetupPage(until deadline: Date, _ go: @escaping () -> Void) {
+        Self.setupCopy { [weak self] copy in
+            guard let self else { return }
+            if copy?.hasPrefix("wizardos:") == true || Date() > deadline {
+                NSLog("Wizard: setup page served by %@", copy ?? "nothing yet")
+                go(); return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.waitForWizardOSSetupPage(until: deadline, go) }
+        }
+    }
+
+    /// While this Mac's setup shows, a switch of the guest to another setup copy (WizardOS's, after an older disk's)
+    /// reloads the window, so the page and its server are always the same copy (try-wizard#376).
+    private var setupCopyTimer: Timer?
+    private var setupCopySeen: String?
+    func watchSetupCopy() {
+        setupCopyTimer?.invalidate(); setupCopySeen = nil
+        setupCopyTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            guard self.showsLocalSetup else { timer.invalidate(); self.setupCopyTimer = nil; return }
+            Self.setupCopy { [weak self] copy in
+                guard let self, let copy, self.showsLocalSetup else { return }
+                if let seen = self.setupCopySeen, seen != copy, copy.hasPrefix("wizardos:"), let url = self.web.url {
+                    NSLog("Wizard: the setup page is now %@ (was %@); reloading it", copy, seen)
+                    self.load(url)
+                }
+                self.setupCopySeen = copy
+            }
+        }
+    }
+
     func installOnThisMac() {
-        showOverlay("Setting up Wizard on this Mac", "Downloading \(WizardOSName.text), a small Linux computer just for your Wizard. This happens once.", progress: nil)
-        installer.onProgress = { [weak self] msg, p in
-            self?.showOverlay("Setting up Wizard on this Mac", msg, progress: p)
+        beginFirstInstall()
+        beginEarlySetup()
+        showFirstInstall("Downloading \(WizardOSName.text). This happens once.")
+        // try-wizard#390: on a Mac with no Wizard disk yet the downloaded disk is the one that boots, so the feed's
+        // guestCode predicts whether the upgrade runs and the bar budgets it only then. A reinstall may keep its disk:
+        // no prediction. admitFreshGuestUpdate's answer after the unpack has the last word for the bar and the log.
+        installer.onFeed = { [weak self] feed in
+            guard let self, !self.installer.hadDiskBefore else { return }
+            self.firstInstall?.skipUpgrade(WizardUpdater.feedPredictsSkip(feed))
+        }
+        installer.onProgress = { [weak self] msg, _ in
+            guard let self else { return }
+            if self.firstInstall != nil { self.showFirstInstall(msg) }
+            else { self.showOverlay(Self.firstInstallTitle, msg, progress: nil) }
         }
         installer.onDone = { [weak self] err in
             guard let self else { return }
+            if err != nil { self.endFirstInstall(reachedSetup: false) }
             if let err {
                 // Always say why (try-wizard#177: a failed download used to land on a bare "Get WizardOS" screen).
                 NSLog("Wizard: WizardOS install failed: %@", err.localizedDescription)
@@ -1523,8 +1922,23 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                 self.showGetOS(note: err.localizedDescription)
             } else {
                 // A fresh disk may predate this app's guest code: apply the bundled update before its first boot (try-wizard#137).
-                WizardUpdater.markFreshInstall()
-                if WizardUpdater.shared.admitFreshGuestUpdate() { return }
+                WizardUpdater.markFreshInstall(unpackedDisk: self.installer.unpackedDisk)
+                Self.markTesterFirstSetupUpdate()
+                if self.installer.installedNewDisk {
+                    WizardZoom.resetForFreshInstall(self.web)
+                    self.publishTitleBarInset()
+                }
+                // try-wizard#390: one decision, from the disk that boots, drives the update, the bar and the log.
+                let upgradeAt = Date()
+                switch WizardUpdater.shared.admitFreshGuestUpdate() {
+                case .activating:
+                    self.firstInstall?.skipUpgrade(false)
+                    self.firstInstall?.enter(.upgrade, now: upgradeAt)
+                    return
+                case .skipped: self.firstInstall?.skipUpgrade()
+                case .notRun: self.firstInstall?.skipUpgrade(note: "not run")
+                }
+                self.firstInstall?.enter(.start)
                 HostControl.send("start")
                 self.connectLocal()
             }
@@ -1570,7 +1984,9 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             if UserDefaults.standard.bool(forKey: "QAHooks") {
                 try? panel.urls.map(\.path).joined(separator: "\n").write(toFile: "/tmp/wizard-mvp-qa-picker.txt", atomically: true, encoding: .utf8)
             }
-            self.showOverlay("Setting up Wizard on this Mac", "Checking \(panel.urls.count == 1 ? panel.urls[0].lastPathComponent : "\(panel.urls.count) files")…", progress: nil)
+            self.beginFirstInstall()
+            self.beginEarlySetup()
+            self.showFirstInstall("Checking \(panel.urls.count == 1 ? panel.urls[0].lastPathComponent : "\(panel.urls.count) files")…")
             self.installer.install(from: panel.urls)
         }
     }
@@ -1591,6 +2007,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             guard let self, !failed, Store.active?.kind == .thisMac, self.voiceConnectionGeneration == generation else { return }
             if let error = Self.hostStartError(since: started) {
                 failed = true
+                self.endFirstInstall(reachedSetup: false)
                 if Self.isFolderBlocked(error) { self.showFolderBlocked(); return }
                 if WizardLoopback.isTaken(error) {
                     // Another macOS user's Wizard holds this Mac's Wizard ports: never show theirs (try-wizard#234).
@@ -1604,18 +2021,72 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             }
             if elapsed > 0.6 && !shown {
                 shown = true
-                self.showOverlay("Waking up your Wizard…", "Starting \(WizardOSName.text) on this Mac. If macOS asks whether Wizard may access a folder, click Allow.")
+                let line = "Starting \(WizardOSName.text). If macOS asks about a folder, click Allow."
+                if let p = self.firstInstall { p.enter(.start); self.showFirstInstall(line) }
+                else { self.showOverlay("Waking up your Wizard…", line) }
             }
         }, done: { [weak self] ok in
             guard let self, !failed, Store.active?.kind == .thisMac, self.voiceConnectionGeneration == generation else { return }
             if ok {
                 NSLog("Wizard: local back end ready after %.2fs", Date().timeIntervalSince(started))
-                self.load(WizardPrivateFirstSetup.setupURL)
+                if Self.holdForTesterUpdate() {
+                    // A tester install: the Host installs the newest For testers WizardOS first, so the setup the
+                    // phone joins is that one. Same bar; WizardOS restarts once, then this waits for it again.
+                    if let p = self.firstInstall { p.enter(.start); self.showFirstInstall("Getting the newest \(WizardOSName.text) for testers…") }
+                    self.waitForTesterUpdate(generation)
+                    return
+                }
+                self.openSetupAfterInstall()
             } else {
+                self.endFirstInstall(reachedSetup: false)
                 self.showOverlay("\(WizardOSName.text) didn't start", "Open the Wizard menu-bar icon → Show Logs, or try again.", spinning: false,
                                  actions: [("Try again", #selector(self.retry)), ("Back", #selector(self.backToChooser))])
             }
         })
+    }
+
+    /// Every fresh install (Miguel, 8 Dec 2026; was mac.sh beta only): ask the Host (OSUpdates.firstSetupUpdateOnce) to put
+    /// the newest WizardOS of the guest's channel on before first setup, so the phone joins the current shared setup.
+    static var testerFirstSetupURL: URL { WizardShared.supportDir.appendingPathComponent("os-updates/first-setup-update.json") }
+    static func markTesterFirstSetupUpdate() {
+        try? FileManager.default.createDirectory(at: testerFirstSetupURL.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        var f: [String: Any] = ["state": "wanted", "at": Date().timeIntervalSince1970]
+        // The release whose setup page this install showed: setup ends on exactly it (never on an older one).
+        if let shown = WizardSetupPageSource.shownRelease(WizardEarlySetup.pageCache) { f["release"] = shown }
+        if let d = try? JSONSerialization.data(withJSONObject: f) { try? d.write(to: testerFirstSetupURL, options: .atomic) }
+    }
+    /// Setup waits while the Host's first-setup update is wanted or running, at most 40 minutes (never stuck).
+    static func holdForTesterUpdate() -> Bool {
+        let f = WizardUpdate.json(testerFirstSetupURL)
+        guard let s = f["state"] as? String, s == "wanted" || s == "running" || s == "page", let at = f["at"] as? Double else { return false }
+        return Date().timeIntervalSince1970 - at < 40 * 60
+    }
+    private func waitForTesterUpdate(_ generation: UUID) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, Store.active?.kind == .thisMac, self.voiceConnectionGeneration == generation else { return }
+            if let p = self.firstInstall { self.firstInstallLine = Self.firstSetupUpdateLine(p) }   // the overlay's line; the page gets it below
+            self.pushEarlyInstall()
+            if Self.holdForTesterUpdate() { self.waitForTesterUpdate(generation) } else { self.connectLocal() }
+        }
+    }
+
+    /// The line while the Host's first-setup update holds setup, with an honest time left (Miguel, 8 Dec 2026: a fresh
+    /// Mac sat on "Updating WizardOS" for 10+ minutes with no estimate). The Host's journal (os-updates/journal.json)
+    /// says which phase the update is in; WizardFirstInstall.osUpdateLeft turns that into seconds by its phases and the
+    /// bar counts them (heldSeconds), so the setup page's own estimate (from the bar's pace) comes out right too.
+    static var osUpdateJournalURL: URL { WizardShared.supportDir.appendingPathComponent("os-updates/journal.json") }
+    static func firstSetupUpdateLine(_ p: WizardFirstInstall, journal: [String: Any]? = nil, now: Date = Date()) -> String {
+        let name = WizardOSName.text
+        let state = WizardUpdate.json(testerFirstSetupURL)["state"] as? String
+        if state == "page" { p.heldSeconds = 0; return "Starting \(name)" }
+        guard let left = WizardFirstInstall.osUpdateLeft(journal: journal ?? WizardUpdate.json(osUpdateJournalURL), now: now) else {
+            p.heldSeconds = 0
+            return "Checking for a \(name) update"
+        }
+        p.heldSeconds = left
+        let words = WizardFirstInstall.timeLeft(left)
+        return "Updating \(name) · \(words.prefix(1).lowercased())\(words.dropFirst())"
     }
 
     func load(_ url: URL) {
@@ -1641,8 +2112,15 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView === web else { return }
         documentGeneration &+= 1
+        WizardUpdater.shared.pageLoadStarted()   // a new document shows the bar until it claims the notice again
         WizardNowPlayingCenter.shared.reset()
+        // Setup keeps its window size; the Wizard it finishes on opens filling the screen, once (WizardWindowFill).
+        let onSetup = web.url?.scheme == WizardEarlySetup.scheme || showsLocalSetup
+        if committedSetup, !onSetup, isTrustedDocument, let window { WizardWindowFill.afterSetup(window) }
+        committedSetup = onSetup
     }
+    /// The last committed page was setup (the page this app carries, or this Mac's setup front door).
+    private var committedSetup = false
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         nativeHandoff = nil
@@ -1663,6 +2141,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         loadedAt = Date()
         localRetries = 0
         overlay.isHidden = true
+        if firstInstall?.stage == .start, Store.active?.kind == .thisMac, !showingEarlySetup { endFirstInstall(reachedSetup: true) }   // try-wizard#328
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -1976,6 +2455,10 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         guard let actual = web.url.flatMap(NativeOrigin.init), !actual.isInstalledApp else { return false }
         return selectedControlOrigins.contains(actual)
     }
+    /// The setup page this app carries (try-wizard#341) may ask for the sign-in window only: main frame, own scheme.
+    func allowsSetupSignIn(_ frame: WKFrameInfo) -> Bool {
+        frame.isMainFrame && frame.securityOrigin.protocol == WizardEarlySetup.scheme && web.url?.scheme == WizardEarlySetup.scheme
+    }
     func allowsNative(_ frame: WKFrameInfo) -> Bool {
         guard frame.isMainFrame, isTrustedDocument, let origin = NativeOrigin(frame.securityOrigin),
               !origin.isInstalledApp, let actual = web.url.flatMap(NativeOrigin.init) else { return false }
@@ -1985,14 +2468,18 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         guard let origin = NativeOrigin(url), !origin.isInstalledApp else { return false }
         return selectedControlOrigins.contains(origin)
     }
-    /// Tells Wizard UX where the window buttons end (see WizardTitleBarInset). Off unless TitleBarDoubleClick is on.
+    /// Tells Wizard UX where the window buttons are (see WizardTitleBarInset), on every Wizard page (try-wizard#319).
     func publishTitleBarInset() {
-        guard WizardTitleBarDoubleClick.isOn, isTrustedDocument, let window else { return }
+        guard isTrustedDocument, let window else { return }
         let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap { window.standardWindowButton($0) }
-        let maxX = buttons.filter { !$0.isHidden }.map { $0.convert($0.bounds, to: nil).maxX }.max() ?? 0
-        let left = WizardTitleBarInset.cssLeft(buttonsMaxX: maxX, pageZoom: web.pageZoom,
-                                               fullScreen: window.styleMask.contains(.fullScreen))
-        web.evaluateJavaScript(WizardTitleBarInset.script(left: left))
+            .filter { !$0.isHidden }
+        let frames = buttons.map { $0.convert($0.bounds, to: nil) }
+        let fullScreen = window.styleMask.contains(.fullScreen)
+        let left = WizardTitleBarInset.cssLeft(buttonsMaxX: frames.map(\.maxX).max() ?? 0, pageZoom: web.pageZoom,
+                                               fullScreen: fullScreen)
+        let top = WizardTitleBarInset.cssTop(buttonsMinY: frames.map(\.minY).min() ?? window.frame.height,
+                                             windowHeight: window.frame.height, pageZoom: web.pageZoom, fullScreen: fullScreen)
+        web.evaluateJavaScript(WizardTitleBarInset.script(left: left, top: top))
     }
     /// The page's title-bar report (CSS px, see WizardDragRegions); only the top header may move the window.
     func updateDragRegions(_ params: [String: Any]) {
@@ -2035,7 +2522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let statusMenu = WizardStatusMenu()
     let statusActions = WizardStatusActions()
     var backup: WizardBackupController?
-    let resetMenu = WizardResetMenuSync()
+    var resetMenuItem: NSMenuItem?
     var bindingsTimer: Timer?
     var quitDeadline: TimeInterval = 0
     var quitTimer: Timer?
@@ -2062,6 +2549,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         UserDefaults.standard.removeObject(forKey: "NowPlaying")   // try-wizard#142: Now Playing is on for everyone; the switch is gone
         UserDefaults.standard.removeObject(forKey: "AppUpdates")   // try-wizard#126: update state for the page is on for everyone; the switch is gone
         UserDefaults.standard.removeObject(forKey: "UpdateDeadlines")   // try-wizard#128: update deadlines are on for everyone; the switch is gone
+        UserDefaults.standard.removeObject(forKey: "ResetAction")   // try-wizard#249: Reset WizardOS… is on for everyone; the switch is gone
         WizardHangRecorder.step("launch: menus")
         buildMenus()
         installQAHooks()
@@ -2083,7 +2571,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         WizardUpdater.shared.onFreeze = { [weak self] frozen in
             self?.controller.setUpdateFrozen(frozen)
-            self?.controller.web.isHidden = frozen
+            // The setup page the app carries stays up while the fresh install's guest update runs (try-wizard#341).
+            guard let controller = self?.controller else { return }
+            controller.web.isHidden = frozen && !controller.showingEarlySetup
         }
         WizardUpdater.shared.onGuestFinished = { [weak self] in self?.controller.begin() }
         WizardUpdater.shared.onHostHandover = { [weak self] trouble in
@@ -2099,7 +2589,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         WizardUpdater.shared.onActivationStatus = { [weak self] text, failed in
             guard let controller = self?.controller else { return }
-            guard failed else { controller.showOverlay("Upgrading your Wizard", text, spinning: true); return }
+            guard failed else {
+                // A first install keeps its one bar through the upgrade (try-wizard#328).
+                if let p = controller.firstInstall { p.enter(.upgrade); controller.showFirstInstall(text) }
+                else { controller.showOverlay("Upgrading your Wizard", text, spinning: true) }
+                return
+            }
+            controller.endFirstInstall(reachedSetup: false)
             if WizardWindowController.isFolderBlocked(text) { controller.showFolderBlocked(); return }
             let hostLog = (WizardShared.logsDir.appendingPathComponent("host.log").path as NSString).abbreviatingWithTildeInPath
             controller.showOverlay("The upgrade didn't finish",
@@ -2166,7 +2662,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @MainActor @objc func resetWizardOS(_ sender: Any?) {
-        guard WizardReset.isOn, !WizardReset.active, WizardReset.current == nil else { return }
+        guard !WizardReset.active, WizardReset.current == nil else { return }
         showMainWindow()
         if let why = resetRefusal() { WizardReset.tell("\(WizardOSName.text) can't be reset right now", why, window: controller.window); return }
         let local = WizardShared.osInstalled
@@ -2472,9 +2968,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appMenu.addItem(withTitle: "Hide Wizard", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Wizard", action: #selector(requestGuardedQuit(_:)), keyEquivalent: "q").target = self
-        // try-wizard#249: last, below Quit's group, no shortcut; hidden unless the ResetAction switch is on.
-        resetMenu.items = WizardReset.addMenuItem(to: appMenu, target: self, action: #selector(resetWizardOS(_:)))
-        appMenu.delegate = resetMenu
+        // try-wizard#249: last, below Quit's group, no shortcut. On for everyone (the ResetAction switch is gone).
+        resetMenuItem = WizardReset.addMenuItem(to: appMenu, target: self, action: #selector(resetWizardOS(_:)))
         appItem.submenu = appMenu
 
         let fileItem = NSMenuItem(); main.addItem(fileItem)
@@ -2620,12 +3115,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "reset-click":
             WizardReset.current?.buttons.first(where: { $0.title == arg })?.performClick(nil)
         case "reset-state":
-            resetMenu.menuNeedsUpdate(NSMenu())   // what a person sees when they open the menu now
             let a = WizardReset.current
             let s: [String: Any] = ["open": a != nil, "title": a?.messageText ?? "", "text": a?.informativeText ?? "",
                                     "buttons": a?.buttons.map { ["title": $0.title, "enabled": $0.isEnabled, "destructive": $0.hasDestructiveAction, "key": $0.keyEquivalent] } ?? [],
-                                    "menuItem": resetMenu.items.last.map { ["title": $0.title, "hidden": $0.isHidden, "key": $0.keyEquivalent] } ?? [:],
-                                    "active": WizardReset.active, "switchOn": WizardReset.isOn]
+                                    "menuItem": resetMenuItem.map { ["title": $0.title, "hidden": $0.isHidden, "key": $0.keyEquivalent] } ?? [:],
+                                    "active": WizardReset.active]
             if let d = try? JSONSerialization.data(withJSONObject: s, options: [.prettyPrinted, .sortedKeys]) { try? d.write(to: URL(fileURLWithPath: "/tmp/wizard-mvp-qa-reset.json")) }
         case "update-quit": NSApp.terminate(nil)
         case "stall":

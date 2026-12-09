@@ -69,7 +69,7 @@ class BrandTests(unittest.TestCase):
         self.assertEqual(info['CFBundleName'], 'WizardOS')
         self.assertEqual(call.group(2), 'org.humanitylabs.wizard.mvp')
         self.assertIn('plist "$HOST/Contents/Info.plist" "Wizard Host" org.humanitylabs.wizard.mvp.host', build)
-        self.assertIn('"$STAGE/WizardOS.app"', build)
+        self.assertIn('ditto "$APP" "$PKGROOT/WizardOS.app"', build)   # installs as ~/Applications/WizardOS.app (#250)
         self.assertNotIn('"Wizard MVP"', build)
         self.assertIn("SPARKLE_FEED=${SPARKLE_FEED:-https://downloads.aiwizards.com/mac/appcast.xml}", build)
         self.assertIn('return base.appendingPathComponent("Wizard MVP", isDirectory: true)', (MAC/'Shared/Shared.swift').read_text())
@@ -106,9 +106,7 @@ class BrandTests(unittest.TestCase):
         self.assertEqual(seen, allowed)
         build = (MAC/'build.sh').read_text()
         self.assertNotRegex(build, r'(?i)wizard[ -]?mvp(?!\.host)(?![\w.])')
-        for page in (ROOT/'next/guest/overlay/opt/wizard/setup/static').rglob('*'):
-            if page.suffix in ('.html', '.js', '.css', '.json'):
-                self.assertNotRegex(page.read_text(), r'(?i)wizard mvp', str(page))
+        # The setup page's own check is in humanitylabs-org/wizard-setup (tests/test_branding.py).
         for tool in ('tools/make-update-feed.py', 'tools/stage-release.py'):
             self.assertNotRegex((MAC/tool).read_text(), r'(?i)wizard mvp', tool)
 
@@ -130,13 +128,6 @@ class BrandTests(unittest.TestCase):
         self.assertNotIn('removeItem', shared)
         self.assertIn('"BundleName.swift"', (MAC/'Package.swift').read_text())
 
-    def test_guest_onboarding_and_semantic_icon(self):
-        static = ROOT/'next/guest/overlay/opt/wizard/setup/static'
-        html = (static/'index.html').read_text()
-        for name in ('wizard-mark-white.png','wizard-icon-32.png'):
-            self.assertIn('/static/'+name,html)
-            self.assertEqual((static/name).read_bytes(),(ASSETS/name).read_bytes())
-        self.assertIn('data-kind="chatgpt"><span class="ico">✦</span>',html)
 
 if __name__ == '__main__':
     unittest.main()
