@@ -76,7 +76,8 @@ permissions:
 
 concurrency:
   # A dmg_url launch test gets its own group, so it never waits on or holds up a release on main.
-  group: mac-release-${{ github.event_name == 'pull_request' && github.event.pull_request.number || inputs.dmg_url != '' && format('launch-{0}', github.run_id) || 'main' }}
+  # A quick check on a branch (try-wizard#387) gets one per branch, so it never queues behind a release either.
+  group: mac-release-${{ github.event_name == 'pull_request' && github.event.pull_request.number || inputs.dmg_url != '' && format('launch-{0}', github.run_id) || github.ref != 'refs/heads/main' && format('check-{0}', github.ref_name) || 'main' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -111,6 +112,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           DRY_RUN: ${{ inputs.dry_run }}
+          ON_THALES: ${{ inputs.on_thales }}
         run: |
           set -euo pipefail
           version=$(python3 -c 'import json;print(json.load(open("next/mac/release/version.json"))["version"])')
@@ -118,6 +120,10 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad version $version"; exit 1; }
           [[ "$build" =~ ^[1-9][0-9]*$ ]] || { echo "::error::bad build $build"; exit 1; }
           if [[ "$EVENT" == pull_request ]]; then
+            mode=check
+          elif [[ "$EVENT" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main && "$ON_THALES" != true ]]; then
+            # Quick check on a branch (try-wizard#387, next/mac/tools/quick-check.sh): build and launch-test it on
+            # GitHub's Macs exactly like a pull request; nothing is signed or published (the environments admit main only).
             mode=check
           elif [[ "$GITHUB_REF" != refs/heads/main ]]; then
             echo "::error::Mac releases run from main only (got $GITHUB_REF)"; exit 1
