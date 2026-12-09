@@ -18,8 +18,8 @@ name: Fresh Mac check
 #  2. check      the Thales runner (self-hosted, macOS, ARM64, thales, try-wizard). Runs only from main, so the steps
 #                and next/mac/tools/fresh-mac-check.sh are reviewed code; the PR's code arrives only as the built app.
 #                No checkout credentials, no environment; only the setup brain key (WIZARD_QA_ANTHROPIC_KEY, or
-#                WIZARD_QA_OPENROUTER_KEY), passed only to the check script. Shares Archimedes' acceptance lock so two
-#                fresh-Mac runs never overlap. Starts from the saved installed Mac (WizardCI/fresh-mac-snapshot on the
+#                WIZARD_QA_OPENROUTER_KEY), passed only to the check script. Takes Thales's shared worker lock so two
+#                fresh-Mac runs (or another heavy job) never overlap. Starts from the saved installed Mac (WizardCI/fresh-mac-snapshot on the
 #                media disk; from zero once a week, on a new disk, or with full). Evidence: the
 #                fresh-mac-check-evidence artifact and Acceptance/fresh-mac-check/run-<id>/ on Thales's media disk (the
 #                repository variable FRESH_MAC_MEDIA_ROOT names that disk).
@@ -195,13 +195,15 @@ jobs:
         run: |
           set -uo pipefail
           EV="$RUNNER_TEMP/evidence"; echo "EV=$EV" >> "$GITHUB_ENV"
-          # One fresh-Mac run at a time on Thales, ours or Archimedes' (the acceptance harness takes the same lock).
+          # One fresh-Mac run at a time on Thales (Thales's shared worker lock; other heavy jobs take it too).
           # The saved installed Mac lives on the media disk next to the data home (same volume: APFS clones are instant).
           export SNAPSHOT_DIR="$MEDIA/WizardCI/fresh-mac-snapshot"
           lockf -k -t 3600 "$MEDIA/AndroidBuilds/worker.lock" bash next/mac/tools/fresh-mac-check.sh "$DMG" "$EV"
           rc=$?
           cat "$EV/VERDICT.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
-          verdict=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["verdict"])' "$EV/results.json" 2>/dev/null || echo FAIL)
+          verdict=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["verdict"])' "$EV/results.json" 2>/dev/null || echo TEST-FAULT)
+          # No results.json: the check script itself died before its verdict, so it is the test's fault (never filed).
+          [[ -f "$EV/results.json" ]] || { echo "::error::TEST-FAULT: the check stopped before it wrote results.json"; rc=3; }
           echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
           [[ $rc == 2 ]] && echo "::error::BLOCKED: a step could not be tried on this runner (see VERDICT.md); not a verdict on the change"
           [[ $rc == 3 ]] && echo "::error::TEST-FAULT: the test itself could not drive a step (see VERDICT.md); fix the test, not a product bug"

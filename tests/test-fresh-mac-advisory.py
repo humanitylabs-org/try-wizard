@@ -130,6 +130,57 @@ class FreshMacAdvisory(unittest.TestCase):
                 self.assertEqual(d['issues'], [])
                 self.assertEqual(d['comments'], [])
 
+    def test_missing_evidence_is_a_test_fault_never_a_bug(self):
+        # The check died before results.json: the workflow says TEST-FAULT and file-bug files nothing.
+        check = jobs(yaml_text(FRESH))['check']
+        self.assertIn('|| echo TEST-FAULT)', check)
+        self.assertNotIn('|| echo FAIL)', check)
+        with tempfile.TemporaryDirectory() as tmp:
+            ev = Path(tmp) / 'ev'
+            ev.mkdir()
+            gh = Path(tmp) / 'gh'
+            gh.write_text(FAKE_GH)
+            gh.chmod(0o755)
+            env = dict(os.environ, FMC_GH=str(gh), FAKE_GH_STATE=str(Path(tmp) / 'state.json'))
+            r = subprocess.run([sys.executable, str(FILE_BUG), str(ev), '--repo', 'x/y'], capture_output=True,
+                               text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('nothing to file', r.stdout)
+            self.assertFalse(Path(env['FAKE_GH_STATE']).exists())
+
+    def run_finish(self, rows):
+        # The verdict code of fresh-mac-check.sh's finish(), run on the result lines a check wrote.
+        src = (ROOT / 'next/mac/tools/fresh-mac-check.sh').read_text()
+        code = src.split('finish() {', 1)[1].split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            res = Path(tmp) / 'results.jsonl'
+            res.write_text(''.join(json.dumps({'step': s, 'verdict': v, 'detail': ''}) + '\n' for s, v in rows))
+            r = subprocess.run([sys.executable, '-c', code, str(res), tmp, ',brain,phone,', '0'],
+                               capture_output=True, text=True)
+            return r.returncode, json.loads((Path(tmp) / 'results.json').read_text())
+
+    def test_steps_that_never_ran_are_not_product_failures(self):
+        # A test-side stop early on (the window's QA hook never answered) leaves the rest NOT RUN: TEST-FAULT, not FAIL.
+        rc, out = self.run_finish([('install', 'PASS'), ('boot', 'TEST-FAULT')])
+        self.assertEqual((rc, out['verdict'], out['product_failed']), (3, 'TEST-FAULT', []))
+        # A real failure names only itself, so the daily bug's title and marker stay the same from day to day.
+        rc, out = self.run_finish([('install', 'PASS'), ('boot', 'PASS'), ('guest', 'FAIL')])
+        self.assertEqual((rc, out['verdict'], out['product_failed']), (1, 'FAIL', ['guest']))
+        # No brain key: BLOCKED steps, nothing else wrong.
+        rows = [(s, 'PASS') for s in ('install', 'boot', 'guest', 'name', 'phone', 'store', 'install-app', 'messenger')]
+        rc, out = self.run_finish(rows + [('brain', 'BLOCKED'), ('chat', 'BLOCKED')])
+        self.assertEqual((rc, out['verdict']), (2, 'BLOCKED'))
+        # The script stopped with no step to blame: the test ended early.
+        rc, out = self.run_finish([('install', 'PASS')])
+        self.assertEqual((rc, out['verdict'], out['product_failed']), (3, 'TEST-FAULT', []))
+        # And the bug built from a FAIL lists only the failed step, not the steps after it.
+        with tempfile.TemporaryDirectory() as tmp:
+            res = dict(self.results('FAIL', ['guest']), failed=['guest', 'name', 'chat'])
+            res['steps'] += [{'step': 'name', 'verdict': 'NOT RUN', 'detail': ''}]
+            bug = self.run_file_bug(tmp, res)['issues'][0]
+            self.assertIn('Fresh Mac (daily check): guest fails', bug['title'])
+            self.assertIn('failed=guest -->', bug['body'])
+
     def test_a_branch_dispatch_of_the_mac_release_is_a_check(self):
         text = RELEASE.read_text()
         settings = text.split('- name: Release settings', 1)[1].split('- name:', 1)[0]
