@@ -260,15 +260,12 @@ xz -T0 --info-memory 2>&1 | sed 's/^/xz: /' || true
 XZ=(xz -T0 -6 --block-size=24MiB -vv)
 # CPU seconds next to the wall time: user+sys well under cores x wall means xz waited for its input.
 TIMECMD=""; [ -x /usr/bin/time ] && TIMECMD="/usr/bin/time -l"
-# COMPRESS_VIA_FILE (default auto: when the work disk has room): GNU tar writes the archive to a file first, then xz
-# reads it natively. Same tar bytes, same xz options, so the same .tar.xz; it measures (and removes, if it is the
-# bottleneck) the tar stream out of the colima VM separately from xz.
-VIA=${COMPRESS_VIA_FILE:-auto}
-if [ "$VIA" = auto ]; then
-  need_k=$(( $(cat "$WORK/used-bytes") / 1024 + 4 * 1024 * 1024 ))
-  free_k=$(df -k "$WORK" | awk 'NR==2{print $4}')
-  VIA=0; (( free_k > need_k )) && VIA=1
-fi
+# Measured on Thales (10 cores: 4 performance + 6 efficiency, 32 GiB, xz 5.8.4; run 48310813847): xz runs 10 threads
+# and is CPU-bound (11588 s user in 1236 s, 1.4 GiB resident, the -T0 memory limit is 8 GiB), so neither more threads
+# nor memory helps, and -6 with 24 MiB blocks stays (WizardXZ, download size). Writing the tar to a file first took
+# 450 s on its own (the colima mount) and lost the overlap: 1686 s instead of ~1580 s streamed. So: stream (default).
+# COMPRESS_VIA_FILE=1 keeps the split measurement.
+VIA=${COMPRESS_VIA_FILE:-0}
 # GNU tar with sparse entries: the free space of rootfs.img (punched into holes above) stays holes, so the Mac's tar
 # (libarchive) writes only the used blocks when it unpacks. That roughly halves the disk needed to install.
 # xz in independent 24 MiB blocks (try-wizard#339): the Mac app decodes them on every core at once (WizardXZ), so the
