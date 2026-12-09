@@ -173,6 +173,12 @@ final class NoticeBarView: NSView {
         try? FileManager.default.createDirectory(at: WizardUpdate.dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try? WizardUpdate.write(["diskIdentity": identity, "state": "pending"], freshInstallMarker)
     }
+    /// try-wizard#390: whether a disk already carries the guest code this app bundles (`disk`: the feed before the
+    /// download, the unpacked disk's manifest.json by default). nil: apply the bundled update as before.
+    static func diskCarriesBundledGuest(_ disk: [String: Any]? = nil) -> WizardFreshGuestCode.Verdict? {
+        let bom = WizardUpdate.json(Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/GuestUpdate/runtime-bom.json"))
+        return WizardFreshGuestCode.verdict(bom: bom, disk: disk ?? WizardUpdate.json(WizardShared.osDir.appendingPathComponent("manifest.json")))
+    }
     /// True while the bundled guest update runs (the window waits; onGuestFinished calls begin() again).
     /// Runs only for the disk the installer just wrote, only once (a failed try restores that stopped disk and
     /// WizardOS starts as downloaded), and only while no Host runs.
@@ -194,6 +200,18 @@ final class NoticeBarView: NSView {
             }
             try release.validate(Bundle.main.bundleURL)
             try FileManager.default.createDirectory(at: WizardUpdate.dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            // try-wizard#390: the disk was built from this code (or newer): no snapshot, no maintenance boot, no wait.
+            // The receipt names this release and disk, so the hand-install check (admitBundledGuestUpdate) is satisfied.
+            if let verdict = Self.diskCarriesBundledGuest() {
+                try WizardUpdate.write(["kind": "code-only", "releaseID": release.releaseID, "diskIdentity": WizardShared.diskIdentity,
+                                        "skipped": "disk-\(verdict.rawValue)", "at": Date().timeIntervalSince1970],
+                                       WizardUpdate.dir.appendingPathComponent("guest-receipt.json"))
+                marker["state"] = "skipped"; marker["reason"] = "disk-\(verdict.rawValue)"
+                try? WizardUpdate.write(marker, Self.freshInstallMarker)
+                ownership.release()
+                NSLog("Wizard: fresh install: the disk already carries this app's guest code (%@); bundled guest update skipped", verdict.rawValue)
+                return false
+            }
             leaseFD = open(WizardUpdate.dir.appendingPathComponent("lease").path, O_CREAT | O_RDWR, 0o600)
             guard leaseFD >= 0, flock(leaseFD, LOCK_EX | LOCK_NB) == 0 else { throw WizardUpdate.error("Another update owns this disk") }
             guard !HostControl.isRunning, !HostControl.hasForeignRunner else { throw WizardUpdate.error("A Wizard Host started; setup goes on without the bundled update") }

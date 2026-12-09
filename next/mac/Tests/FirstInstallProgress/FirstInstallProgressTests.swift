@@ -171,4 +171,29 @@ final class FirstInstallProgressTests: XCTestCase {
         XCTAssertLessThan(f, 0.999)
         XCTAssertTrue(["A few minutes left", "About"].contains { p.timeLeftText(now: at(1300)).hasPrefix($0) }, p.timeLeftText(now: at(1300)))
     }
+
+    /// try-wizard#390: a disk that already carries the app's guest code skips the upgrade: no 240 s budget, and the
+    /// log says "skipped" instead of a time.
+    func testASkippedUpgradeIsNotBudgetedAndIsLoggedAsSkipped() {
+        let full = feed(), skip = feed()
+        skip.skipUpgrade()
+        XCTAssertEqual(full.remaining(now: at(0)) - skip.remaining(now: at(0)), full.typical.upgradeSeconds, accuracy: 0.5)
+        for p in [full, skip] {
+            p.download(3_342_088_464, now: at(400)); p.downloadFinished(now: at(400))
+            p.unpack(3_342_088_464, busySeconds: 300, now: at(410)); p.check(12_260_479_360, total: 12_260_479_360, now: at(420))
+        }
+        skip.enter(.start, now: at(430))
+        let log = skip.stageLog(now: at(500))
+        XCTAssertEqual(log["upgrade"] as? String, "skipped")
+        XCTAssertEqual(log["start"] as? Int, 70)
+        XCTAssertEqual(log["total"] as? Int, 500)
+        full.enter(.upgrade, now: at(430)); full.enter(.start, now: at(600))
+        XCTAssertEqual(full.stageLog(now: at(700))["upgrade"] as? Int, 170)
+        // The unpacked disk has the last word: a feed that promised a skip can take it back before the upgrade starts.
+        let back = feed(); back.skipUpgrade(); back.skipUpgrade(false)
+        XCTAssertFalse(back.upgradeSkipped)
+        // Once the upgrade runs it is never called skipped.
+        let running = feed(); running.enter(.upgrade, now: at(10)); running.skipUpgrade()
+        XCTAssertFalse(running.upgradeSkipped)
+    }
 }

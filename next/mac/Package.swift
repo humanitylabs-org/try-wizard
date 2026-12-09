@@ -27,6 +27,8 @@ let package = Package(
         .testTarget(name: "WizardDragRegionsTests", dependencies: ["WizardDragRegions"], path: "Tests/DragRegions"),
         .target(name: "WizardBundledGuestUpdate", path: "Shared", exclude: ["Shared.swift"], sources: ["BundledGuestUpdate.swift"]),
         .testTarget(name: "WizardBundledGuestUpdateTests", dependencies: ["WizardBundledGuestUpdate"], path: "Tests/BundledGuestUpdate"),
+        .target(name: "WizardFreshGuestCode", path: "Shared", exclude: ["Shared.swift"], sources: ["FreshGuestCode.swift"]),
+        .testTarget(name: "WizardFreshGuestCodeTests", dependencies: ["WizardFreshGuestCode"], path: "Tests/FreshGuestCode"),
         .target(name: "WizardShellToken", path: "Shared", exclude: ["Shared.swift"], sources: ["ShellToken.swift"]),
         .testTarget(name: "WizardShellTokenTests", dependencies: ["WizardShellToken"], path: "Tests/ShellToken"),
         .target(name: "WizardOSDownload", path: "Shared", exclude: ["Shared.swift"], sources: ["OSDownload.swift"]),

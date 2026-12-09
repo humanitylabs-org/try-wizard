@@ -76,6 +76,16 @@ class SplitReleaseRefusesDenseRootfs(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('wizardosRelease', json.loads((self.dir / 'out/latest.json').read_text()))
 
+    def test_the_feed_says_which_guest_code_the_disk_carries(self):
+        # try-wizard#390: the Mac app budgets no upgrade when the disk already has its guest code.
+        code = {'opt/wizard/bin/wizard-ctl': 'a' * 64}
+        r = self.split(self.pack(rootfs_written_zeros=False, install_bytes=MIB + 8192, guestCode=code, sourceTime=1796786558))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        feed = json.loads((self.dir / 'out/latest.json').read_text())
+        self.assertEqual((feed['guestCode'], feed['sourceTime']), (code, 1796786558))
+        r = self.split(self.pack(rootfs_written_zeros=False, install_bytes=MIB + 8192))
+        self.assertNotIn('guestCode', json.loads((self.dir / 'out/latest.json').read_text()))
+
     def test_full_disk_install_bytes_is_refused(self):
         # What the 0.4.0 feed shipped: installBytes = rootfs size + boot files.
         r = self.split(self.pack(rootfs_written_zeros=True, install_bytes=32 * MIB + 8192))

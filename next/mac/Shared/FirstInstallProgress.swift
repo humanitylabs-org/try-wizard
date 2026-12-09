@@ -63,6 +63,10 @@ public final class WizardFirstInstall {
     /// still needs by its phases (`osUpdateLeft`), set by the window while that update holds setup; 0 otherwise. It
     /// counts on top of the stages, so the bar keeps an honest slope instead of sitting at the end for ten minutes.
     public var heldSeconds: Double = 0
+    /// The disk already carries this app's guest code (try-wizard#390), so the upgrade stage won't run: it is no longer
+    /// budgeted, and the log says "skipped" instead of a time. Set from the feed before the download and again from
+    /// the unpacked disk, which has the last word.
+    public private(set) var upgradeSkipped = false
     private var lastFraction = 0.0
     private var lastAt: Date?
     private var shownLeft: Double?
@@ -104,6 +108,11 @@ public final class WizardFirstInstall {
         checkRate.add(bytes, now: now); checked = max(checked, bytes)
     }
 
+    public func skipUpgrade(_ skip: Bool = true) {
+        guard stage < .upgrade || !skip else { return }   // an upgrade already running is not skipped any more
+        upgradeSkipped = skip
+    }
+
     /// Stages only move forward: a late message from an earlier stage changes nothing.
     public func enter(_ s: Stage, now: Date = Date()) {
         guard s > stage else { return }
@@ -129,7 +138,7 @@ public final class WizardFirstInstall {
         if stage <= .check {
             left += Double(max(0, installBytes - (stage == .check ? checked : 0))) / ckRate
         }
-        if stage <= .upgrade {
+        if stage <= .upgrade, !upgradeSkipped {
             left += stage == .upgrade ? timed(typical.upgradeSeconds, now.timeIntervalSince(stageStarted)) : typical.upgradeSeconds
         }
         left += stage == .start ? timed(typical.startSeconds, now.timeIntervalSince(stageStarted)) : typical.startSeconds
@@ -213,6 +222,14 @@ public final class WizardFirstInstall {
             out[s.name] = Int(end.timeIntervalSince(began[s]!).rounded())
         }
         out["total"] = Int(now.timeIntervalSince(started).rounded())
+        return out
+    }
+
+    /// What logs/first-install.json and the log line record: seconds per stage, and "skipped" for an upgrade that
+    /// didn't run (try-wizard#390), so the next speed decision uses real numbers.
+    public func stageLog(now: Date = Date()) -> [String: Any] {
+        var out: [String: Any] = durations(now: now)
+        if upgradeSkipped { out["upgrade"] = "skipped" }
         return out
     }
 

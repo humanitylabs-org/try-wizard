@@ -84,6 +84,10 @@ if release:
     feed["wizardosRelease"] = release
 if manifest.get("sourceCommit"):
     feed["sourceCommit"] = manifest["sourceCommit"]
+# The guest code it carries (try-wizard#390): the Mac app budgets no upgrade stage when it will skip its own update.
+for key in ("guestCode", "sourceTime"):
+    if manifest.get(key):
+        feed[key] = manifest[key]
 if min_app:
     assert min_app.isdigit() and int(min_app) > 0, "MIN_APP_BUILD must be a Mac app build number"
     feed["minAppBuild"] = int(min_app)

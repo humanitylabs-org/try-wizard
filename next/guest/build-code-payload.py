@@ -125,6 +125,17 @@ def revision():
         return 'unknown'
 
 
+def commit_time(rev):
+    """Commit time (Unix seconds) of the source the payload is built from, or None. A Mac compares it with the disk's
+    (try-wizard#390): a disk built from later code than the app keeps its own files."""
+    try:
+        out = subprocess.check_output(['git', '-C', str(REPO), 'log', '-1', '--format=%ct', rev], text=True,
+                                      stderr=subprocess.DEVNULL).strip()
+        return int(out) if out.isdigit() else None
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def build(out, source_rev=None):
     out = Path(out)
     if out.exists():
@@ -149,8 +160,13 @@ def build(out, source_rev=None):
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         files['overlay/' + rel] = sha(dst)
+    source = source_rev or revision()
+    sources = {'source': source}
+    when = commit_time(source)
+    if when is not None:
+        sources['sourceTime'] = when
     bom = {'schema': 1, 'kind': 'code-only', 'architecture': 'arm64',
-           'sources': {'source': source_rev or revision()},
+           'sources': sources,
            'recipe': 'try-wizard guest files only (setup launcher and Mac window door); no images, no agent changes',
            'files': dict(sorted(files.items()))}
     (out / 'runtime-bom.json').write_text(json.dumps(bom, indent=2, sort_keys=True) + '\n')

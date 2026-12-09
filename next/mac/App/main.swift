@@ -337,6 +337,10 @@ final class OSInstaller: NSObject {
                     self.onDone?(Self.error("Couldn't reach the \(WizardOSName.text) download\(err.map { " (\($0.localizedDescription))" } ?? ""). Check your connection and try again.")); return
                 }
                 self.feedVersion = feed.version
+                // try-wizard#390: the feed says what guest code the disk carries, so the bar budgets the upgrade only
+                // when it will run (the unpacked disk's manifest.json decides again before it starts).
+                let feedJSON = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                self.progress?.skipUpgrade(WizardUpdater.diskCarriesBundledGuest(feedJSON) != nil)
                 let partSum = (feed.parts ?? []).reduce(Int64(0)) { $0 + ($1.bytes ?? 0) }
                 let archiveBytes = feed.bytes ?? partSum
                 let version = feed.version.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }
@@ -1723,9 +1727,10 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         guard let p = firstInstall else { return }
         firstInstall = nil; installer.progress = nil; firstInstallLine = ""
         guard reachedSetup else { return }
-        let took = p.durations()
-        NSLog("Wizard: first install reached setup in %d s (%@)", took["total"] ?? 0,
-              took.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value) s" }.joined(separator: ", "))
+        // try-wizard#390: download, unpack, check, upgrade (or "skipped") and first start, measured on this Mac.
+        let took = p.stageLog()
+        NSLog("Wizard: first install reached setup in %d s (%@)", took["total"] as? Int ?? 0,
+              took.sorted { $0.key < $1.key }.map { $0.value is Int ? "\($0.key) \($0.value) s" : "\($0.key) \($0.value)" }.joined(separator: ", "))
         let record: [String: Any] = ["seconds": took, "archiveBytes": p.archiveBytes, "version": installer.feedVersion ?? "",
                                      "finishedAt": ISO8601DateFormatter().string(from: Date())]
         if let data = try? JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys]) {
@@ -1904,7 +1909,9 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                     WizardZoom.resetForFreshInstall(self.web)
                     self.publishTitleBarInset()
                 }
-                self.firstInstall?.enter(.upgrade)
+                // try-wizard#390: a disk that already carries this app's guest code has no upgrade stage to wait for.
+                self.firstInstall?.skipUpgrade(WizardUpdater.diskCarriesBundledGuest() != nil)
+                if self.firstInstall?.upgradeSkipped != true { self.firstInstall?.enter(.upgrade) }
                 if WizardUpdater.shared.admitFreshGuestUpdate() { return }
                 self.firstInstall?.enter(.start)
                 HostControl.send("start")

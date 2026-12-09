@@ -72,5 +72,35 @@ class FreshInstallGuestUpdateTests(unittest.TestCase):
         self.assertIn('WizardRollbackCleanup.start()', done)
 
 
+    def test_a_disk_that_already_carries_this_code_skips_it(self):
+        # try-wizard#390: no snapshot, lease or maintenance boot when the disk was built from this code (or newer).
+        skip = self.fresh.index('if let verdict = Self.diskCarriesBundledGuest() {')
+        self.assertLess(self.fresh.index('marker["state"] = "attempted"'), skip)
+        self.assertLess(skip, self.fresh.index('leaseFD = open('))
+        self.assertLess(skip, self.fresh.index('WizardGuestActivation.snapshotStoppedDisk()'))
+        branch = block(self.fresh, 'if let verdict = Self.diskCarriesBundledGuest() {', 'leaseFD = open(')
+        # The receipt names this release and disk, so the hand-install check (try-wizard#162) doesn't run it later.
+        self.assertIn('"releaseID": release.releaseID, "diskIdentity": WizardShared.diskIdentity', branch)
+        self.assertIn('appendingPathComponent("guest-receipt.json")', branch)
+        self.assertIn('marker["state"] = "skipped"', branch)
+        self.assertIn('ownership.release()', branch)
+        self.assertIn('return false', branch)
+        rule = block(self.updater, 'static func diskCarriesBundledGuest(', '    /// True while the bundled guest update runs')
+        self.assertIn('Contents/Resources/GuestUpdate/runtime-bom.json', rule)
+        self.assertIn('WizardShared.osDir.appendingPathComponent("manifest.json")', rule)
+        self.assertIn('WizardFreshGuestCode.verdict(bom: bom, disk:', rule)
+        self.assertIn('Shared/FreshGuestCode.swift', (MAC / 'build.sh').read_text())
+
+    def test_the_bar_budgets_no_upgrade_when_it_is_skipped(self):
+        done = block(self.main, 'installer.onDone = {', 'installer.install()')
+        skip = done.index('self.firstInstall?.skipUpgrade(WizardUpdater.diskCarriesBundledGuest() != nil)')
+        self.assertLess(skip, done.index('if WizardUpdater.shared.admitFreshGuestUpdate() { return }'))
+        self.assertIn('if self.firstInstall?.upgradeSkipped != true { self.firstInstall?.enter(.upgrade) }', done)
+        # Before the download: the feed says it, so the time left is right from the start.
+        self.assertIn('self.progress?.skipUpgrade(WizardUpdater.diskCarriesBundledGuest(feedJSON) != nil)', self.main)
+        # The log of a finished install says "skipped" for the upgrade (stageLog, Tests/FirstInstallProgress).
+        self.assertIn('let took = p.stageLog()', self.main)
+
+
 if __name__ == '__main__':
     sys.exit(0 if unittest.main(exit=False).result.wasSuccessful() else 1)
