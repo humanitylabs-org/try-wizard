@@ -8,6 +8,12 @@
 #                 strips per-box identity and powers off (guest/overlay/opt/wizard/bin/wizard-provision)
 #   3. pack:      shrink + zero the free space, manifest with per-file SHA-256, wizard-os-<ver>.tar.xz
 #
+# `incremental` replaces 1 and 2 (then packs): the previous published disk (FROM_FEED, a feed key such as
+# os/latest.json; disk-plan.py decides when that is safe) gets this repo's code-only guest files and is booted with
+# provision-update.sh, which updates it to WizardOS TARGET_RELEASE the way a new Mac's first setup does, then runs the
+# same checks, factory trim and identity strip as a full build. BUILD_MODE, BASE_INPUTS, FULL_BUILD_AT and CHAIN go
+# into the manifest's `build` record (and latest.json) for the next build's decision.
+#
 # Output: $OUT/wizard-os-$VER.tar.xz (+ .sha256), $OUT/provision-$VER.json (timings, pins, doctor output).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -30,6 +36,8 @@ FACTORY=${FACTORY:-slim}
 HERMES_IMAGE=${HERMES_IMAGE:-}
 VMRUN=$HERE/../mac/tools/vmrun
 STEP=${1:-all}
+BUILD_MODE=${BUILD_MODE:-full}
+PROVISION_CPUS=${PROVISION_CPUS:-4}
 t() { date +%s; }
 
 if [ "$STEP" = all ] || [ "$STEP" = base ]; then
@@ -104,13 +112,63 @@ echo "== 2. provision in a VM (os.sh fresh install)"
 [ -x "$VMRUN" ] || bash "$HERE/../mac/tools/build-vmrun.sh"
 s=$(t)
 "$VMRUN" --kernel "$WORK/boot/vmlinux" --initrd "$WORK/boot/initrd" --disk "$WORK/build.img" \
-  --cmdline "console=hvc0 root=/dev/vda rw wizard.provision=1" --cpus 4 --mem 8192 \
+  --cmdline "console=hvc0 root=/dev/vda rw wizard.provision=1" --cpus "$PROVISION_CPUS" --mem 8192 \
   --console "$WORK/provision-console.log" --timeout 7200 || { echo "provision VM exited $?"; tail -50 "$WORK/provision-console.log"; exit 1; }
 echo "provision VM ran $(( $(t) - s ))s"
 grep -a -q PROVISION_OK "$WORK/provision-console.log" || { grep -a -E "PROVISION_FAIL|error" "$WORK/provision-console.log" | tail -20; exit 1; }
 fi
 
-if [ "$STEP" = all ] || [ "$STEP" = pack ]; then
+if [ "$STEP" = incremental ]; then
+BUILD_MODE=incremental
+: "${FROM_FEED:?FROM_FEED (feed key of the previous disk)}" "${TARGET_RELEASE:?TARGET_RELEASE (WizardOS release)}"
+echo "== 1. the previous disk ($FROM_FEED${FROM_DISK:+, disk $FROM_DISK}), updated to WizardOS $TARGET_RELEASE"
+colima status -p "$COLIMA_PROFILE" >/dev/null 2>&1 || colima start -p "$COLIMA_PROFILE"
+s=$(t)
+rm -rf "$WORK/prev" "$WORK/boot" "$WORK/g" "$WORK/build.img"; mkdir -p "$WORK/prev" "$WORK/boot" "$WORK/g"
+# Each part is checked against the feed before xz sees it; xz decodes the 24 MiB blocks on every core.
+EXPECT_VERSION="${FROM_DISK:-}" python3 "$HERE/disk-plan.py" fetch "$FROM_FEED" | xz -T0 -dc | tar -xSf - -C "$WORK/prev"
+mv "$WORK/prev/rootfs.img" "$WORK/build.img"; mv "$WORK/prev/boot/vmlinux" "$WORK/prev/boot/initrd" "$WORK/boot/"
+cp "$WORK/prev/manifest.json" "$WORK/previous-manifest.json"; rm -rf "$WORK/prev"
+truncate -s "${BUILD_DISK_GB}G" "$WORK/build.img"
+echo "previous disk fetched and unpacked in $(( $(t) - s ))s"
+s=$(t)
+cp -R "$HERE/overlay" "$WORK/g/overlay"
+python3 "$HERE/disk-plan.py" inject-list > "$WORK/g/inject.txt"
+cp "$HERE/provision-update.sh" "$WORK/g/"
+printf 'TARGET_RELEASE=%s\nFROM_DISK=%s\nFROM_RELEASE=%s\nFACTORY=%s\nHERMES_IMAGE=%s\n' \
+  "$TARGET_RELEASE" "${FROM_DISK:-}" "${FROM_RELEASE:-}" "$FACTORY" "$HERMES_IMAGE" > "$WORK/g/update.env"
+# The code-only guest update a Mac app installs (build-code-payload.py CODE), the update script in wizard-provision's
+# place for this one boot (the real one waits in /var/lib/wizard/build), and no stale provision report.
+docker run --rm --privileged -v "$WORK:/w" alpine:3.21 sh -eu -c '
+apk add -q e2fsprogs coreutils >/dev/null
+rc=0; e2fsck -fy /w/build.img >/w/fsck-prev.txt 2>&1 || rc=$?; [ "$rc" -le 1 ] || { cat /w/fsck-prev.txt; exit 1; }
+resize2fs /w/build.img >/dev/null 2>&1
+R=/r; mkdir -p $R; mount -o loop /w/build.img $R; trap "umount $R" EXIT
+cd /w/g/overlay
+while read -r rel; do
+  [ -n "$rel" ] || continue
+  mkdir -p "$R/$(dirname "$rel")"; cp -p "$rel" "$R/$rel"; chown root:root "$R/$rel"
+  case "$rel" in opt/wizard/bin/wizard-env) chmod 0644 "$R/$rel" ;; opt/wizard/bin/*) chmod 0755 "$R/$rel" ;; esac
+done < /w/g/inject.txt
+B=$R/var/lib/wizard/build; rm -rf $B; install -d -m 0700 $B
+install -m 0755 /w/g/overlay/opt/wizard/bin/wizard-provision $B/wizard-provision
+install -m 0755 /w/g/provision-update.sh $R/opt/wizard/bin/wizard-provision
+install -m 0644 /w/g/update.env /w/g/inject.txt $B/
+rm -f $R/var/lib/wizard/provision.json $R/var/lib/wizard/provision-*.txt
+echo "put $(wc -l < /w/g/inject.txt) code-only guest files into the previous disk"
+'
+echo "injected in $(( $(t) - s ))s"
+echo "== 2. update in a VM (WizardOS $TARGET_RELEASE, like a new Mac's first setup)"
+[ -x "$VMRUN" ] || bash "$HERE/../mac/tools/build-vmrun.sh"
+s=$(t)
+"$VMRUN" --kernel "$WORK/boot/vmlinux" --initrd "$WORK/boot/initrd" --disk "$WORK/build.img" \
+  --cmdline "console=hvc0 root=/dev/vda rw wizard.provision=1" --cpus "$PROVISION_CPUS" --mem 8192 \
+  --console "$WORK/provision-console.log" --timeout 7200 || { echo "update VM exited $?"; tail -50 "$WORK/provision-console.log"; exit 1; }
+echo "provision VM ran $(( $(t) - s ))s"
+grep -a -q PROVISION_OK "$WORK/provision-console.log" || { grep -a -E "PROVISION_FAIL|error" "$WORK/provision-console.log" | tail -20; exit 1; }
+fi
+
+if [ "$STEP" = all ] || [ "$STEP" = pack ] || [ "$STEP" = incremental ]; then
 echo "== 3. shrink, manifest, compress"
 cp "$HERE/check-image.sh" "$HERE/punch-zero-holes.sh" "$WORK/g/"
 docker run --rm --privileged -v "$WORK:/w" debian:trixie bash -euc '
@@ -144,9 +202,10 @@ echo "rootfs $(( NEW * BS / 1048576 )) MiB, used $(( (NEW - FREE) * BS / 1048576
 '
 cp "$WORK/provision.json" "$OUT/provision-$VER.json"
 cd "$WORK"
-python3 - "$VER" "$BUILD_SOURCE_SHA" <<'PY'
+BUILD_MODE="$BUILD_MODE" python3 - "$VER" "$BUILD_SOURCE_SHA" <<'PY'
 import json, hashlib, sys, os
 v = sys.argv[1]
+e = os.environ
 def sha(p):
     h = hashlib.sha256()
     with open(p, 'rb') as f:
@@ -163,18 +222,47 @@ m = {"name": "WizardOS", "version": v, "stack": "wizard-os-0.2-runtipi",
      "files": {p: sha(p) for p in files}, "sizes": {p: os.path.getsize(p) for p in files}}
 try: m["provision"] = json.load(open("provision.json"))
 except Exception: pass
+# What the next build decides full or incremental on (disk-plan.py): which guest base this disk carries, when its
+# chain's last full build was, and how many incremental builds since.
+if e.get("BASE_INPUTS"):
+    m["build"] = {"mode": e.get("BUILD_MODE", "full"), "baseInputs": e["BASE_INPUTS"],
+                  "fullBuildAt": e.get("FULL_BUILD_AT", ""), "chain": int(e.get("CHAIN") or 0)}
+    if e.get("BUILD_MODE") == "incremental":
+        m["build"]["fromDisk"] = e.get("FROM_DISK", "")
 json.dump(m, open("manifest.json", "w"), indent=2); print(json.dumps({k: m[k] for k in ("version", "sizes")}, indent=1))
 PY
 echo "compress"; s=$(t)
-rm -f "$OUT/wizard-os-$VER.tar.xz"
+rm -f "$OUT/wizard-os-$VER.tar.xz" "$WORK/disk.tar"
+# What the compressor has to work with (try-wizard: the 0.6.10 disk took 1567 s to compress).
+echo "build Mac: $(sysctl -n hw.ncpu 2>/dev/null || nproc) cores ($(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo ?) performance), $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) >> 30 )) GiB; $(xz --version | head -1)"
+xz -T0 --info-memory 2>&1 | sed 's/^/xz: /' || true
+XZ=(xz -T0 -6 --block-size=24MiB -vv)
+# CPU seconds next to the wall time: user+sys well under cores x wall means xz waited for its input.
+TIMECMD=""; [ -x /usr/bin/time ] && TIMECMD="/usr/bin/time -l"
+# COMPRESS_VIA_FILE (default auto: when the work disk has room): GNU tar writes the archive to a file first, then xz
+# reads it natively. Same tar bytes, same xz options, so the same .tar.xz; it measures (and removes, if it is the
+# bottleneck) the tar stream out of the colima VM separately from xz.
+VIA=${COMPRESS_VIA_FILE:-auto}
+if [ "$VIA" = auto ]; then
+  need_k=$(( $(cat "$WORK/used-bytes") / 1024 + 4 * 1024 * 1024 ))
+  free_k=$(df -k "$WORK" | awk 'NR==2{print $4}')
+  VIA=0; (( free_k > need_k )) && VIA=1
+fi
 # GNU tar with sparse entries: the free space of rootfs.img (punched into holes above) stays holes, so the Mac's tar
 # (libarchive) writes only the used blocks when it unpacks. That roughly halves the disk needed to install.
 # xz in independent 24 MiB blocks (try-wizard#339): the Mac app decodes them on every core at once (WizardXZ), so the
 # unpack keeps up with the download; split-release.sh refuses an archive with bigger blocks. Not zstd: macOS's tar
 # can't read zstd without Homebrew, and it would make the download bigger.
-docker run --rm -v "$WORK:/w:ro" debian:trixie tar -C /w --sparse --hole-detection=raw -cf - manifest.json boot rootfs.img \
-  | xz -T0 -6 --block-size=24MiB > "$OUT/wizard-os-$VER.tar.xz"
-echo "compressed in $(( $(t) - s ))s"
+if [ "$VIA" = 1 ]; then
+  docker run --rm -v "$WORK:/w" debian:trixie tar -C /w --sparse --hole-detection=raw -cf /w/disk.tar manifest.json boot rootfs.img
+  echo "tar written in $(( $(t) - s ))s ($(( $(stat -f %z "$WORK/disk.tar" 2>/dev/null || stat -c %s "$WORK/disk.tar") >> 20 )) MiB)"; s2=$(t)
+  $TIMECMD "${XZ[@]}" < "$WORK/disk.tar" > "$OUT/wizard-os-$VER.tar.xz"
+  echo "xz ran $(( $(t) - s2 ))s"; rm -f "$WORK/disk.tar"
+else
+  docker run --rm -v "$WORK:/w:ro" debian:trixie tar -C /w --sparse --hole-detection=raw -cf - manifest.json boot rootfs.img \
+    | $TIMECMD "${XZ[@]}" > "$OUT/wizard-os-$VER.tar.xz"
+fi
+echo "compressed in $(( $(t) - s ))s (via file: $VIA)"
 shasum -a 256 "$OUT/wizard-os-$VER.tar.xz" | tee "$OUT/wizard-os-$VER.tar.xz.sha256"
 ls -la "$OUT"
 echo IMAGE_OK

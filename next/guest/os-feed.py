@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Publish a WizardOS disk for Mac to downloads.aiwizards.com, and promote it (try-wizard#266).
 
-  os-feed.py publish <feed dir> [--channel os-beta|os-dryrun]
+  os-feed.py publish <feed dir> [--channel os-beta|os-dryrun] [--public auto|off] [--public-build <build>]
       <feed dir> is split-release.sh's output: latest.json + the archive parts it names (URLs "<version>/<file>").
       Uploads every part to <channel>/<version>/ (immutable: the same bytes are skipped, different bytes fail), reads
       each one back through the public domain and checks its SHA-256, then writes <channel>/latest.json last.
-      Refuses a version that is not above the public os/latest.json.
+      Refuses a version that is not above the public os/latest.json. Parts go up PARALLEL (default 4) at a time.
+      --public auto (os-beta only): while WizardOS ships every tester release to everyone (wizard-os
+      tools/release_train.py TESTERS_ARE_EVERYONE, read from TRAIN_URL; unreadable = off) the same upload also puts
+      the parts in os/<version>/, and when --public-build names the live Mac app build (the workflow leaves it empty
+      while a release-blocker is open) the disk is promoted right away (the promote rules below, without copying or
+      reading the parts back again). That saves the promote job's server-side copy. Off: os-beta only, as before.
 
   os-feed.py plan --event <github event> [--schedule <cron>] --nightly <cron> [--version <x.y.z|next>]
       Which disk this run builds (try-wizard#338), written as version=<x.y.z or empty> to GITHUB_OUTPUT. The nightly
@@ -34,7 +39,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 DOWNLOADS = os.environ.get("DOWNLOADS", "https://downloads.aiwizards.com").rstrip("/")
@@ -49,6 +56,12 @@ SUMMARY = os.environ.get("GITHUB_STEP_SUMMARY")
 # disk, but its guest update rolls back there and setup never finishes, so os/ waits for this build to be public
 # even when a feed names an older minAppBuild (0.6.0 was published with 354).
 SETUP_APP_BUILD = 355
+# Parts uploaded (and read back) at once. One part is one put-object of up to 240 MiB; one slow request no longer
+# holds up the other parts (the 0.6.10 publish spent 7 of its 13 minutes on one part).
+PARALLEL = max(1, int(os.environ.get("PARALLEL", "4")))
+# WizardOS's release train: TESTERS_ARE_EVERYONE says every tester release goes to everyone at once.
+TRAIN_URL = os.environ.get("TRAIN_URL",
+                           "https://raw.githubusercontent.com/humanitylabs-org/wizard-os/main/tools/release_train.py")
 
 
 class Refused(Exception):
@@ -77,15 +90,17 @@ def sha256(path: Path) -> str:
 
 
 _n = 0
+_lock = threading.Lock()
 
 
-def fetch(key: str, out: Path) -> int:
-    """GET DOWNLOADS/key past any cache; returns the HTTP status (0 when unreachable)."""
+def fetch(key: str, out: Path, url: str = "") -> int:
+    """GET DOWNLOADS/key (or url) past any cache; returns the HTTP status (0 when unreachable)."""
     global _n
-    _n += 1
-    tag = f"{os.environ.get('GITHUB_RUN_ID', 'local')}-{os.getpid()}-{_n}-{int(time.time())}"
+    with _lock:
+        _n += 1
+        tag = f"{os.environ.get('GITHUB_RUN_ID', 'local')}-{os.getpid()}-{_n}-{int(time.time())}"
     r = subprocess.run(["curl", "-sS", "-L", "--retry", "3", "-o", str(out), "-w", "%{http_code}",
-                        f"{DOWNLOADS}/{key}?v={tag}"], capture_output=True, text=True)
+                        f"{url or DOWNLOADS + '/' + key}?v={tag}"], capture_output=True, text=True)
     try:
         return int(r.stdout.strip() or 0)
     except ValueError:
@@ -112,7 +127,7 @@ class S3:
         self.endpoint = os.environ.get("ENDPOINT") or (f"https://{account}.r2.cloudflarestorage.com" if account else "")
         if not self.endpoint:
             raise Refused("CLOUDFLARE_ACCOUNT_ID is not set")
-        self.err = tmp / "s3.err"
+        self.err = tmp / f"s3-{threading.get_ident()}.err"
 
     def run(self, *args: str, what: str) -> dict:
         r = subprocess.run(["aws", "--endpoint-url", self.endpoint, "--output", "json", "s3api", *args],
@@ -156,7 +171,7 @@ def same_object(head, size: int, digest: str) -> bool:
 
 
 def check_public(key: str, size: int, digest: str, tmp: Path) -> None:
-    out = tmp / "readback"
+    out = tmp / ("readback-" + key.replace("/", "_"))
     code = fetch(key, out)
     if code != 200:
         raise Refused(f"{DOWNLOADS}/{key} answers HTTP {code} after the upload")
@@ -188,7 +203,36 @@ def check_feed(feed: dict) -> str:
     return version
 
 
-def publish(feed_dir: Path, channel: str, tmp: Path) -> None:
+def testers_are_everyone(tmp: Path) -> bool:
+    """wizard-os tools/release_train.py TESTERS_ARE_EVERYONE (default on until launch). Fails closed: anything this
+    cannot read as on is off, and the disk takes the old os-beta -> promote path."""
+    out = tmp / "release_train.py"
+    code = fetch("", out, url=TRAIN_URL)
+    if code != 200:
+        say(f"Could not read TESTERS_ARE_EVERYONE ({TRAIN_URL}: HTTP {code}): the disk goes to os-beta/ only.")
+        return False
+    m = re.search(r"^TESTERS_ARE_EVERYONE\s*=\s*(.+)$", out.read_text(errors="replace"), re.M)
+    line = m.group(1).strip() if m else ""
+    on = line == "True" or bool(re.fullmatch(
+        r'os\.environ\.get\(\s*"WIZARD_TRAIN_TESTERS_ARE_EVERYONE"\s*,\s*"1"\s*\)\s*!=\s*"0"', line))
+    say(f"WizardOS TESTERS_ARE_EVERYONE is {'on' if on else 'off'} ({line or 'not found'}).")
+    return on
+
+
+def upload_part(s3: S3, feed_dir: Path, row: dict, key: str, tmp: Path) -> None:
+    local = feed_dir / row["url"].split("/", 1)[1]
+    head = s3.head(key)
+    if head is not None:
+        if not same_object(head, row["bytes"], row["sha256"]):
+            raise Refused(f"{key} already holds other bytes: published versions are immutable, pick a new version")
+        say(f"{key}: already published with the same bytes")
+    else:
+        s3.put(key, local, "application/octet-stream", IMMUTABLE, row["sha256"])
+    check_public(key, row["bytes"], row["sha256"], tmp)
+    say(f"Published {DOWNLOADS}/{key} ({row['bytes']} bytes, sha256 checked)")
+
+
+def publish(feed_dir: Path, channel: str, tmp: Path, public: str = "off", public_build=None) -> None:
     if channel not in CHANNELS:
         raise Refused(f"channel must be one of {', '.join(CHANNELS)}")
     feed_path = feed_dir / "latest.json"
@@ -198,29 +242,35 @@ def publish(feed_dir: Path, channel: str, tmp: Path) -> None:
     live, _ = fetch_json("os/latest.json", tmp)
     if live and version_tuple(version) <= version_tuple(live.get("version")):
         raise Refused(f"disk {version} is not above the public os/latest.json ({live.get('version')}): pick a new version")
-    s3 = S3(tmp)
     for row in rows:
-        name = row["url"].split("/", 1)[1]
-        local = feed_dir / name
+        local = feed_dir / row["url"].split("/", 1)[1]
         if not local.is_file() or local.stat().st_size != row["bytes"] or sha256(local) != row["sha256"]:
             raise Refused(f"{local} does not match latest.json")
-        key = f"{channel}/{row['url']}"
-        head = s3.head(key)
-        if head is not None:
-            if not same_object(head, row["bytes"], row["sha256"]):
-                raise Refused(f"{key} already holds other bytes: published versions are immutable, pick a new version")
-            say(f"{key}: already published with the same bytes")
-        else:
-            s3.put(key, local, "application/octet-stream", IMMUTABLE, row["sha256"])
-        check_public(key, row["bytes"], row["sha256"], tmp)
-        say(f"Published {DOWNLOADS}/{key} ({row['bytes']} bytes, sha256 checked)")
+    # Straight to os/ too (no promote copy) only for the tester channel and only while testers are everyone.
+    direct = public == "auto" and channel == "os-beta" and testers_are_everyone(tmp)
+    channels = [channel] + (["os"] if direct else [])
+    s3 = S3(tmp)
+    jobs = [(row, f"{c}/{row['url']}") for row in rows for c in channels]
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=PARALLEL) as pool:
+        for f in [pool.submit(upload_part, s3, feed_dir, row, key, tmp) for row, key in jobs]:
+            f.result()   # the first refusal stops the publish before any latest.json is written
+    say(f"Uploaded and read back {len(jobs)} objects ({', '.join(c + '/' for c in channels)}) in "
+        f"{int(time.time() - t0)}s, {PARALLEL} at a time")
     key = f"{channel}/latest.json"
     s3.put(key, feed_path, "application/json", "no-store", sha256(feed_path))
     check_public(key, feed_path.stat().st_size, sha256(feed_path), tmp)
     say(f"Published {DOWNLOADS}/{key}: WizardOS disk {version} for Mac (needs Mac app build {feed['minAppBuild']}+)")
+    if not direct:
+        return
+    if public_build is None:
+        say(f"HELD: disk {version} is in os/{version}/ too, but os/latest.json stays (a release-blocker is open or the "
+            f"public Mac app build is unknown). The release train promotes it without a copy once it is due.")
+        return
+    promote(public_build, tmp, verified={f"os/{row['url']}" for row in rows})
 
 
-def promote(public_build: int, tmp: Path) -> bool:
+def promote(public_build: int, tmp: Path, verified=frozenset()) -> bool:
     beta, beta_raw = fetch_json("os-beta/latest.json", tmp)
     if beta is None:
         say("No os-beta/latest.json: nothing to promote.")
@@ -249,7 +299,8 @@ def promote(public_build: int, tmp: Path) -> bool:
             if src_head is None or not same_object(src_head, row["bytes"], row["sha256"]):
                 raise Refused(f"{src} is missing or differs from os-beta/latest.json")
             s3.copy(src, key, row["sha256"])
-        check_public(key, row["bytes"], row["sha256"], tmp)
+        if key not in verified:   # the direct publish has just read it back
+            check_public(key, row["bytes"], row["sha256"], tmp)
         say(f"Published {DOWNLOADS}/{key} (sha256 checked)")
     if live is not None:
         _, live_raw = fetch_json("os/latest.json", tmp)
@@ -368,6 +419,8 @@ def main() -> int:
     p = sub.add_parser("publish")
     p.add_argument("feed_dir", type=Path)
     p.add_argument("--channel", default="os-beta")
+    p.add_argument("--public", choices=("auto", "off"), default="off")
+    p.add_argument("--public-build", default="", help="the live Mac app build; empty: do not promote")
     q = sub.add_parser("promote")
     q.add_argument("--public-build", type=int, required=True)
     a = ap.parse_args()
@@ -380,7 +433,10 @@ def main() -> int:
                     with open(out, "a") as f:
                         f.write(f"version={version}\n")
             elif a.cmd == "publish":
-                publish(a.feed_dir, a.channel, Path(d))
+                pb = a.public_build.strip()
+                if pb and not pb.isdigit():
+                    raise Refused(f"--public-build must be a build number, not {pb!r}")
+                publish(a.feed_dir, a.channel, Path(d), a.public, int(pb) if pb else None)
             else:
                 promoted = promote(a.public_build, Path(d))
                 out = os.environ.get("GITHUB_OUTPUT")
