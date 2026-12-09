@@ -181,6 +181,11 @@ def factory(hermes_image: str | None) -> None:
     for app in ON_DISK:
         if app not in installed(c):
             say("install", app, "(on the disk from the start)", json.dumps(cli.install(c, app))[:300])
+        else:   # an incremental disk build starts from the previous disk: bring its copy to the Store's version
+            try:
+                say("update", app, "(on the disk from the start)", json.dumps(cli.app_update(c, app, backup=False))[:300])
+            except Exception as e:  # noqa: BLE001 - the copy it has still works; the box's app updates catch up
+                say("update", app, "kept the version it has:", str(e)[:200])
     for app in later_apps() + PER_MAC:   # app data left behind by the uninstall (the Whisper model, Messenger's keys)
         p = c.runtipi_root / "app-data" / cli.STORE / app
         if p.exists():
