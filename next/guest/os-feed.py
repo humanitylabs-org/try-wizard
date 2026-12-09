@@ -6,11 +6,11 @@
       Uploads every part to <channel>/<version>/ (immutable: the same bytes are skipped, different bytes fail), reads
       each one back through the public domain and checks its SHA-256, then writes <channel>/latest.json last.
       Refuses a version that is not above the public os/latest.json. Parts go up PARALLEL (default 4) at a time.
-      --public auto (os-beta only): while WizardOS ships every tester release to everyone (wizard-os
-      tools/release_train.py TESTERS_ARE_EVERYONE, read from TRAIN_URL; unreadable = off) the same upload also puts
-      the parts in os/<version>/, and when --public-build names the live Mac app build (the workflow leaves it empty
-      while a release-blocker is open) the disk is promoted right away (the promote rules below, without copying or
-      reading the parts back again). That saves the promote job's server-side copy. Off: os-beta only, as before.
+      --public auto (os-beta only): a promotion disk, one whose wizardosRelease is WizardOS For everyone today
+      (releases/stable, STABLE_URL; unreadable = a tester disk), goes to os/<version>/ in the same upload and, when
+      --public-build names the live Mac app build (the workflow leaves it empty while a release-blocker is open),
+      os/latest.json switches right away (the promote rules below, without copying or reading the parts back again).
+      A tester disk (any other release) goes to os-beta/ only. Off: os-beta only.
 
   os-feed.py plan --event <github event> [--schedule <cron>] --nightly <cron> [--version <x.y.z|next>]
       Which disk this run builds (try-wizard#338), written as version=<x.y.z or empty> to GITHUB_OUTPUT. The nightly
@@ -59,9 +59,6 @@ SETUP_APP_BUILD = 355
 # Parts uploaded (and read back) at once. One part is one put-object of up to 240 MiB; one slow request no longer
 # holds up the other parts (the 0.6.10 publish spent 7 of its 13 minutes on one part).
 PARALLEL = max(1, int(os.environ.get("PARALLEL", "4")))
-# WizardOS's release train: TESTERS_ARE_EVERYONE says every tester release goes to everyone at once.
-TRAIN_URL = os.environ.get("TRAIN_URL",
-                           "https://raw.githubusercontent.com/humanitylabs-org/wizard-os/main/tools/release_train.py")
 
 
 class Refused(Exception):
@@ -203,19 +200,20 @@ def check_feed(feed: dict) -> str:
     return version
 
 
-def testers_are_everyone(tmp: Path) -> bool:
-    """wizard-os tools/release_train.py TESTERS_ARE_EVERYONE (default on until launch). Fails closed: anything this
-    cannot read as on is off, and the disk takes the old os-beta -> promote path."""
-    out = tmp / "release_train.py"
-    code = fetch("", out, url=TRAIN_URL)
-    if code != 200:
-        say(f"Could not read TESTERS_ARE_EVERYONE ({TRAIN_URL}: HTTP {code}): the disk goes to os-beta/ only.")
-        return False
-    m = re.search(r"^TESTERS_ARE_EVERYONE\s*=\s*(.+)$", out.read_text(errors="replace"), re.M)
-    line = m.group(1).strip() if m else ""
-    on = line == "True" or bool(re.fullmatch(
-        r'os\.environ\.get\(\s*"WIZARD_TRAIN_TESTERS_ARE_EVERYONE"\s*,\s*"1"\s*\)\s*!=\s*"0"', line))
-    say(f"WizardOS TESTERS_ARE_EVERYONE is {'on' if on else 'off'} ({line or 'not found'}).")
+def read_stable(tmp: Path) -> str:
+    """WizardOS For everyone today (releases/stable); '' when unreadable."""
+    out = tmp / "wizardos-stable-now"
+    code = fetch("", out, url=STABLE_URL)
+    stable = out.read_text().strip() if code == 200 else ""
+    return stable if re.fullmatch(r"\d+\.\d+\.\d+", stable) else ""
+
+
+def carries_stable(feed: dict, tmp: Path) -> bool:
+    """A promotion disk: its WizardOS release is releases/stable. Fails closed (unreadable = a tester disk)."""
+    stable, release = read_stable(tmp), feed.get("wizardosRelease") or ""
+    on = bool(stable) and release == stable
+    say(f"Disk {feed.get('version')} carries WizardOS {release or '?'}; For everyone is {stable or 'unreadable'}: "
+        f"{'a promotion disk' if on else 'a tester disk'}.")
     return on
 
 
@@ -246,8 +244,8 @@ def publish(feed_dir: Path, channel: str, tmp: Path, public: str = "off", public
         local = feed_dir / row["url"].split("/", 1)[1]
         if not local.is_file() or local.stat().st_size != row["bytes"] or sha256(local) != row["sha256"]:
             raise Refused(f"{local} does not match latest.json")
-    # Straight to os/ too (no promote copy) only for the tester channel and only while testers are everyone.
-    direct = public == "auto" and channel == "os-beta" and testers_are_everyone(tmp)
+    # Straight to os/ too (no promote copy) only for a promotion disk on the real channel.
+    direct = public == "auto" and channel == "os-beta" and carries_stable(feed, tmp)
     channels = [channel] + (["os"] if direct else [])
     s3 = S3(tmp)
     jobs = [(row, f"{c}/{row['url']}") for row in rows for c in channels]
@@ -280,6 +278,10 @@ def promote(public_build: int, tmp: Path, verified=frozenset()) -> bool:
     live_version = (live or {}).get("version", "0.0.0")
     if version_tuple(version) <= version_tuple(live_version):
         say(f"os/latest.json already serves {live_version} (tester disk {version}): nothing to promote.")
+        return False
+    # os/ serves WizardOS For everyone only: a disk carrying another release (a testers cut) stays on os-beta/.
+    if not carries_stable(beta, tmp):
+        say(f"HELD: disk {version} is not a promotion disk; os/latest.json stays {live_version}.")
         return False
     needs = max(beta["minAppBuild"], SETUP_APP_BUILD)
     if needs > public_build:

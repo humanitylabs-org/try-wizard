@@ -99,7 +99,7 @@ class OSFeed(unittest.TestCase):
         self.live = json.dumps({'version': '0.4.0', 'parts': [{'url': '0.4.0/wizard-os-0.4.0.tar.xz.part00'}]}).encode()
         (self.bucket / 'os/latest.json').write_bytes(self.live)
 
-    def feed(self, version='0.6.0', min_app: 'int | None' = 354, payload=b'disk bytes ' * 1000):
+    def feed(self, version='0.6.0', min_app: 'int | None' = 354, payload=b'disk bytes ' * 1000, release='0.3.700'):
         d = self.dir / f'feed-{version}-{len(payload)}'
         d.mkdir(exist_ok=True)
         parts = [payload[:6000], payload[6000:]]
@@ -109,13 +109,16 @@ class OSFeed(unittest.TestCase):
             (d / name).write_bytes(p)
             rows.append({'url': f'{version}/{name}', 'bytes': len(p), 'sha256': sha(p)})
         feed = {'version': version, 'sha256': sha(payload), 'bytes': len(payload), 'installBytes': 1,
-                'background': [], 'parts': rows}
+                'background': [], 'parts': rows, 'wizardosRelease': release}
         if min_app is not None:
             feed['minAppBuild'] = min_app
         (d / 'latest.json').write_text(json.dumps(feed, indent=2))
         return d
 
     def run_feed(self, *args, **env):
+        # WizardOS For everyone for publish/promote: the feeds carry it (a promotion disk) unless a test says otherwise.
+        if args[0] in ('publish', 'promote') and not (self.bucket / 'wizardos-stable').exists():
+            (self.bucket / 'wizardos-stable').write_bytes(b'0.3.700\n')
         return subprocess.run(['python3', str(FEED), *args], env={**self.env, **env}, capture_output=True, text=True,
                               timeout=60)
 
@@ -202,17 +205,11 @@ class OSFeed(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn('nothing to promote', r.stdout)
 
-    TRAIN_ON = 'TESTERS_ARE_EVERYONE = os.environ.get("WIZARD_TRAIN_TESTERS_ARE_EVERYONE", "1") != "0"\n'
-
-    def train(self, text):
-        self.put('release_train.py', text.encode())
-        return {'TRAIN_URL': self.env['DOWNLOADS'] + '/release_train.py'}
-
-    def test_direct_publish_while_testers_are_everyone_skips_the_promote_copy(self):
+    def test_a_promotion_disk_goes_straight_to_os_without_the_promote_copy(self):
         d = self.feed()
-        r = self.run_feed('publish', str(d), '--public', 'auto', '--public-build', '360', **self.train(self.TRAIN_ON))
+        r = self.run_feed('publish', str(d), '--public', 'auto', '--public-build', '360')
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn('TESTERS_ARE_EVERYONE is on', r.stdout)
+        self.assertIn('a promotion disk', r.stdout)
         for ch in ('os-beta', 'os'):
             for name in ('wizard-os-0.6.0.tar.xz.part00', 'wizard-os-0.6.0.tar.xz.part01'):
                 self.assertEqual((self.bucket / ch / '0.6.0' / name).read_bytes(), (d / name).read_bytes())
@@ -223,13 +220,12 @@ class OSFeed(unittest.TestCase):
         writes = [c for c in calls if c.startswith('put-object')]
         self.assertEqual(writes[-1], 'put-object os/latest.json')
         self.assertLess(writes.index('put-object os-beta/latest.json'), writes.index('put-object os/latest.json'))
-        # The train afterwards has nothing to do.
         r = self.run_feed('promote', '--public-build', '360')
         self.assertIn('nothing to promote', r.stdout)
 
-    def test_direct_publish_held_leaves_os_latest_and_the_train_promotes_without_a_copy(self):
+    def test_a_held_promotion_disk_waits_in_os_and_the_train_switches_it_without_a_copy(self):
         d = self.feed()
-        r = self.run_feed('publish', str(d), '--public', 'auto', '--public-build', '', **self.train(self.TRAIN_ON))
+        r = self.run_feed('publish', str(d), '--public', 'auto', '--public-build', '')
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn('HELD', r.stdout)
         self.assertTrue((self.bucket / 'os/0.6.0/wizard-os-0.6.0.tar.xz.part00').is_file())
@@ -239,19 +235,22 @@ class OSFeed(unittest.TestCase):
         self.assertFalse([c for c in self.calls() if c.startswith('copy-object')])
         self.assertEqual((self.bucket / 'os/latest.json').read_bytes(), (d / 'latest.json').read_bytes())
 
-    def test_direct_publish_falls_back_when_testers_are_not_everyone_or_unreadable(self):
-        for env in (self.train('TESTERS_ARE_EVERYONE = False\n'),
-                    self.train('TESTERS_ARE_EVERYONE = os.environ.get("WIZARD_TRAIN_TESTERS_ARE_EVERYONE", "0") != "0"\n'),
-                    {'TRAIN_URL': self.env['DOWNLOADS'] + '/missing.py'}):
+    def test_a_tester_disk_goes_to_os_beta_only_and_is_never_promoted(self):
+        for stable in (b'0.3.701\n', b'<html>'):   # testers are ahead of For everyone; stable unreadable
             shutil.rmtree(self.bucket / 'os-beta', ignore_errors=True)
-            r = self.run_feed('publish', str(self.feed()), '--public', 'auto', '--public-build', '360', **env)
+            self.put('wizardos-stable', stable)
+            r = self.run_feed('publish', str(self.feed()), '--public', 'auto', '--public-build', '360')
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertIn('a tester disk', r.stdout)
             self.assertFalse((self.bucket / 'os/0.6.0').exists())
+            r = self.run_feed('promote', '--public-build', '360')
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertIn('not a promotion disk', r.stdout)
             self.assertEqual((self.bucket / 'os/latest.json').read_bytes(), self.live)
 
-    def test_a_dry_run_never_touches_os_even_when_testers_are_everyone(self):
+    def test_a_dry_run_never_touches_os_even_for_a_promotion_disk(self):
         r = self.run_feed('publish', str(self.feed()), '--channel', 'os-dryrun', '--public', 'auto',
-                          '--public-build', '360', **self.train(self.TRAIN_ON))
+                          '--public-build', '360')
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertFalse((self.bucket / 'os/0.6.0').exists())
         self.assertFalse([c for c in self.calls() if ' os/' in c])
