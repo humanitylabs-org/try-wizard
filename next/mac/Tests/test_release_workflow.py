@@ -165,6 +165,14 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('notarized=false', n)
         self.assertIn('xcrun notarytool submit', n)
         self.assertIn('xcrun stapler staple "$dmg"', n)
+        # try-wizard#250's Install WizardOS package carries the notarized app too (not the build's ad-hoc one), and is
+        # signed with the Developer ID Installer identity when the .p12 has one.
+        self.assertIn('repkg "$pkg" "$app"', n)
+        self.assertIn('pkgutil --flatten', n)
+        self.assertIn('productsign --sign "$INST"', n)
+        # The Developer ID key stays on GitHub-hosted runners, sprint mode included.
+        self.assertIn('runs-on: macos-15', n)
+        self.assertNotIn('on_thales', n.split('steps:', 1)[0])
         self.assertIn('overwrite: true', n)
         self.assertIn('needs: [build, notarize]', jobs()['sign'])
         self.assertIn("needs.notarize.result == 'success'", jobs()['sign'])
