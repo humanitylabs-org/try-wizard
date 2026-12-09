@@ -103,6 +103,7 @@ MESSENGER_REPO = "humanitylabs-org/wizard-messenger"
 MESSENGER_STATUS = Path("/var/lib/wizard/messenger.json")
 SETUP_STATE = Path("/var/lib/wizard/setup.json")
 PER_MAC = [MESSENGER]   # never shipped installed in the factory disk
+ON_DISK = ["importer"]   # installed by the factory: on every new Mac before its first launch
 
 
 def say(*a):
@@ -170,6 +171,12 @@ def factory(hermes_image: str | None) -> None:
     for app in PER_MAC:
         if app in installed(c):   # e.g. once the App Manager makes Messenger a new-box default: not in the shared disk
             say("uninstall", app, "(installed per Mac at first launch)", json.dumps(cli.uninstall(c, app, force=True)))
+    # The Importer is on the disk from the start (Miguel, 9 Dec 2026): it left onboarding, so the shell pins it in the
+    # Apps column and opens it once beside the first chat. No per-Mac keys (it relays to the agent's engine with the
+    # dashboard login, like the ChatGPT connection), so the shared disk can carry it.
+    for app in ON_DISK:
+        if app not in installed(c):
+            say("install", app, "(on the disk from the start)", json.dumps(cli.install(c, app))[:300])
     for app in later_apps() + PER_MAC:   # app data left behind by the uninstall (the Whisper model, Messenger's keys)
         p = c.runtipi_root / "app-data" / cli.STORE / app
         if p.exists():

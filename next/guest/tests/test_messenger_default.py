@@ -377,6 +377,12 @@ class FactoryAndImage(unittest.TestCase):
         self.assertIn('for app in PER_MAC:', text)
         self.assertIn('+ PER_MAC:', text)   # its data (keys) is removed too
 
+    def test_factory_puts_the_importer_on_the_disk_before_its_prune(self):
+        text = (ROOT / 'overlay/opt/wizard/bin/wizard-apps').read_text()
+        body = text[text.index('def factory('):text.index('def engine_container(')]
+        self.assertEqual(apps.ON_DISK, ['importer'])
+        self.assertLess(body.index('for app in ON_DISK:'), body.index('"image", "prune", "-af"'))
+
     def test_disk_build_asks_the_app_manager_to_leave_messenger_off(self):
         src = (ROOT / 'overlay/opt/wizard/bin/wizard-provision').read_text()
         runs = [l for l in src.splitlines() if ('bash /tmp/os.sh' in l or 'wizard-app-manager/install.sh' in l)

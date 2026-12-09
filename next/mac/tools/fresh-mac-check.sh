@@ -1,0 +1,389 @@
+#!/bin/bash
+# Fresh Mac check (.github/workflows/fresh-mac.yml): set up a candidate Wizard.app on a real Mac (Thales) the way a new
+# owner does, end to end, and write a verdict. Miguel, 6 Dec 2026: most Mac fixes merged "could not be tried on the test
+# machine" (the Builder's tester runs on Linux) and fresh Macs broke (#306 bundled guest update rolls back, #307 brain
+# step times out, #308 App Store can't reach the index). James, 9 Dec 2026 (try-wizard#387): advisory, never a merge
+# gate; it runs once a day on the newest tester build and on demand. This is the one full fresh-Mac test (README in
+# next/mac/tools/FRESH-MAC.md): a PR that changes the setup flow changes it in the same PR.
+#
+#   fresh-mac-check.sh <Wizard-x.dmg> <evidence dir>
+#
+# Waits like a person (fresh-mac-wait.sh): every step waits until its screen reports ready (setup /api/state 200 and its
+# field shown in the window), acts, and when the action does not take, waits for ready again and retries. Only a step
+# still not done at its time limit decides. A step that fails because of the test itself (the window's QA hook does
+# not answer, an answer the test can't read) is TEST-FAULT, never a product failure.
+#
+# Starts from a saved installed Mac (SNAPSHOT_DIR, try-wizard#387): the data home of an earlier from-zero run, saved
+# right after its disk downloaded, booted and took the bundled guest update, keyed by the disk version. A run goes
+# from zero (and saves a new snapshot) when there is none for the feed's disk version, when it is older than
+# SNAPSHOT_MAX_DAYS (default 7: one true from-zero run a week), or when FULL=true.
+#
+# Env: FEED_URL (default os-beta/latest.json: the disk a fresh Mac gets with a tester app), WIZARD_QA_ANTHROPIC_KEY or
+# WIZARD_QA_OPENROUTER_KEY (setup's brain step, "Use an API key"; read from the env, never argv), STORE_APP (default
+# wizard-notes), QA_TIMEOUT (seconds for the disk download + first boot, default 2400), ADVISORY (comma list of step ids
+# that are reported but do not fail), SNAPSHOT_DIR (where saved installed Macs live; unset = always from zero),
+# SNAPSHOT_MAX_DAYS, FULL (true = from zero).
+#
+# Steps (ids are what VERDICT.md, results.json and the Builder read):
+#   install    DMG installs, codesign --verify --deep --strict passes
+#   boot       the disk downloads from the feed, WizardOS boots, the window leaves "Setting up", /wizard/health 200
+#   guest      the bundled guest update does not roll back or fail (transaction.json phase), no rollback screen
+#   name       setup's name saves (POST /api/name 200, /api/state shows it)
+#   brain      Claude connects with the key and the wake-up check gets a reply
+#   phone      the phone step's Connect shows a pairing (Tailscale sign-in link or wizard://connect link)
+#   chat       setup finishes and the first chat gets the agent's reply
+#   store      the window's App Store lists apps from the App Index
+#   install-app one Store app installs (App Manager, as the Store's Get does) and shows as installed in the window
+#   messenger  Messenger is installed on the fresh Wizard
+# Exit 0 PASS: every non-advisory step passed. 1 FAIL: a step failed. 2 BLOCKED: nothing failed, but a step could not be
+# tried for a reason outside the change (no brain key on this runner). 3 TEST-FAULT: nothing failed in the product, but
+# the test itself could not drive a step (never filed as a product bug). Never prints the key.
+set -u
+DMG=${1:?usage: fresh-mac-check.sh <dmg> <evidence dir>}; EV=${2:?evidence dir}
+HERE="$(cd "$(dirname "$0")/.." && pwd)"          # next/mac (qa.sh, qa-guest.sh)
+# Its own data home (the app's DataHome preference, its internal-test identity): never the daily "Wizard MVP" VM.
+AS=${FRESH_MAC_DATA_HOME:-"$HOME/Library/Application Support/Wizard Fresh Mac Check"}
+APP="$HOME/Applications/WizardOS.app"         # where the DMG's Install WizardOS package puts it (try-wizard#250)
+FEED_URL=${FEED_URL:-https://downloads.aiwizards.com/os-beta/latest.json}
+STORE_APP=${STORE_APP:-wizard-notes}
+ADVISORY=",${ADVISORY:-},"
+B=http://127.0.0.1:48030      # setup front door
+U=http://127.0.0.1:48023      # the window's door (Wizard UX, Store data)
+mkdir -p "$EV"; exec > >(tee "$EV/fresh-mac-check.log") 2>&1
+RES="$EV/results.jsonl"; : > "$RES"
+T_START=$(date +%s)
+# shellcheck source=fresh-mac-wait.sh
+. "$HERE/tools/fresh-mac-wait.sh"
+START_MODE="from zero"
+
+now() { python3 -c 'import time;print(time.time())'; }
+since() { python3 -c "import time;print('%.1f'%(time.time()-$1))"; }
+# result <id> PASS|FAIL|SKIP "<plain detail>"
+result() {
+  python3 - "$1" "$2" "$3" "$RES" <<'PY'
+import json, sys
+step, verdict, detail, out = sys.argv[1:5]
+with open(out, 'a') as f:
+    f.write(json.dumps({'step': step, 'verdict': verdict, 'detail': detail[:600]}) + '\n')
+PY
+  echo "RESULT $1 $2 $3"
+}
+qa() { bash "$HERE/qa.sh" "$1"; }
+state_json() { /tmp/wizard-mvp-qa-post state >/dev/null 2>&1; sleep 0.3; cat /tmp/wizard-mvp-qa-state.json 2>/dev/null || echo '{}'; }
+state() { state_json | python3 -c "import json,sys;d=json.load(sys.stdin);print(d.get('overlayHidden'),'|',d.get('title',''),'|',d.get('subtitle',''),'|',d.get('url',''))" 2>/dev/null; }
+snap() { qa "snapshot /tmp/fmc-$1.png"; sleep 2; mv -f "/tmp/fmc-$1.png" "$EV/$1.png" 2>/dev/null || true; }
+guest() { bash "$HERE/qa-guest.sh" "$1"; }
+# Is the setup field <id> shown in the window? Asks the page through the app's QA hook (qa.sh eval). 0 shown, 1 not,
+# 2 can't tell; a JavaScript error or no answer from the hook counts in QA_FAULTS (a test-side problem).
+QA_FAULTS=0
+fmc_field() {
+  rm -f /tmp/wizard-mvp-qa-eval.txt
+  qa "eval (()=>{const e=document.getElementById('$1');return !!(e&&e.offsetParent!==null)})()"
+  local a=""; for _ in 1 2 3 4 5 6 7 8 9 10; do a=$(cat /tmp/wizard-mvp-qa-eval.txt 2>/dev/null); [ -n "$a" ] && break; sleep 0.3; done
+  case "$a" in 1|true) return 0;; 0|false) return 1;; esac
+  QA_FAULTS=$((QA_FAULTS + 1)); return 2
+}
+FMW_FIELD_CHECK=fmc_field
+as_wizard() { guest "sudo -iu wizard env XDG_RUNTIME_DIR=/run/user/1000 bash -lc $(printf '%q' "$1")"; }
+jget() { curl -s -m "${2:-20}" "$1"; }
+stop_wizard() {
+  pkill -f '/WizardOS.app/Contents/MacOS/Wizard$' 2>/dev/null; pkill -x Wizard 2>/dev/null
+  pkill -TERM -f "Wizard Host.app/Contents/MacOS" 2>/dev/null
+  for _ in $(seq 1 90); do pgrep -f "Wizard Host.app/Contents/MacOS" >/dev/null || return 0; sleep 1; done
+  pkill -KILL -f "Wizard Host.app/Contents/MacOS" 2>/dev/null; return 0
+}
+keep_files() {
+  mkdir -p "$EV/support"
+  cp "$AS/updates/"*.json "$EV/support/" 2>/dev/null
+  cp "$AS/host-status.json" "$EV/support/" 2>/dev/null
+  cp "$AS/os/manifest.json" "$EV/support/disk-manifest.json" 2>/dev/null
+  tail -400 "$AS/logs/host.log" > "$EV/support/host.log.tail" 2>/dev/null
+  # The guest's private updater log (#295: it was lost with the disk at cleanup).
+  guest 'tail -300 /var/log/wizard/updater.log 2>/dev/null; ls -la /var/log/wizard 2>/dev/null' > "$EV/support/guest-updater.log" 2>/dev/null
+}
+finish() {
+  keep_files
+  python3 - "$RES" "$EV" "$ADVISORY" "$T_START" <<'PY'
+import json, sys, time
+res, ev, advisory, t0 = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+rows = [json.loads(l) for l in open(res) if l.strip()]
+order = ['install', 'boot', 'guest', 'name', 'brain', 'phone', 'chat', 'store', 'install-app', 'messenger']
+by = {r['step']: r for r in rows}
+for s in order:
+    by.setdefault(s, {'step': s, 'verdict': 'NOT RUN', 'detail': 'an earlier step stopped the check'})
+failed = [s for s in order if by[s]['verdict'] != 'PASS' and f',{s},' not in advisory]
+# A product failure wins; a step the test itself could not drive (TEST-FAULT) is never filed as a product bug.
+hard = [s for s in failed if by[s]['verdict'] in ('FAIL', 'NOT RUN')]
+faults = [s for s in failed if by[s]['verdict'] == 'TEST-FAULT']
+verdict = 'PASS' if not failed else 'FAIL' if hard else 'TEST-FAULT' if faults else 'BLOCKED'
+mins = round((time.time() - t0) / 60, 1)
+start = open(f'{ev}/start-mode.txt').read().strip() if __import__('os').path.exists(f'{ev}/start-mode.txt') else 'from zero'
+out = {'verdict': verdict, 'failed': failed, 'product_failed': hard, 'test_faults': faults, 'minutes': mins,
+       'start': start, 'steps': [by[s] for s in order]}
+json.dump(out, open(f'{ev}/results.json', 'w'), indent=1)
+lines = [f'# Fresh Mac check: {verdict}', '', f'{mins} min, started {start}. Failed: {", ".join(failed) or "none"}', '',
+         '| Step | Result | Detail |', '|---|---|---|']
+for s in order:
+    v = by[s]['verdict'] + (' (advisory)' if f',{s},' in advisory else '')
+    lines.append(f"| {s} | {v} | {by[s]['detail'].replace('|', '/').replace(chr(10), ' ')} |")
+open(f'{ev}/VERDICT.md', 'w').write('\n'.join(lines) + '\n')
+print('\n'.join(lines))
+sys.exit({'PASS': 0, 'FAIL': 1, 'BLOCKED': 2, 'TEST-FAULT': 3}[verdict])
+PY
+  RC=$?
+  echo "== clean up: stop Wizard, remove the disk (evidence stays)"
+  stop_wizard; rm -rf "$AS/os" "$AS/os-staging"
+  defaults delete org.humanitylabs.wizard.mvp >/dev/null 2>&1 || true
+  exit $RC
+}
+
+echo "== Fresh Mac check $(date -u +%FT%TZ) on $(hostname -s), macOS $(sw_vers -productVersion), feed $FEED_URL"
+bash "$HERE/qa.sh" state >/dev/null 2>&1   # compiles the QA poster once
+QA_TOOL=yes; [ -x /tmp/wizard-mvp-qa-post ] || QA_TOOL=no   # without it the test can't see the window (a TEST-FAULT)
+
+# The disk a fresh Mac gets (the feed), read first: it picks the saved installed Mac to start from.
+curl -fsS -m 30 "$FEED_URL" > "$EV/feed.json" && python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print("disk feed:",{k:d.get(k) for k in ("version","bytes","minAppBuild")})' "$EV/feed.json"
+DISK_VERSION=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("version") or "")' "$EV/feed.json" 2>/dev/null)
+SNAP=""; [ -n "${SNAPSHOT_DIR:-}" ] && [ -n "$DISK_VERSION" ] && SNAP="$SNAPSHOT_DIR/disk-$DISK_VERSION"
+snap_fresh() {   # the saved installed Mac for this disk exists and is younger than SNAPSHOT_MAX_DAYS
+  [ -n "$SNAP" ] && [ -f "$SNAP/ready" ] && [ "${FULL:-false}" != true ] || return 1
+  python3 -c "import os,sys,time;sys.exit(0 if time.time()-os.path.getmtime('$SNAP/ready')<${SNAPSHOT_MAX_DAYS:-7}*86400 else 1)"
+}
+clone_tree() { rm -rf "$2"; mkdir -p "$(dirname "$2")"; cp -cR "$1" "$2" 2>/dev/null || ditto "$1" "$2"; }   # APFS clone, else copy
+
+# ---- install ----
+echo "== stop any Wizard; wipe WizardOS, logs, prefs and the files-folder choice (a brand-new Mac)"
+stop_wizard
+rm -rf "$AS"
+defaults delete org.humanitylabs.wizard.mvp >/dev/null 2>&1 || true
+if snap_fresh; then
+  START_MODE="from the saved installed Mac (disk $DISK_VERSION, saved $(date -u -r "$SNAP/ready" +%F 2>/dev/null))"
+  echo "== start $START_MODE"; clone_tree "$SNAP/home" "$AS"
+else
+  START_MODE="from zero$([ "${FULL:-false}" = true ] && echo ' (asked for)')"
+  mkdir -p "$AS"
+fi
+echo "$START_MODE" > "$EV/start-mode.txt"
+touch "$AS/dev-shell"     # QA only: root shell into the guest (qa-guest.sh)
+defaults write org.humanitylabs.wizard.mvp DataHome "$AS"
+MNT=$(hdiutil attach -nobrowse -readonly "$DMG" | awk -F'\t' '/\/Volumes\//{print $NF}')
+# The DMG keeps the app under the hidden name .WizardOS.app since the Install WizardOS package (try-wizard#250).
+SRC=$(find "${MNT:-/nonexistent}" -maxdepth 1 -name '*.app' -print -quit 2>/dev/null)
+rm -rf "$APP"; mkdir -p "$(dirname "$APP")"
+if [ -n "$SRC" ] && ditto "$SRC" "$APP"; then
+  hdiutil detach -quiet "$MNT"
+  if codesign --verify --deep --strict "$APP" 2>"$EV/codesign.txt"; then
+    V=$(defaults read "$APP/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null); BLD=$(defaults read "$APP/Contents/Info.plist" CFBundleVersion 2>/dev/null)
+    result install PASS "WizardOS $V (build $BLD) installed from the DMG; codesign --verify --deep --strict ok"
+  else
+    result install FAIL "codesign --verify failed: $(tail -2 "$EV/codesign.txt" | tr '\n' ' ')"; finish
+  fi
+else
+  result install FAIL "the DMG did not mount or has no app"; finish
+fi
+defaults write org.humanitylabs.wizard.mvp QAHooks -bool true
+defaults write org.humanitylabs.wizard.mvp osFeedURL "$FEED_URL"
+
+# ---- boot ----
+ROLLBACK_SEEN=""
+# launch_window <tag>: open the app, answer On this Mac and Use ~/Wizard, and wait until the window leaves "Setting up".
+# Sets BOOT_OK (yes/no) and BOOT_WHY. Each prompt is answered once it can be (the overlay asks, then the next).
+launch_window() {
+  local tag=$1 seen="" s
+  open "$APP"
+  fmw_until 60 1 sh -c 'pgrep -f "/WizardOS.app/Contents/MacOS/Wizard$" >/dev/null' || true
+  sleep 2; qa choose-this-mac; sleep 2; [ "$tag" = 1 ] && snap 0-files-folder-prompt
+  T0=$(now); qa files-folder
+  BOOT_OK=no; BOOT_WHY=""
+  while :; do
+    s=$(state); [ "$s" != "$seen" ] && { echo "$(since "$T0")s $s"; seen="$s"; }
+    case "$s" in *"didn't go in"*|*"Putting WizardOS back"*) [ -n "$ROLLBACK_SEEN" ] || { ROLLBACK_SEEN="$s"; snap "$tag-rollback-screen"; };; esac
+    case "$s" in *"Setting up"*) [ -f "$EV/$tag-download.png" ] || snap "$tag-download";; esac
+    case "$s" in True*) BOOT_OK=yes; return;; *"Get WizardOS"*|*"Couldn"*) BOOT_WHY="the window stopped at: $s"; snap "$tag-boot-failure"; return;; esac
+    # Still on the folder or Mac prompt after a minute: answer it again, as a person would click it again.
+    case "$s" in *"Choose"*|*"folder"*|*"Where"*) python3 -c "import time,sys;sys.exit(0 if time.time()-$T0>60 else 1)" && { qa choose-this-mac; qa files-folder; };; esac
+    python3 -c "import time,sys;sys.exit(0 if time.time()-$T0<${QA_TIMEOUT:-2400} else 1)" || { BOOT_WHY="no setup page in the window after ${QA_TIMEOUT:-2400}s (last: $s)"; snap "$tag-boot-timeout"; return; }
+    sleep 1
+  done
+}
+echo "== launch, On this Mac, Use ~/Wizard ($START_MODE)"
+if [ "$QA_TOOL" = no ]; then result boot TEST-FAULT "the QA poster (qa.sh) could not be built on this runner, so the test cannot see the window"; finish; fi
+launch_window 1
+if [ "$BOOT_OK" != yes ]; then
+  [ -z "$(state | tr -d ' |')" ] && result boot TEST-FAULT "the window's QA hook never answered (state empty): $BOOT_WHY" || result boot FAIL "$BOOT_WHY"
+  finish
+fi
+fmw_until 120 3 sh -c "[ \"\$(curl -s -o /dev/null -m 20 -w '%{http_code}' '$U/wizard/health')\" = 200 ]"
+H=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$U/wizard/health")
+DISK=$(python3 -c "import json;d=json.load(open('$AS/os/manifest.json'));print(d.get('version'),d.get('wizardos_release') or d.get('release') or '')" 2>/dev/null)
+snap 2-setup-in-window
+[ "$H" = 200 ] && result boot PASS "disk $DISK booted ($START_MODE); setup in the window after $(since "$T0")s; /wizard/health 200" \
+               || result boot FAIL "setup showed after $(since "$T0")s but /wizard/health answered $H for 2 min"
+
+# ---- guest ----
+echo "== bundled guest update: wait for it to finish (transaction.json)"
+TJ="$AS/updates/transaction.json"; PH=""
+for i in $(seq 1 180); do      # up to 15 min
+  PH=$(python3 -c "import json;print(json.load(open('$TJ')).get('phase',''))" 2>/dev/null)
+  case "$PH" in guest-activated|guest-rolled-back|install-failed|native-activated) break;; esac
+  [ -z "$PH" ] && [ -f "$AS/updates/guest-receipt.json" ] && break
+  s=$(state); case "$s" in *"didn't go in"*|*"Putting WizardOS back"*) [ -n "$ROLLBACK_SEEN" ] || { ROLLBACK_SEEN="$s"; snap 3-rollback-screen; };; esac
+  # No transaction at all after 3 min of setup: nothing bundled to apply (the disk already carries it).
+  [ -z "$PH" ] && [ "$i" -ge 36 ] && break
+  sleep 5
+done
+cp "$TJ" "$EV/guest-transaction.json" 2>/dev/null
+ERR=$(python3 -c "import json;print(json.load(open('$TJ')).get('error') or '')" 2>/dev/null)
+if [ "$PH" = guest-rolled-back ] || [ "$PH" = install-failed ] || [ -n "$ROLLBACK_SEEN" ]; then
+  result guest FAIL "bundled guest update phase '${PH:-?}'${ERR:+: $ERR}${ROLLBACK_SEEN:+; window showed: $ROLLBACK_SEEN}"
+elif [ "$PH" = guest-activated ] || [ "$PH" = native-activated ]; then
+  result guest PASS "bundled guest update applied (phase $PH)"
+elif [ -z "$PH" ]; then
+  result guest PASS "no bundled guest update was needed (no transaction; receipt $( [ -f "$AS/updates/guest-receipt.json" ] && echo present || echo absent))"
+else
+  result guest FAIL "bundled guest update did not finish in 15 min (phase $PH)"
+fi
+
+# ---- save the installed Mac (from-zero runs whose disk booted and took its guest update) ----
+if [[ "$START_MODE" == "from zero"* ]] && [ -n "$SNAP" ] && grep -q '"step": "guest", "verdict": "PASS"' "$RES"; then
+  echo "== save this installed Mac as the start for the next runs ($SNAP)"
+  stop_wizard
+  if clone_tree "$AS" "$SNAP.saving/home" && rm -rf "$SNAP" && mv "$SNAP.saving" "$SNAP" && touch "$SNAP/ready"; then
+    find "$SNAPSHOT_DIR" -mindepth 1 -maxdepth 1 -name 'disk-*' ! -name "disk-$DISK_VERSION" -exec rm -rf {} + 2>/dev/null
+    echo "saved; older disks' snapshots removed"
+  else
+    rm -rf "$SNAP.saving"; echo "::warning::could not save the installed Mac; the next run starts from zero again"
+  fi
+  # Back up like a person who restarted the Mac: launch again and wait for setup (a slow restart is waited out).
+  launch_window 9
+  [ "$BOOT_OK" = yes ] || { result name FAIL "after saving the installed Mac the window did not come back: $BOOT_WHY"; finish; }
+fi
+
+# ---- name ----
+# Waits for setup to be ready and the name field shown, types it, and retries while setup restarts (r5, 6 Dec 2026).
+name_saved() { [ "$(jget "$B/api/state" | tee "$EV/state-after-name.json" | python3 -c "import json,sys;print(json.load(sys.stdin).get('name') or '')" 2>/dev/null)" = Merlin ]; }
+QF=$QA_FAULTS
+fmw_post "${NAME_TIMEOUT:-900}" /api/name '{"name":"Merlin"}' "$EV/name.json" name; rc=$?
+if [ $rc = 0 ] && fmw_until 120 3 name_saved; then
+  result name PASS "name saved after ${FMW_WAITED}s, $FMW_TRIES try(s) (POST /api/name 200, state name=Merlin; field shown: $FMW_FIELD_SEEN)"
+elif [ $rc = 1 ]; then
+  result name FAIL "setup never became ready in ${FMW_WAITED}s (/api/state did not answer 200 twice in a row)"; snap 4-name-failure
+elif [ $rc = 0 ]; then
+  result name FAIL "POST /api/name answered 200 but /api/state never showed name=Merlin in 2 min"; snap 4-name-failure
+elif [ "$FMW_FIELD_SEEN" = unknown ] && [ "$QA_FAULTS" -gt "$QF" ]; then
+  result name TEST-FAULT "POST /api/name answered HTTP $FMW_CODE after $FMW_TRIES tries and the window's QA hook could not say whether the name field is shown"
+else
+  result name FAIL "POST /api/name answered HTTP $FMW_CODE after $FMW_TRIES tries in ${FMW_WAITED}s (name field shown: $FMW_FIELD_SEEN)"; snap 4-name-failure
+fi
+
+# ---- brain ----
+if [ -n "${WIZARD_QA_ANTHROPIC_KEY:-}${WIZARD_QA_OPENROUTER_KEY:-}" ]; then
+  t=$(now)
+  BODY=$(python3 -c 'import json,os;a=os.environ.get("WIZARD_QA_ANTHROPIC_KEY");print(json.dumps({"kind":"apikey","provider":"anthropic" if a else "openrouter","key":a or os.environ["WIZARD_QA_OPENROUTER_KEY"]}))')
+  FMW_MAX_TIME=200 fmw_post 600 /api/brain "$BODY" "$EV/brain.json"; unset BODY
+  BL=$(python3 -c "import json;d=json.load(open('$EV/brain.json'));print((d.get('brain') or {}).get('label') or 'ERROR '+str(d.get('error','')))" 2>/dev/null)
+  RP=""; VE=""
+  for try in 1 2; do   # a person who sees no reply presses Check again once
+    FMW_MAX_TIME=300 fmw_post 600 /api/verify '{}' "$EV/verify.json"
+    RP=$(python3 -c "import json;d=json.load(open('$EV/verify.json'));print((d.get('reply') or '').replace(chr(10),' ')[:160])" 2>/dev/null)
+    VE=$(python3 -c "import json;d=json.load(open('$EV/verify.json'));print(d.get('error') or '')" 2>/dev/null)
+    [ -n "$RP" ] && break
+  done
+  [ -n "$RP" ] && result brain PASS "brain '$BL' answered the wake-up check in $(since "$t")s: $RP" \
+               || { result brain FAIL "brain '$BL': no wake-up reply after $(since "$t")s ${VE:+($VE)}"; snap 5-brain-failure; }
+else
+  result brain BLOCKED "no brain key on this runner (repository secret WIZARD_QA_ANTHROPIC_KEY or WIZARD_QA_OPENROUTER_KEY), so setup's brain step could not be tried"
+fi
+
+# ---- phone ----
+phone_verdict() { python3 - "$EV/phone.json" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception as e:
+    print(f'FAIL no answer ({e})'); sys.exit()
+step = d.get('step')
+if d.get('connect_url'):
+    print(f"PASS step {step}: pairing link {d['connect_url'][:20]}… for {d.get('address')}")
+elif d.get('signin') and d.get('signin_url'):
+    print(f'PASS step {step}: Tailscale sign-in link shown for {d.get("this_device")}')
+else:
+    print(f"FAIL step {step}: no pairing shown{(' (' + str(d.get('error')) + ')') if d.get('error') else ''}")
+PY
+}
+t=$(now); PHONE="FAIL not tried"
+while :; do   # Connect, and press it again while no pairing shows (the sign-in link can take a while)
+  fmw_post 300 /api/phone/start '{}' "$EV/phone.json" || true
+  PHONE=$(phone_verdict); [ "${PHONE%% *}" = PASS ] && break
+  python3 -c "import time,sys;sys.exit(0 if time.time()-$t<${PHONE_TIMEOUT:-300} else 1)" || break
+  sleep 15
+done
+result phone "${PHONE%% *}" "${PHONE#* } (after $(since "$t")s)"; snap 6-phone
+
+# ---- chat ----
+SID=""
+if grep -q '"step": "brain", "verdict": "PASS"' "$RES"; then
+  TF=$(now); fmw_post 300 /api/finish '{}' "$EV/finish.json"
+  SID=$(python3 -c "import json;print(json.load(open('$EV/finish.json')).get('firstSessionId') or '')" 2>/dev/null)
+  R=""
+  for _ in $(seq 1 150); do
+    [ -n "$SID" ] || break
+    R=$(curl -s -m 10 "$U/wizard/hermes/api/sessions/$SID/messages?limit=50" | python3 -c "
+import json,sys
+d=json.load(sys.stdin); ms=(d.get('data') or d.get('messages')) if isinstance(d,dict) else d
+txt=[m.get('content') for m in ms or [] if m.get('role')=='assistant' and isinstance(m.get('content'),str) and m.get('content').strip()]
+print(txt[-1].replace(chr(10),' ')[:160] if txt else '')" 2>/dev/null)
+    [ -n "$R" ] && break; sleep 2
+  done
+  [ -n "$R" ] && result chat PASS "setup finished; first chat replied in $(since "$TF")s: $R" \
+              || result chat FAIL "setup finish ${SID:+made chat $SID but it got}${SID:-gave no first chat; }no reply in 300s"
+  qa reload; sleep 8; snap 7-wizard-ux
+elif grep -q '"step": "brain", "verdict": "BLOCKED"' "$RES"; then
+  result chat BLOCKED "not tried: no brain key on this runner"
+else
+  result chat FAIL "not tried: setup cannot finish without a working brain"
+fi
+
+# ---- store ----
+# Count the Store's apps; 'shape' when the answer is 200 but not a shape this test knows (a test-side problem).
+store_count() {
+  SC=$(curl -s -o "$EV/store-index.json" -w '%{http_code}' -m 60 "$U/wizard-os-home/store-data/wizard/v1/index/search?limit=100&offset=0")
+  NAPPS=$(python3 -c "
+import json
+d=json.load(open('$EV/store-index.json'))
+items=d if isinstance(d,list) else next((d[k] for k in ('apps','items','results','data') if isinstance(d,dict) and k in d), None)
+print(len(items) if isinstance(items,list) else 'shape')" 2>/dev/null || echo 0)
+  [ "$SC" = 200 ] && [ "$NAPPS" != shape ] && [ "${NAPPS:-0}" -gt 0 ]
+}
+if fmw_until "${STORE_TIMEOUT:-300}" 10 store_count; then
+  result store PASS "the window's App Store lists $NAPPS apps from the App Index"
+elif [ "$SC" = 200 ] && [ "$NAPPS" = shape ]; then
+  result store TEST-FAULT "the App Index answered 200 in a shape this test does not read (see store-index.json)"
+else
+  result store FAIL "App Index through the window: HTTP $SC, ${NAPPS:-0} apps after ${STORE_TIMEOUT:-300}s"
+fi
+
+# ---- install-app ----
+installed_ids() { curl -s -m 30 "$U/wizard-os-home/store-data/wizard/v1/installed-apps" | tee "$EV/installed-apps.json" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+items=d if isinstance(d,list) else (d.get('apps') or d.get('items') or d.get('installed') or d.get('data') or [])
+print(' '.join(str(a.get('id') or a.get('app_id') or a.get('appId') or '') if isinstance(a,dict) else str(a) for a in items))" 2>/dev/null; }
+shows_installed() { IDS=$(installed_ids); [[ " $IDS " == *"$1"* ]]; }
+t=$(now); IE=""
+for try in 1 2; do   # Get, and once more if it did not take
+  as_wizard "/home/wizard/.local/bin/wam install $STORE_APP; echo install_exit=\$?" >> "$EV/install-app.log" 2>&1
+  IE=$(grep -o 'install_exit=[0-9]*' "$EV/install-app.log" | tail -1 | cut -d= -f2)
+  [ "$IE" = 0 ] && break; sleep 30
+done
+if [ "$IE" = 0 ] && fmw_until 180 5 shows_installed "$STORE_APP"; then
+  result install-app PASS "$STORE_APP installed in $(since "$t")s and shows as installed in the window"
+else
+  result install-app FAIL "wam install $STORE_APP exit ${IE:-none}; installed in the window: ${IDS:-nothing}"
+fi
+
+# ---- messenger ----
+fmw_until 300 10 shows_installed messenger && result messenger PASS "Messenger is installed on the fresh Wizard" \
+  || result messenger FAIL "Messenger is not installed on the fresh Wizard after 5 min (installed: ${IDS:-nothing})"
+snap 8-end
+finish
