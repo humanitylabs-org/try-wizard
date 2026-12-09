@@ -1,0 +1,198 @@
+name: Fresh Mac check
+
+# Miguel, 6 Dec 2026: the Builder's tester runs on Linux and cannot run the Mac app, so most Mac fixes merged "could not
+# be tried on the test machine" and fresh Macs broke (#306 bundled guest update rolls back, #307 the brain step times
+# out, #308 the App Store can't reach the App Index). Every change to next/mac or next/guest now passes this before it
+# merges: the PR's own Wizard.app (built by "Mac release" on GitHub's Mac runners, with its bundled guest update) is set
+# up on a real Apple Silicon Mac like a new owner's, end to end, against the tester disk (os-beta/latest.json).
+#
+# Jobs:
+#  1. candidate  ubuntu-latest, read-only token. Finds the PR's DMG: the mac-stage artifact of the "Mac release" run for
+#                the PR's head commit (waits for it while it builds), or a published DMG under downloads.aiwizards.com
+#                (dmg_url). Only pull requests from branches of this repository; never a fork.
+#  2. check      the Thales runner (self-hosted, macOS, ARM64, thales, try-wizard). Runs only from main, so the steps
+#                and next/mac/tools/fresh-mac-check.sh are reviewed code; the PR's code arrives only as the built app.
+#                No checkout credentials, no environment; only the setup brain key (WIZARD_QA_ANTHROPIC_KEY, or
+#                WIZARD_QA_OPENROUTER_KEY), passed only to the check script. Shares Archimedes' acceptance lock so two fresh-Mac runs never
+#                overlap. Evidence: the fresh-mac-check-evidence artifact and Acceptance/fresh-mac-check/run-<id>/
+#                on Thales's media disk (the repository variable FRESH_MAC_MEDIA_ROOT names that disk).
+#  3. report     ubuntu-latest. Puts the verdict on the PR's head commit as the status "Fresh Mac check".
+#
+# Started by the Builder's tester (wizardos-builder bin/builder-verify) for every try-wizard PR that touches next/mac or
+# next/guest, or by hand: Actions > Fresh Mac check > Run workflow on main with the PR number. The Thales runner's job
+# hook refuses pull_request events (PR code never runs there on its own), so this is workflow_dispatch only.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'Pull request number in this repository (its Mac release build is tested)'
+        required: false
+        default: ''
+        type: string
+      dmg_url:
+        description: 'Or: a published DMG under https://downloads.aiwizards.com/ (no PR)'
+        required: false
+        default: ''
+        type: string
+      request_id:
+        description: 'Free text shown in the run name (the Builder uses it to find its run)'
+        required: false
+        default: ''
+        type: string
+
+run-name: "Fresh Mac check · ${{ inputs.pr != '' && format('PR #{0}', inputs.pr) || inputs.dmg_url }} ${{ inputs.request_id }}"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fresh-mac-check-${{ inputs.pr || inputs.dmg_url }}
+  cancel-in-progress: false
+
+env:
+  DOWNLOADS: https://downloads.aiwizards.com
+  # Thales's media disk (WizardCI/, AndroidBuilds/worker.lock, Acceptance/): a repository variable, not a tracked path.
+  MEDIA: ${{ vars.FRESH_MAC_MEDIA_ROOT }}
+
+jobs:
+  candidate:
+    name: Find the PR's Mac app
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.find.outputs.sha }}
+      dmg: ${{ steps.find.outputs.dmg }}
+    steps:
+      - name: Find the DMG
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          DMG_URL: ${{ inputs.dmg_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p cand
+          if [[ -n "$DMG_URL" ]]; then
+            [[ "$DMG_URL" =~ ^https://downloads\.aiwizards\.com/[A-Za-z0-9._/-]+\.dmg$ ]] || { echo "::error::dmg_url must be a .dmg under $DOWNLOADS/"; exit 1; }
+            curl -fsSL --retry 3 -o "cand/$(basename "$DMG_URL")" "$DMG_URL"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+          else
+            [[ "$PR" =~ ^[0-9]+$ ]] || { echo "::error::give a pr number or a dmg_url"; exit 1; }
+            info=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+            head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$info"); sha=$(jq -r .head.sha <<<"$info")
+            [[ "$head_repo" == "$GITHUB_REPOSITORY" ]] || { echo "::error::PR #$PR comes from '$head_repo'; only branches of this repository run on the Thales Mac"; exit 1; }
+            echo "PR #$PR head $sha" | tee -a "$GITHUB_STEP_SUMMARY"
+            # The Mac release run for that commit builds the app and DMG on GitHub's Mac runners (pull_request, check mode).
+            run=""
+            for _try in $(seq 1 80); do
+              row=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?head_sha=$sha&event=pull_request&per_page=5" \
+                    -q '.workflow_runs | sort_by(.created_at) | last | "\(.id) \(.status) \(.conclusion)"')
+              read -r id status conclusion <<<"${row:-x none none}"
+              if [[ "$status" == completed ]]; then
+                [[ "$conclusion" == success ]] || { echo "::error::the Mac release build for $sha ended '$conclusion': $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"; exit 1; }
+                run=$id; break
+              fi
+              echo "waiting for the Mac release build of $sha (${status})"; sleep 60
+            done
+            [[ -n "$run" ]] || { echo "::error::no finished Mac release build for $sha after 80 min (does the PR touch next/mac or next/guest?)"; exit 1; }
+            gh run download "$run" -R "$GITHUB_REPOSITORY" -n mac-stage -D stage
+            find stage -name 'Wizard-*.dmg' -exec cp {} cand/ \;
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+            echo "Built by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          dmg=$(find cand -name '*.dmg' | head -1); [[ -f "$dmg" ]] || { echo "::error::no DMG found"; exit 1; }
+          echo "dmg=$(basename "$dmg")" >> "$GITHUB_OUTPUT"
+          shasum -a 256 "$dmg" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Hand the DMG to the Mac
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fresh-mac-candidate
+          path: cand/
+          retention-days: 3
+
+  check:
+    name: Fresh Mac setup on Thales
+    needs: candidate
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, macOS, ARM64, thales, try-wizard]
+    timeout-minutes: 120
+    steps:
+      - name: Check out (main)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Get the DMG
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fresh-mac-candidate
+          path: ${{ runner.temp }}/candidate
+
+      - name: Can this Mac run a fresh setup?
+        run: |
+          set -euo pipefail
+          # James's opt-in on Thales: every run replaces ~/Applications/WizardOS.app and the app's preferences for this
+          # user and boots a fresh WizardOS disk in its own data home (never the daily "Wizard MVP" one).
+          [[ -n "$MEDIA" && -d "$MEDIA" ]] || { echo "::error::set the repository variable FRESH_MAC_MEDIA_ROOT to Thales's media disk"; exit 1; }
+          ok="$MEDIA/WizardCI/fresh-mac-check.enabled"
+          [[ -f "$ok" ]] || { echo "::error::Thales has not opted in to fresh-Mac checks ($ok missing; see try-wizard#306)"; exit 1; }
+          [[ "$(launchctl managername)" == Aqua ]] || { echo "::error::the runner is not in a logged-in desktop session (launchctl managername: $(launchctl managername)); the Wizard window cannot open"; exit 1; }
+          free=$(df -g "$HOME" | awk 'NR==2{print $4}')
+          (( free >= 40 )) || { echo "::error::only ${free} GB free in $HOME; a fresh WizardOS disk needs 40"; exit 1; }
+          echo "user $(id -un), macOS $(sw_vers -productVersion), ${free} GB free"
+
+      - name: Set up the PR's Wizard like a new Mac and check it
+        env:
+          WIZARD_QA_ANTHROPIC_KEY: ${{ secrets.WIZARD_QA_ANTHROPIC_KEY }}
+          WIZARD_QA_OPENROUTER_KEY: ${{ secrets.WIZARD_QA_OPENROUTER_KEY }}
+          ADVISORY: ${{ vars.FRESH_MAC_ADVISORY }}
+          DMG: ${{ runner.temp }}/candidate/${{ needs.candidate.outputs.dmg }}
+        run: |
+          set -uo pipefail
+          EV="$RUNNER_TEMP/evidence"; echo "EV=$EV" >> "$GITHUB_ENV"
+          # One fresh-Mac run at a time on Thales, ours or Archimedes' (the acceptance harness takes the same lock).
+          lockf -k -t 3600 "$MEDIA/AndroidBuilds/worker.lock" bash next/mac/tools/fresh-mac-check.sh "$DMG" "$EV"
+          rc=$?
+          cat "$EV/VERDICT.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          [[ $rc == 2 ]] && echo "::error::BLOCKED: a step could not be tried on this runner (see VERDICT.md); not a verdict on the change"
+          exit $rc
+
+      - name: Keep the evidence on Thales
+        if: always() && env.EV != ''
+        run: |
+          d="$MEDIA/Acceptance/fresh-mac-check/run-$GITHUB_RUN_ID"
+          mkdir -p "$d" && cp -R "$EV/." "$d/" && echo "Evidence on Thales: $d" >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Publish the evidence
+        if: always() && env.EV != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fresh-mac-check-evidence
+          path: ${{ env.EV }}
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report:
+    name: Put the verdict on the PR
+    needs: [candidate, check]
+    if: always() && github.ref == 'refs/heads/main' && needs.candidate.outputs.sha != ''
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.candidate.outputs.sha }}
+          RESULT: ${{ needs.check.result }}
+        run: |
+          state=$([[ "$RESULT" == success ]] && echo success || echo failure)
+          desc=$([[ "$RESULT" == success ]] && echo "Set up end to end on a fresh Mac" || echo "Fresh Mac setup: $RESULT (see the run)")
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$state" -f context="Fresh Mac check" \
+            -f description="$desc" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
