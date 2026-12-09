@@ -290,14 +290,25 @@ jobs:
     steps:
       - name: Are the Apple keys loaded?
         id: go
+        # The App Store Connect key may also be loaded as ASC_KEY_P8 / ASC_KEY_ID / ASC_ISSUER_ID (the names first asked
+        # for on wizard-os#680); either name works.
         env:
-          P12: ${{ secrets.MACOS_CERT_P12 }}
-          KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY || secrets.ASC_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID || secrets.ASC_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER || secrets.ASC_ISSUER_ID }}
         run: |
-          if [[ -n "$P12" && -n "$KEY" ]]; then echo "notarized=true" >> "$GITHUB_OUTPUT"
-          else
+          missing=""; loaded=0
+          for n in MACOS_CERT_P12 MACOS_CERT_PASSWORD APPLE_NOTARY_KEY APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER; do
+            if [[ -n "${!n}" ]]; then loaded=$((loaded + 1)); else missing="$missing $n"; fi
+          done
+          if [[ -z "$missing" ]]; then echo "notarized=true" >> "$GITHUB_OUTPUT"
+          elif (( loaded == 0 )); then
             echo "notarized=false" >> "$GITHUB_OUTPUT"
             echo "Apple Developer ID not loaded yet: release stays ad-hoc signed (wizard-os#680)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Apple Developer ID only partly loaded in environment mac-sign; missing:$missing"; exit 1
           fi
 
       - name: Download staged release
@@ -319,9 +330,9 @@ jobs:
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY || secrets.ASC_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID || secrets.ASC_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER || secrets.ASC_ISSUER_ID }}
         run: |
           set -euo pipefail
           kc="$RUNNER_TEMP/notary.keychain-db"; kcpw=$(uuidgen)
@@ -444,6 +455,12 @@ jobs:
           fi
           echo "Developer ID signed, notarized and stapled: app, update zip and DMG" >> "$GITHUB_STEP_SUMMARY"
           security delete-keychain "$kc"; rm -f "$RUNNER_TEMP/notary.p8"
+
+      - name: Remove the signing keychain and the notary key
+        if: always() && steps.go.outputs.notarized == 'true'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/notary.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.p8"
 
       - name: Replace the staged release with the notarized one
         if: steps.go.outputs.notarized == 'true'

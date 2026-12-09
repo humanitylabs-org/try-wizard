@@ -41,6 +41,12 @@ than the live appcast's). The workflow then:
 
 1. **build** (macos-15, no secrets): `next/mac/build.sh`, ad-hoc signed until the Apple Developer ID exists, then
    `next/mac/tools/stage-release.py` (Sparkle zip, DMG, appcast with the archive signature left open, landing page).
+2. **notarize** (environment `mac-sign`, `main` only, GitHub-hosted macos-15, wizard-os#680): once `MACOS_CERT_P12`
+   (base64 Developer ID .p12), `MACOS_CERT_PASSWORD`, `APPLE_NOTARY_KEY` (base64 App Store Connect .p8),
+   `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER` (or `ASC_KEY_P8` / `ASC_KEY_ID` / `ASC_ISSUER_ID`) are loaded, it
+   re-signs the app with the Developer ID (hardened runtime), notarizes and staples the app, the update zip, the DMG
+   and the DMG's Install WizardOS package (signed with a Developer ID Installer identity when the .p12 has one). With
+   none loaded it passes the ad-hoc build through; a partly loaded set fails the run. It runs no project code.
 2. **sign** (environment `mac-sign`, `main` only, secret `SPARKLE_ED_PRIVATE_KEY`): Sparkle's checksum-pinned
    `sign_update` signs the archive and the complete appcast and checks both against the public key built into the app
    (`next/mac/release/sparkle-public-key.txt`). It runs no project code.

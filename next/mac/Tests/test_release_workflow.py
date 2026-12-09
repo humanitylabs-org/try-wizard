@@ -163,6 +163,11 @@ class ReleaseWorkflow(unittest.TestCase):
         for secret in ('MACOS_CERT_P12', 'MACOS_CERT_PASSWORD', 'APPLE_NOTARY_KEY', 'APPLE_NOTARY_KEY_ID', 'APPLE_NOTARY_ISSUER'):
             self.assertIn('secrets.' + secret, n)
         self.assertIn('notarized=false', n)
+        # Either name the key was asked for under works; a partly loaded set fails loudly instead of staying ad-hoc.
+        for alias in ('ASC_KEY_P8', 'ASC_KEY_ID', 'ASC_ISSUER_ID'):
+            self.assertIn('secrets.' + alias, n)
+        self.assertIn('only partly loaded', n)
+        self.assertIn("if: always() && steps.go.outputs.notarized == 'true'", n)
         self.assertIn('xcrun notarytool submit', n)
         self.assertIn('xcrun stapler staple "$dmg"', n)
         # try-wizard#250's Install WizardOS package carries the notarized app too (not the build's ad-hoc one), and is
