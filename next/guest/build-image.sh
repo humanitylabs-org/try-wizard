@@ -153,9 +153,23 @@ rc=0; e2fsck -fy $I >/w/fsck-prev.txt 2>&1 || rc=$?; [ "$rc" -le 1 ] || { cat /w
 resize2fs $I >/dev/null
 mode() { case "$1" in opt/wizard/bin/wizard-env) echo 0100644 ;; opt/wizard/bin/*) echo 0100755 ;;
                       *) if [ -x "/w/g/overlay/$1" ]; then echo 0100755; else echo 0100644; fi ;; esac; }
+# mkdir ONLY for a directory the disk lacks: e2fsprogs ext2fs_mkdir writes the new directory inode and its block to the
+# disk BEFORE it finds the name taken, and only rolls the bitmaps back. On a disk with a freed inode below its group'"'"'s
+# high-water mark (any disk an earlier update wrote, or the `rm` just above) that leaves a live-looking directory inode
+# on a free block; the next `write` takes the block: multiply-claimed blocks, corrupted directory (0.6.17).
+isdir() { debugfs -R "stat \"$1\"" $I 2>/dev/null | grep -q "Type: directory"; }
+made=" "
+need_dirs() {   # mkdir commands for the missing parents of <path in the disk>, each once
+  p=""
+  for part in $(dirname "$1" | tr / " "); do
+    p="$p/$part"
+    case "$made" in *" $p "*) continue ;; esac
+    made="$made$p "; isdir "$p" || echo "mkdir $p"
+  done
+}
 put() {   # put <local file> <path in the disk> <mode>
-  d=$(dirname "$2"); p=""
-  for part in $(echo "$d" | tr / " "); do p="$p/$part"; echo "mkdir $p"; done
+  d=$(dirname "$2")
+  need_dirs "$2"
   echo "cd $d"; echo "rm $(basename "$2")"; echo "write $1 $(basename "$2")"
   echo "sif /$2 mode $3"; echo "sif /$2 uid 0"; echo "sif /$2 gid 0"; echo "cd /"
 }
@@ -164,7 +178,7 @@ put() {   # put <local file> <path in the disk> <mode>
   # The Mac-only host-capabilities.json, like a full build (try-wizard#390).
   put /w/g/host-update/opt/wizard/host-capabilities.json opt/wizard/host-capabilities.json 0100644
   # For this one boot: the update script in wizard-provision'"'"'s place; the real one waits in /var/lib/wizard/build.
-  echo "mkdir /var/lib/wizard/build"; echo "sif /var/lib/wizard/build mode 040700"
+  need_dirs var/lib/wizard/build/x; echo "sif /var/lib/wizard/build mode 040700"
   put /w/g/overlay/opt/wizard/bin/wizard-provision var/lib/wizard/build/wizard-provision 0100755
   put /w/g/provision-update.sh opt/wizard/bin/wizard-provision 0100755
   put /w/g/update.env var/lib/wizard/build/update.env 0100644

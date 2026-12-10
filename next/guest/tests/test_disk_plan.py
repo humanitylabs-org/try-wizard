@@ -56,6 +56,14 @@ class Inputs(unittest.TestCase):
         out = subprocess.run([sys.executable, str(GUEST / 'disk-plan.py'), 'base-hash'], capture_output=True, text=True)
         self.assertEqual(out.stdout.strip(), HASH)
 
+    def test_the_inject_never_mkdirs_an_existing_directory(self):
+        # ext2fs_mkdir writes the inode and block before it finds the name taken: a mkdir of an existing directory
+        # leaves a stray directory inode on a free block, which the next write reuses (0.6.17 incremental, fsck).
+        build = (GUEST / 'build-image.sh').read_text()
+        step = build.split('if [ "$STEP" = incremental ]; then', 1)[1].split('== 2. update in a VM', 1)[0]
+        mkdirs = [l for l in step.splitlines() if 'mkdir ' in l and 'echo' in l]
+        self.assertEqual(mkdirs, ['    made="$made$p "; isdir "$p" || echo "mkdir $p"'])
+
     def test_the_build_writes_the_record_the_next_plan_reads(self):
         build = (GUEST / 'build-image.sh').read_text()
         self.assertIn('"baseInputs": e["BASE_INPUTS"]', build)
