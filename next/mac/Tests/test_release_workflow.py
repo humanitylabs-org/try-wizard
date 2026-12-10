@@ -155,15 +155,43 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertNotIn('always()', condition)
         self.assertIn('needs: [build, publish]', jobs()['tag'])
 
+    def test_notarize_switches_on_with_the_apple_keys(self):
+        """wizard-os#680: Developer ID signing and notarization run by themselves once the secrets exist, else pass through."""
+        n = jobs()['notarize']
+        self.assertIn('environment: mac-sign', n)
+        self.assertNotIn('actions/checkout', n)   # the signing key never meets project code
+        for secret in ('MACOS_CERT_P12', 'MACOS_CERT_PASSWORD', 'APPLE_NOTARY_KEY', 'APPLE_NOTARY_KEY_ID', 'APPLE_NOTARY_ISSUER'):
+            self.assertIn('secrets.' + secret, n)
+        self.assertIn('notarized=false', n)
+        # Either name the key was asked for under works; a partly loaded set fails loudly instead of staying ad-hoc.
+        for alias in ('ASC_KEY_P8', 'ASC_KEY_ID', 'ASC_ISSUER_ID'):
+            self.assertIn('secrets.' + alias, n)
+        self.assertIn('only partly loaded', n)
+        self.assertIn("if: always() && steps.go.outputs.notarized == 'true'", n)
+        self.assertIn('xcrun notarytool submit', n)
+        self.assertIn('xcrun stapler staple "$dmg"', n)
+        # try-wizard#250's Install WizardOS package carries the notarized app too (not the build's ad-hoc one), and is
+        # signed with the Developer ID Installer identity when the .p12 has one.
+        self.assertIn('repkg "$pkg" "$app"', n)
+        self.assertIn('pkgutil --flatten', n)
+        self.assertIn('productsign --sign "$INST"', n)
+        # The Developer ID key stays on GitHub-hosted runners, sprint mode included.
+        self.assertIn('runs-on: macos-15', n)
+        self.assertNotIn('on_thales', n.split('steps:', 1)[0])
+        self.assertIn('overwrite: true', n)
+        self.assertIn('needs: [build, notarize]', jobs()['sign'])
+        self.assertIn("needs.notarize.result == 'success'", jobs()['sign'])
+
     def test_publish_waits_for_the_launch_test(self):
         """try-wizard#241: a build that hangs or won't open on a fresh Mac is never published, so never promoted."""
         publish = jobs()['publish']
         condition = publish.split('if: >-', 1)[1].split('runs-on:', 1)[0]
         self.assertIn("needs.launch-test.result == 'success'", condition)
         test = jobs()['launch-test']
-        self.assertIn('needs: build', test)
+        # After notarize (wizard-os#680), so the DMG it opens is the one that gets published.
+        self.assertIn('needs: [build, notarize]', test)
         # Skipped only by the sprint-mode on_thales tick (off by default); every default run is launch-tested.
-        self.assertIn("!cancelled() && !inputs.on_thales && (needs.build.result == 'success'", test)
+        self.assertIn("!cancelled() && !inputs.on_thales && needs.notarize.result != 'failure' && (needs.build.result == 'success'", test)
         # Apple silicon, and (try-wizard#250) also the newest macOS image GitHub offers: xcode-27 runs macOS 27.
         self.assertIn('runs-on: ${{ matrix.os }}', test)
         self.assertIn('os: [macos-15, xcode-27]', test)
