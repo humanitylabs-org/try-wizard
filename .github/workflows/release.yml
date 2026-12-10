@@ -278,7 +278,9 @@ jobs:
     # APPLE_NOTARY_KEY (base64 App Store Connect API .p8), APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER.
     # Until then it passes the ad-hoc stage through unchanged. Like sign: no checkout, no project code; it only
     # re-signs the staged bundles inside-out, notarizes and staples them, rebuilds the zip and DMG from those bytes and
-    # rewrites their sizes and SHA-256 in the staged appcast template, release-stage.json and landing page.
+    # rewrites their sizes and SHA-256 in the staged appcast template, release-stage.json and landing page. Every Apple
+    # refusal prints Apple's notary log. Apple refuses a DMG that holds an unsigned installer package, so without a
+    # Developer ID Installer identity in MACOS_CERT_P12 the DMG ships unsigned around the notarized app (a warning).
     name: Developer ID sign and notarize (mac-sign)
     needs: build
     if: needs.build.outputs.mode == 'release' || needs.build.outputs.mode == 'dry-run'
@@ -351,10 +353,18 @@ jobs:
           # The DMG's Install WizardOS package (try-wizard#250) is signed with the Developer ID Installer identity when
           # MACOS_CERT_P12 carries one too; without it the package stays unsigned, as today, around the notarized app.
           INST=$(security find-identity -v "$kc" | sed -n 's/.*"\(Developer ID Installer: [^"]*\)".*/\1/p' | head -1)
-          notary() { xcrun notarytool submit "$1" --key "$RUNNER_TEMP/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" \
-                       --issuer "$APPLE_NOTARY_ISSUER" --wait --timeout 40m --output-format json | tee "$RUNNER_TEMP/notary.json"
-                     python3 -c "import json,sys; s=json.load(open(sys.argv[1]))['status']; sys.exit(0 if s=='Accepted' else 1)" \
-                       "$RUNNER_TEMP/notary.json" || { echo "::error::Apple did not accept $1"; exit 1; }; }
+          nkey=(--key "$RUNNER_TEMP/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER")
+          notary_try() { # $1 file: 0 when Apple accepts it; otherwise prints Apple's own log (why it refused) and 1
+            local s=x id=""
+            xcrun notarytool submit "$1" "${nkey[@]}" --wait --timeout 40m --output-format json | tee "$RUNNER_TEMP/notary.json" || true
+            read -r s id < <(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d.get('status') or 'x', d.get('id') or '')" \
+                               "$RUNNER_TEMP/notary.json" 2>/dev/null || echo x) || true
+            [[ "$s" == Accepted ]] && return 0
+            echo "Apple's notary log for $1 (status $s):"
+            [[ -z "$id" ]] || xcrun notarytool log "$id" "${nkey[@]}" || true
+            return 1
+          }
+          notary() { notary_try "$1" || { echo "::error::Apple did not accept $1 (its log is printed above)"; exit 1; }; }
           sign1() { # $1 path, re-sign keeping its own entitlements (minus the ad-hoc-only library-validation opt-out)
             local ent="$RUNNER_TEMP/ent.plist"
             codesign -d --entitlements - --xml "$1" > "$ent" 2>/dev/null || true
@@ -400,8 +410,11 @@ jobs:
             [[ -n "$c" && -f "$c/PackageInfo" ]] || { echo "::error::no component package in $1"; exit 1; }
             info=$(python3 - "$c/PackageInfo" <<'PY'
           import sys, xml.etree.ElementTree as E
-          r = E.parse(sys.argv[1]).getroot(); b = next(r.iter('bundle'))
-          print(r.get('identifier'), r.get('version'), r.get('install-location'), b.get('path').split('/')[-1])
+          # The top-level app (./WizardOS.app). pkgbuild lists nested bundles too, in no fixed order (the first one was
+          # its LoginItems/Wizard Host.app), so pick the one whose path has no further folder.
+          r = E.parse(sys.argv[1]).getroot()
+          top = [b.get('path')[2:] for b in r.iter('bundle') if (b.get('path') or '').startswith('./') and '/' not in b.get('path')[2:]]
+          print(r.get('identifier'), r.get('version'), r.get('install-location'), top[0] if len(top) == 1 else '')
           PY
             )
             read -r id ver loc name <<< "$info"
@@ -444,16 +457,35 @@ jobs:
           rm -rf "$inner"; ditto "$app" "$inner"
           pkg=$(find "$src/root" -maxdepth 1 -name '*.pkg' -print -quit)
           [[ -z "$pkg" ]] || repkg "$pkg" "$app"
-          rm -f "$dmg"; hdiutil create -quiet -volname WizardOS -srcfolder "$src/root" -fs HFS+ -format UDZO -ov "$dmg"
+          rm -f "$dmg"
+          for attempt in 1 2 3; do # as build.sh: hdiutil create fails now and then on GitHub-hosted macos-15
+            hdiutil create -quiet -volname WizardOS -srcfolder "$src/root" -fs HFS+ -format UDZO -ov "$dmg" && break
+            (( attempt < 3 )) || { echo "::error::hdiutil create failed $attempt times"; exit 1; }
+            rm -f "$dmg"; sleep 15
+          done
+          cp "$dmg" "$RUNNER_TEMP/unsigned.dmg"
           codesign --force --timestamp --sign "$ID" --keychain "$kc" "$dmg"
-          notary "$dmg"; xcrun stapler staple "$dmg"
+          if notary_try "$dmg"; then
+            xcrun stapler staple "$dmg"
+            spctl -a -vv -t open --context context:primary-signature "$dmg"
+            dmgstate="DMG signed, notarized and stapled"
+          elif [[ -z "$INST" ]]; then
+            # Apple refuses a disk image that holds an unsigned installer package, and the Install WizardOS package can
+            # only be signed with a Developer ID Installer identity. Without one the release still goes out: the DMG
+            # stays unsigned as before, around the notarized app (hidden .WizardOS.app and inside the package).
+            mv "$RUNNER_TEMP/unsigned.dmg" "$dmg"
+            echo "::warning::Apple did not accept the DMG (log above); MACOS_CERT_P12 holds no Developer ID Installer identity, so the Install WizardOS package is unsigned. The DMG ships unsigned around the notarized app."
+            dmgstate="DMG unsigned (no Developer ID Installer identity for its Install WizardOS package; Apple's log is in the job), the app inside is notarized"
+          else
+            echo "::error::Apple did not accept $dmg (its log is printed above)"; exit 1
+          fi
+          rm -f "$RUNNER_TEMP/unsigned.dmg"
           repoint "$osha" "$obytes" "$dmg"
-          spctl -a -vv -t open --context context:primary-signature "$dmg"
           # The upgrade test's test-only candidate + 1 has to carry the same Team ID (Sparkle checks it); signed, not notarized.
           if [[ -d upgrade/plus-one ]]; then
             for z in upgrade/plus-one/Wizard-*.zip; do rezip "$z" sign-only >/dev/null; done
           fi
-          echo "Developer ID signed, notarized and stapled: app, update zip and DMG" >> "$GITHUB_STEP_SUMMARY"
+          echo "Developer ID signed, notarized and stapled: app and update zip; $dmgstate" >> "$GITHUB_STEP_SUMMARY"
           security delete-keychain "$kc"; rm -f "$RUNNER_TEMP/notary.p8"
 
       - name: Remove the signing keychain and the notary key
