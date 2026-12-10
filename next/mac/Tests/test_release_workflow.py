@@ -182,6 +182,66 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('needs: [build, notarize]', jobs()['sign'])
         self.assertIn("needs.notarize.result == 'success'", jobs()['sign'])
 
+    def notarize_script(self):
+        n = jobs()['notarize']
+        return n.split('- name: Sign with Developer ID, notarize, staple', 1)[1].split('run: |\n', 1)[1].split('\n      - name:', 1)[0]
+
+    def test_repackaged_installer_keeps_the_top_level_app_name(self):
+        """wizard-os#680 dry run 48465902630: the repackaged Install WizardOS package named its app after the first
+        <bundle> in PackageInfo, which pkgbuild listed as LoginItems/Wizard Host.app; it must be WizardOS.app."""
+        script = self.notarize_script()
+        m = re.search(r"info=\$\(python3 - \"\$c/PackageInfo\" <<'PY'\n(.*?)\n\s*PY\n", script, re.S)
+        self.assertTrue(m, 'PackageInfo reader missing')
+        code = '\n'.join(line[10:] for line in m.group(1).splitlines())
+        # The bundle order pkgbuild wrote in that run's Install WizardOS.pkg (WizardOS-app.pkg/PackageInfo).
+        info = """<pkg-info identifier="org.humanitylabs.wizard.mvp.install" version="0.8.77" install-location="/Applications">
+    <bundle path="./WizardOS.app/Contents/Library/LoginItems/Wizard Host.app" id="org.humanitylabs.wizard.mvp.host"/>
+    <bundle path="./WizardOS.app/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc" id="d"/>
+    <bundle path="./WizardOS.app/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app" id="u"/>
+    <bundle path="./WizardOS.app" id="org.humanitylabs.wizard.mvp"/>
+    <bundle path="./WizardOS.app/Contents/Frameworks/Sparkle.framework" id="s"/>
+    <bundle-version><bundle id="org.humanitylabs.wizard.mvp"/></bundle-version>
+    <upgrade-bundle><bundle id="org.humanitylabs.wizard.mvp"/></upgrade-bundle>
+</pkg-info>"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'PackageInfo'
+            path.write_text(info)
+            out = subprocess.run(['python3', '-c', code, str(path)], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out.split(), ['org.humanitylabs.wizard.mvp.install', '0.8.77', '/Applications', 'WizardOS.app'])
+
+    def test_notary_prints_apples_log_and_a_refused_dmg_without_installer_identity_ships_unsigned(self):
+        """wizard-os#680 dry run 48465902630: Apple answered Invalid for the DMG (it holds the unsigned Install WizardOS
+        package) and the run neither said why nor released. Apple's log is printed; without a Developer ID Installer
+        identity the DMG falls back to unsigned around the notarized app; with one, a refusal still fails the release."""
+        script = self.notarize_script()
+        start = script.index('          nkey=(')
+        end = script.index('\n', script.index('          notary() {'))
+        funcs = '\n'.join(line[10:] for line in script[start:end].splitlines())
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / 'xcrun'
+            fake.write_text('#!/bin/bash\nif [[ "$2" == submit ]]; then echo "{\\"id\\":\\"abc-1\\",\\"status\\":\\"$STATUS\\"}"; '
+                            'else echo "LOG $*"; fi\n')
+            fake.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + ':' + os.environ['PATH'], RUNNER_TEMP=tmp,
+                       APPLE_NOTARY_KEY_ID='k', APPLE_NOTARY_ISSUER='i')
+            def run(status, call):
+                return subprocess.run(['bash', '-c', 'set -euo pipefail\n' + funcs + '\n' + call],
+                                      capture_output=True, text=True, env=dict(env, STATUS=status))
+            ok = run('Accepted', 'notary_try x.dmg; echo rc=$?')
+            self.assertIn('rc=0', ok.stdout)
+            self.assertNotIn('LOG', ok.stdout)
+            bad = run('Invalid', 'if notary_try x.dmg; then echo rc=0; else echo rc=1; fi')
+            self.assertIn('rc=1', bad.stdout)
+            self.assertIn('LOG notarytool log abc-1', bad.stdout)
+            hard = run('Invalid', 'notary x.zip; echo after')
+            self.assertNotEqual(hard.returncode, 0)
+            self.assertNotIn('after', hard.stdout)
+            self.assertIn('::error::Apple did not accept x.zip', hard.stdout)
+        self.assertIn('if notary_try "$dmg"; then', script)
+        fallback = script.split('elif [[ -z "$INST" ]]; then', 1)[1].split('          fi\n', 1)[0]
+        self.assertIn('mv "$RUNNER_TEMP/unsigned.dmg" "$dmg"', fallback)
+        self.assertIn('::error::Apple did not accept $dmg', fallback.split('else', 1)[1])
+
     def test_publish_waits_for_the_launch_test(self):
         """try-wizard#241: a build that hangs or won't open on a fresh Mac is never published, so never promoted."""
         publish = jobs()['publish']
