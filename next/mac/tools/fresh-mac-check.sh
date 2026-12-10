@@ -68,10 +68,33 @@ with open(out, 'a') as f:
 PY
   echo "RESULT $1 $2 $3"
 }
+QA_POST=${QA_POSTER:-/tmp/wizard-mvp-qa-post}   # the poster qa.sh builds (tests point it elsewhere)
 qa() { bash "$HERE/qa.sh" "$1"; }
-state_json() { /tmp/wizard-mvp-qa-post state >/dev/null 2>&1; sleep 0.3; cat /tmp/wizard-mvp-qa-state.json 2>/dev/null || echo '{}'; }
+state_json() { "$QA_POST" state >/dev/null 2>&1; sleep 0.3; cat /tmp/wizard-mvp-qa-state.json 2>/dev/null || echo '{}'; }
 state() { state_json | python3 -c "import json,sys;d=json.load(sys.stdin);print(d.get('overlayHidden'),'|',d.get('title',''),'|',d.get('subtitle',''),'|',d.get('url',''))" 2>/dev/null; }
-snap() { qa "snapshot /tmp/fmc-$1.png"; sleep 2; mv -f "/tmp/fmc-$1.png" "$EV/$1.png" 2>/dev/null || true; }
+# snap <name>: the window's own picture (QA hook); when the window can't take one (frozen, or the hook unreachable), a
+# picture of the whole screen that does not go through the app (try-wizard#404: 9 runs left no picture at all).
+snap() {
+  qa "snapshot /tmp/fmc-$1.png"; sleep 2
+  mv -f "/tmp/fmc-$1.png" "$EV/$1.png" 2>/dev/null || screencapture -x "$EV/$1-screen.png" 2>/dev/null || true
+}
+app_pid() { pgrep -f '/WizardOS.app/Contents/MacOS/Wizard$' | head -1; }
+# The QA poster itself works (built and able to post): without it the test can't see the window (a TEST-FAULT).
+poster_ok() { [ -x "$QA_POST" ] && "$QA_POST" ping >/dev/null 2>&1; }
+# diagnose <name>: what a person would look at when the window does not answer (try-wizard#404): the whole screen, where
+# the app's main thread is (sample), which Wizard processes run from where, and what the data home holds.
+diagnose() {
+  mkdir -p "$EV/support"
+  screencapture -x "$EV/$1-screen.png" 2>/dev/null || echo "screencapture failed" >> "$EV/support/$1-diagnose.txt"
+  local pid; pid=$(app_pid)
+  { echo "== $(date -u +%FT%TZ) $1"; echo "HOME=$HOME; account home: $(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+    echo "app pid: ${pid:-none}"; echo "== Wizard processes"; ps -axo pid,ppid,etime,stat,command | grep -i '[W]izard'
+    echo "== QA poster"; ls -la "$QA_POST"* 2>&1; poster_ok && echo "poster runs: yes" || echo "poster runs: NO"
+    echo "== QA state file"; ls -la /tmp/wizard-mvp-qa-state.json 2>&1
+    echo "== data home $AS"; ls -laR "$AS" 2>&1 | grep -v '^total' | head -80; } >> "$EV/support/$1-diagnose.txt" 2>&1
+  [ -n "$pid" ] && sample "$pid" 5 -file "$EV/support/$1-sample.txt" >/dev/null 2>&1
+  echo "diagnosed $1: $(ls "$EV/$1-screen.png" "$EV/support/$1-sample.txt" 2>/dev/null | xargs -n1 basename 2>/dev/null | tr '\n' ' ')"
+}
 guest() { bash "$HERE/qa-guest.sh" "$1"; }
 # Is the setup field <id> shown in the window? Asks the page through the app's QA hook (qa.sh eval). 0 shown, 1 not,
 # 2 can't tell; a JavaScript error or no answer from the hook counts in QA_FAULTS (a test-side problem).
@@ -97,7 +120,14 @@ keep_files() {
   cp "$AS/updates/"*.json "$EV/support/" 2>/dev/null
   cp "$AS/host-status.json" "$EV/support/" 2>/dev/null
   cp "$AS/os/manifest.json" "$EV/support/disk-manifest.json" 2>/dev/null
-  tail -400 "$AS/logs/host.log" > "$EV/support/host.log.tail" 2>/dev/null
+  # Every log the app and its Host wrote (host.log, console.log, app-hang.log and its samples), try-wizard#404.
+  if [ -d "$AS/logs" ]; then
+    mkdir -p "$EV/support/logs"; cp -R "$AS/logs/." "$EV/support/logs/" 2>/dev/null
+    tail -400 "$AS/logs/host.log" > "$EV/support/host.log.tail" 2>/dev/null || echo "no $AS/logs/host.log" > "$EV/support/host.log.tail"
+  else
+    echo "no logs folder in the data home $AS (the app and its Host wrote no log there)" > "$EV/support/host.log.tail"
+  fi
+  ls -laR "$AS" 2>&1 | grep -v '^total' | head -200 > "$EV/support/data-home.txt"
   # The guest's private updater log (#295: it was lost with the disk at cleanup).
   guest 'tail -300 /var/log/wizard/updater.log 2>/dev/null; ls -la /var/log/wizard 2>/dev/null' > "$EV/support/guest-updater.log" 2>/dev/null
 }
@@ -143,8 +173,8 @@ PY
 }
 
 echo "== Fresh Mac check $(date -u +%FT%TZ) on $(hostname -s), macOS $(sw_vers -productVersion), feed $FEED_URL"
-bash "$HERE/qa.sh" state >/dev/null 2>&1   # compiles the QA poster once
-QA_TOOL=yes; [ -x /tmp/wizard-mvp-qa-post ] || QA_TOOL=no   # without it the test can't see the window (a TEST-FAULT)
+bash "$HERE/qa.sh" state >/dev/null 2>&1   # builds the QA poster once (qa.sh rebuilds it only when its source changes)
+QA_TOOL=yes; poster_ok || QA_TOOL=no   # without it the test can't see the window (a TEST-FAULT)
 
 # The disk a fresh Mac gets (the feed), read first: it picks the saved installed Mac to start from.
 curl -fsS -m 30 "$FEED_URL" > "$EV/feed.json" && python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print("disk feed:",{k:d.get(k) for k in ("version","bytes","minAppBuild")})' "$EV/feed.json"
@@ -160,6 +190,7 @@ clone_tree() { rm -rf "$2"; mkdir -p "$(dirname "$2")"; cp -cR "$1" "$2" 2>/dev/
 echo "== stop any Wizard; wipe WizardOS, logs, prefs and the files-folder choice (a brand-new Mac)"
 stop_wizard
 rm -rf "$AS"
+rm -f /tmp/wizard-mvp-qa-state.json   # so "the window answered" means this run's app answered (try-wizard#404)
 defaults delete org.humanitylabs.wizard.mvp >/dev/null 2>&1 || true
 if snap_fresh; then
   START_MODE="from the saved installed Mac (disk $DISK_VERSION, saved $(date -u -r "$SNAP/ready" +%F 2>/dev/null))"
@@ -199,15 +230,21 @@ launch_window() {
   fmw_until 60 1 sh -c 'pgrep -f "/WizardOS.app/Contents/MacOS/Wizard$" >/dev/null' || true
   sleep 2; qa choose-this-mac; sleep 2; [ "$tag" = 1 ] && snap 0-files-folder-prompt
   T0=$(now); qa files-folder
-  BOOT_OK=no; BOOT_WHY=""
+  BOOT_OK=no; BOOT_WHY=""; local silent_diag="" last_poke=$T0
   while :; do
     s=$(state); [ "$s" != "$seen" ] && { echo "$(since "$T0")s $s"; seen="$s"; }
+    # The window has not answered its QA hook (no state file): once after 60 s, look at the screen and the main thread;
+    # every 2 min answer the two prompts again, as a person clicks again on a window that seems stuck.
+    if [ ! -s /tmp/wizard-mvp-qa-state.json ]; then
+      python3 -c "import time,sys;sys.exit(0 if time.time()-$T0>60 else 1)" && [ -z "$silent_diag" ] && { silent_diag=1; diagnose "$tag-silent-60s"; }
+      python3 -c "import time,sys;sys.exit(0 if time.time()-$last_poke>120 else 1)" && { last_poke=$(now); qa choose-this-mac; qa files-folder; }
+    fi
     case "$s" in *"didn't go in"*|*"Putting WizardOS back"*) [ -n "$ROLLBACK_SEEN" ] || { ROLLBACK_SEEN="$s"; snap "$tag-rollback-screen"; };; esac
     case "$s" in *"Setting up"*) [ -f "$EV/$tag-download.png" ] || snap "$tag-download";; esac
-    case "$s" in True*) BOOT_OK=yes; return;; *"Get WizardOS"*|*"Couldn"*) BOOT_WHY="the window stopped at: $s"; snap "$tag-boot-failure"; return;; esac
+    case "$s" in True*) BOOT_OK=yes; return;; *"Get WizardOS"*|*"Couldn"*) BOOT_WHY="the window stopped at: $s"; snap "$tag-boot-failure"; diagnose "$tag-boot-failure"; return;; esac
     # Still on the folder or Mac prompt after a minute: answer it again, as a person would click it again.
     case "$s" in *"Choose"*|*"folder"*|*"Where"*) python3 -c "import time,sys;sys.exit(0 if time.time()-$T0>60 else 1)" && { qa choose-this-mac; qa files-folder; };; esac
-    python3 -c "import time,sys;sys.exit(0 if time.time()-$T0<${QA_TIMEOUT:-2400} else 1)" || { BOOT_WHY="no setup page in the window after ${QA_TIMEOUT:-2400}s (last: $s)"; snap "$tag-boot-timeout"; return; }
+    python3 -c "import time,sys;sys.exit(0 if time.time()-$T0<${QA_TIMEOUT:-2400} else 1)" || { BOOT_WHY="no setup page in the window after ${QA_TIMEOUT:-2400}s (last: $s)"; snap "$tag-boot-timeout"; diagnose "$tag-boot-timeout"; return; }
     sleep 1
   done
 }
@@ -215,15 +252,29 @@ echo "== launch, On this Mac, Use ~/Wizard ($START_MODE)"
 if [ "$QA_TOOL" = no ]; then result boot TEST-FAULT "the QA poster (qa.sh) could not be built on this runner, so the test cannot see the window"; finish; fi
 launch_window 1
 if [ "$BOOT_OK" != yes ]; then
-  [ -z "$(state | tr -d ' |')" ] && result boot TEST-FAULT "the window's QA hook never answered (state empty): $BOOT_WHY" || result boot FAIL "$BOOT_WHY"
+  # The window never answered its QA hook (no state file all run). It used to be compared with an empty string while
+  # state prints "None | | |", so it was never seen (try-wizard#404). A poster that can't run is the test's fault; a
+  # working poster and an app that never answers is a window that does not respond: a product FAIL, with the screen
+  # and the main thread's sample in the evidence.
+  if [ ! -s /tmp/wizard-mvp-qa-state.json ]; then
+    if ! poster_ok; then result boot TEST-FAULT "the QA poster stopped working, so the test could not reach the window: $BOOT_WHY"
+    elif [ -z "$(app_pid)" ]; then result boot FAIL "the app quit during first launch (no Wizard process left): $BOOT_WHY"
+    else result boot FAIL "the window never answered (QA hook silent while the app ran; screen and main-thread sample in support/): $BOOT_WHY"; fi
+  else
+    result boot FAIL "$BOOT_WHY"
+  fi
   finish
 fi
-fmw_until 120 3 sh -c "[ \"\$(curl -s -o /dev/null -m 20 -w '%{http_code}' '$U/wizard/health')\" = 200 ]"
+# Setup shows in the window as soon as the app starts (the page the app carries, try-wizard#341) while the disk still
+# downloads and boots, so /wizard/health gets the rest of the boot budget, not 2 min (try-wizard#404: from zero it
+# never could pass).
+HEALTH_LEFT=$(python3 -c "import time;print(max(120,int(${QA_TIMEOUT:-2400}-(time.time()-$T0))))")
+fmw_until "$HEALTH_LEFT" 5 sh -c "[ \"\$(curl -s -o /dev/null -m 20 -w '%{http_code}' '$U/wizard/health')\" = 200 ]"
 H=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$U/wizard/health")
 DISK=$(python3 -c "import json;d=json.load(open('$AS/os/manifest.json'));print(d.get('version'),d.get('wizardos_release') or d.get('release') or '')" 2>/dev/null)
 snap 2-setup-in-window
 [ "$H" = 200 ] && result boot PASS "disk $DISK booted ($START_MODE); setup in the window after $(since "$T0")s; /wizard/health 200" \
-               || result boot FAIL "setup showed after $(since "$T0")s but /wizard/health answered $H for 2 min"
+               || { result boot FAIL "setup showed but /wizard/health still answered $H after $(since "$T0")s (waited ${HEALTH_LEFT}s for it)"; diagnose 2-no-health; }
 
 # ---- guest ----
 echo "== bundled guest update: wait for it to finish (transaction.json)"

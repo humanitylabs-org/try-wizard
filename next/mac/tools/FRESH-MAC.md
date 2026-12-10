@@ -44,6 +44,15 @@ messenger). Guest-side scenarios for the same flow are `next/guest/fresh-guest-s
 - Verdicts: PASS (exit 0), FAIL (1), BLOCKED (2), TEST-FAULT (3). Evidence: the `fresh-mac-check-evidence` artifact
   (`VERDICT.md`, `results.json`, screenshots, host and guest updater logs) and `Acceptance/fresh-mac-check/run-<id>/`
   on Thales.
+- **A window that does not answer** (try-wizard#404). When the window can't take its own picture, `snap` takes one of
+  the whole screen (`<name>-screen.png`). When the window's QA hook stays silent for 60 s, and at any boot failure,
+  `support/<name>-diagnose.txt` lists the Wizard processes, the QA poster and the data home, and
+  `support/<name>-sample.txt` is a `sample` of the app (where its main thread is). `support/logs/` holds every file of
+  the data home's `logs/` (host.log, console.log, app-hang.log); `support/data-home.txt` lists the data home. A silent
+  window with a working poster is a product FAIL (filed); a poster that can't run is TEST-FAULT. `qa.sh` builds the
+  poster once and rebuilds it only when its source changes.
+- **Boot waits for the disk.** Setup shows in the window within seconds (the page the app carries) while the disk still
+  downloads and boots, so `/wizard/health` gets the rest of the 40-minute boot budget.
 
 ## Changing the setup flow
 

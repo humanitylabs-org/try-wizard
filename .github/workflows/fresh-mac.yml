@@ -198,8 +198,10 @@ jobs:
           # One fresh-Mac run at a time on Thales (Thales's shared worker lock; other heavy jobs take it too).
           # The saved installed Mac lives on the media disk next to the data home (same volume: APFS clones are instant).
           export SNAPSHOT_DIR="$MEDIA/WizardCI/fresh-mac-snapshot"
-          lockf -k -t 3600 "$MEDIA/AndroidBuilds/worker.lock" bash next/mac/tools/fresh-mac-check.sh "$DMG" "$EV"
-          rc=$?
+          # run: steps are `bash -e {0}`, and `set -uo pipefail` does not turn -e off: a bare non-zero exit here stopped
+          # the step before the verdict line, so file-bug never ran on a FAIL (try-wizard#404). Catch the code instead.
+          rc=0
+          lockf -k -t 3600 "$MEDIA/AndroidBuilds/worker.lock" bash next/mac/tools/fresh-mac-check.sh "$DMG" "$EV" || rc=$?
           cat "$EV/VERDICT.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
           verdict=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["verdict"])' "$EV/results.json" 2>/dev/null || echo TEST-FAULT)
           # No results.json: the check script itself died before its verdict, so it is the test's fault (never filed).
