@@ -112,15 +112,41 @@ MAC_STUBS = {
     'pkill': 'exit 0',
     'pgrep': 'case "$*" in *WizardOS.app*) [ -n "$FAKE_APP_RUNNING" ] && echo 4242 && exit 0;; esac; exit 1',
     'screencapture': 'touch "${@: -1}"',
-    'sample': 'while [ $# -gt 0 ]; do [ "$1" = -file ] && echo "Call graph: main thread" > "$2"; shift; done',
+    'sample': ('while [ $# -gt 0 ]; do [ "$1" = -file ] && { if [ -n "$FAKE_SAMPLE" ]; then cp "$FAKE_SAMPLE" "$2"; '
+               'else echo "Call graph: main thread" > "$2"; fi; }; shift; done'),
+    'diskutil': '[ -n "$FAKE_DISKUTIL" ] && printf "%s\\n" "$FAKE_DISKUTIL"',
     'dscl': 'echo "NFSHomeDirectory: /Users/runner"',
     'curl': 'exit 7',
 }
 
 
+EXTERNAL = '   Volume Name:               Media\n   Protocol:                  USB\n   Device Location:           External\n   Removable Media:           Fixed'
+INTERNAL = '   Volume Name:               Data\n   Protocol:                  Apple Fabric\n   Device Location:           Internal\n   Removable Media:           Fixed'
+# Trimmed from support/1-boot-timeout-sample.txt of run 48690228228 (WizardOS 0.8.77, build 388).
+STUCK_IN_MKDIR = """Analysis of sampling Wizard (pid 4242) every 1 millisecond
+Call graph:
+    3896 Thread_48198106   DispatchQueue_1: com.apple.main-thread  (serial)
+    + 3896 start  (in dyld) + 7184  [0x187669d54]
+    +   3896 AppDelegate.applicationDidFinishLaunching(_:)  (in Wizard) + 2040  [0x100500944]
+    +     3896 WizardUpdater.watchOSUpdates()  (in Wizard) + 272  [0x1004c18dc]
+    +       3896 WizardUpdater.writeActivity()  (in Wizard) + 596  [0x1004c1cdc]
+    +         3896 _mkpath  (in libsystem_c.dylib) + 100  [0x1878df6f0]
+    +           3896 mkdirat  (in libsystem_kernel.dylib) + 8  [0x187a037ac]
+    3896 Thread_48198179: com.apple.NSEventThread
+    + 3896 thread_start  (in libsystem_pthread.dylib) + 8  [0x187a3ec1c]
+    +   3896 mach_msg2_trap  (in libsystem_kernel.dylib) + 8  [0x187a00c34]
+"""
+
+
 class SilentWindowIsDiagnosed(unittest.TestCase):
-    def run_check(self, tmp, fail_build=False, app_running=True):
+    def run_check(self, tmp, fail_build=False, app_running=True, sample=None, disk=None):
         tmp = Path(tmp)
+        extra = {}
+        if sample is not None:
+            (tmp / 'sample.txt').write_text(sample)
+            extra = dict(FAKE_SAMPLE=str(tmp / 'sample.txt'), QA_SILENT='1', QA_TIMEOUT='12')
+        if disk is not None:
+            extra['FAKE_DISKUTIL'] = disk
         bin_ = tmp / 'bin'
         bin_.mkdir()
         for name, body in MAC_STUBS.items():
@@ -134,6 +160,7 @@ class SilentWindowIsDiagnosed(unittest.TestCase):
         env = dict(os.environ, PATH=f'{bin_}:{os.environ["PATH"]}', HOME=str(home), FAKE=str(tmp),
                    QA_POSTER=str(tmp / 'poster'), QA_TIMEOUT='4', FEED_URL='http://127.0.0.1:9/none.json',
                    FAKE_APP_RUNNING='1' if app_running else '')
+        env.update(extra)
         ev = tmp / 'ev'
         r = subprocess.run(['bash', str(CHECK), str(tmp / 'x.dmg'), str(ev)], env=env, capture_output=True,
                            text=True, timeout=120)
@@ -166,6 +193,34 @@ class SilentWindowIsDiagnosed(unittest.TestCase):
             r, ev = self.run_check(tmp, fail_build=True)
             res = json.loads((ev / 'results.json').read_text())
             self.assertEqual((r.returncode, res['verdict']), (3, 'TEST-FAULT'), r.stdout + r.stderr)
+
+    def boot(self, ev):
+        return next(s for s in json.loads((ev / 'results.json').read_text())['steps'] if s['step'] == 'boot')
+
+    def test_main_thread_held_in_mkdir_on_an_external_disk_is_blocked(self):
+        # Run 48690228228 on Thales: 40 minutes in mkdirat behind macOS's removable-volume prompt; never a WizardOS bug.
+        with tempfile.TemporaryDirectory() as tmp:
+            r, ev = self.run_check(tmp, sample=STUCK_IN_MKDIR, disk=EXTERNAL)
+            res = json.loads((ev / 'results.json').read_text())
+            self.assertEqual((r.returncode, res['verdict'], self.boot(ev)['verdict']), (2, 'BLOCKED', 'BLOCKED'),
+                             r.stdout + r.stderr)
+            self.assertIn('macOS is waiting for permission', self.boot(ev)['detail'])
+            self.assertIn('mkdirat', self.boot(ev)['detail'])
+            self.assertEqual(res['product_failed'], [])
+            self.assertFalse((ev / 'support/1-boot-timeout-sample.txt').exists(), 'it waited out the whole boot budget')
+            diag = (ev / 'support/1-silent-60s-diagnose.txt').read_text()
+            self.assertRegex(diag, r'Device Location: +External')
+
+    def test_the_same_hang_on_the_internal_disk_is_a_product_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, ev = self.run_check(tmp, sample=STUCK_IN_MKDIR, disk=INTERNAL)
+            self.assertEqual((r.returncode, self.boot(ev)['verdict']), (1, 'FAIL'), r.stdout + r.stderr)
+            self.assertIn('the window never answered', self.boot(ev)['detail'])
+
+    def test_a_main_thread_waiting_elsewhere_on_an_external_disk_is_a_product_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r, ev = self.run_check(tmp, sample=STUCK_IN_MKDIR.replace('mkdirat', 'mach_msg2_trap'), disk=EXTERNAL)
+            self.assertEqual((r.returncode, self.boot(ev)['verdict']), (1, 'FAIL'), r.stdout + r.stderr)
 
     def test_health_gets_the_rest_of_the_boot_budget(self):
         src = CHECK.read_text()
