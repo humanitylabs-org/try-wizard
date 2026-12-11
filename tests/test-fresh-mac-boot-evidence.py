@@ -172,6 +172,13 @@ class SilentWindowIsDiagnosed(unittest.TestCase):
         self.assertNotIn('fmw_until 120 3 sh -c', src)
         self.assertRegex(src, re.escape('fmw_until "$HEALTH_LEFT" 5 sh -c'))
 
+    def test_every_launch_clears_the_previous_state_file(self):
+        # A relaunch (launch_window 9) must not read the earlier launch's state as "the window answered".
+        src = CHECK.read_text()
+        body = src[src.index('launch_window() {'):]
+        body = body[:body.index('\n}\n')]
+        self.assertLess(body.index('rm -f /tmp/wizard-mvp-qa-state.json'), body.index('open "$APP"'))
+
 
 if __name__ == '__main__':
     unittest.main()
