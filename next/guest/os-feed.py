@@ -11,21 +11,34 @@
       --public-build names the live Mac app build (the workflow leaves it empty while a release-blocker is open),
       os/latest.json switches right away (the promote rules below, without copying or reading the parts back again).
       A tester disk (any other release) goes to os-beta/ only. Off: os-beta only.
+      --candidate (os-beta only; os-image.yml input `wizardos`): a PROMOTION CANDIDATE, built for the WizardOS release
+      about to go For everyone BEFORE releases/stable moves (its wizardosRelease must be above stable). Its parts go
+      to os-beta/ and os/<version>/, then os-beta/latest.json and os/candidate.json; os/latest.json stays until
+      stable reaches that release, when `promote` switches it (release-promote fires repository_dispatch
+      wizardos-stable-moved; the 6-hourly train is the backstop). So a fresh Mac never lands on an older disk than
+      For everyone and never needs a WizardOS update at first setup (Miguel, 11 Dec 2026).
 
   os-feed.py plan --event <github event> [--schedule <cron>] --nightly <cron> [--version <x.y.z|next>]
+                  [--wizardos <x.y.z>]
       Which disk this run builds (try-wizard#338), written as version=<x.y.z or empty> to GITHUB_OUTPUT. The nightly
       schedule and a manual `next` take the next free version: one above os/ and os-beta/latest.json, skipping any
       version already published on os/, os-beta/ or os-dryrun/. A typed version must be 0.6.0+ and unpublished.
       The 6-hourly train also builds one when WizardOS releases/stable (its public mirror, WIZARDOS_STABLE_URL) is
       above the wizardosRelease of both os/ and os-beta/latest.json: a new Mac gets the current WizardOS and its
       first-setup update has next to nothing to do. An empty manual run builds nothing.
+      --wizardos: build a promotion candidate for that WizardOS release (needs a version; the release must be in the
+      public mirror and not older than stable); written as wizardos=<x.y.z> to GITHUB_OUTPUT. While a fresh candidate
+      above stable is staged (os/candidate.json, under CANDIDATE_HOURS old), scheduled runs build no disk: a nightly
+      disk from the older stable would take os/ past the candidate's disk version and strand it.
 
-  os-feed.py promote --public-build <build of the live mac/appcast.xml>
-      The release train for the disk, like mac/: takes os-beta/latest.json when its version is above os/latest.json and
+  os-feed.py promote --public-build <build of the live mac/appcast.xml> [--expect-stable <x.y.z>]
+      The release train for the disk, like mac/: takes os-beta/latest.json (or the staged os/candidate.json, whichever
+      is the newest disk carrying WizardOS For everyone) when its version is above os/latest.json and
       the public Mac app already accepts it (the feed's minAppBuild <= --public-build; older apps refuse a disk newer
       than 0.4.0). Copies the parts to os/<version>/ (server side), checks them through the public domain, keeps the
       feed it replaces as os/rollback/latest-before-<version>.json (put it back to undo), then writes os/latest.json
-      last. Nothing due: says why and exits 0.
+      last. Nothing due: says why and exits 0. --expect-stable (repository_dispatch wizardos-stable-moved): first wait
+      up to STABLE_WAIT seconds for the public stable pointer to show that release (raw.githubusercontent caches ~5 min).
 
 Environment: DOWNLOADS (https://downloads.aiwizards.com), BUCKET (aiwizards-downloads), CLOUDFLARE_ACCOUNT_ID and the
 temporary R2 S3 credentials (AWS_*) of environment mac-publish, used through the runner's `aws` CLI. ENDPOINT overrides
@@ -59,6 +72,12 @@ SETUP_APP_BUILD = 355
 # Parts uploaded (and read back) at once. One part is one put-object of up to 240 MiB; one slow request no longer
 # holds up the other parts (the 0.6.10 publish spent 7 of its 13 minutes on one part).
 PARALLEL = max(1, int(os.environ.get("PARALLEL", "4")))
+# A staged promotion candidate (os/candidate.json) older than this no longer holds the scheduled builds: its promotion
+# was dropped or never came.
+CANDIDATE_HOURS = float(os.environ.get("CANDIDATE_HOURS", "48"))
+CANDIDATE = "os/candidate.json"
+# promote --expect-stable: how long to wait for the public stable pointer to show the promoted release.
+STABLE_WAIT = int(os.environ.get("STABLE_WAIT", "600"))
 
 
 class Refused(Exception):
@@ -230,7 +249,8 @@ def upload_part(s3: S3, feed_dir: Path, row: dict, key: str, tmp: Path) -> None:
     say(f"Published {DOWNLOADS}/{key} ({row['bytes']} bytes, sha256 checked)")
 
 
-def publish(feed_dir: Path, channel: str, tmp: Path, public: str = "off", public_build=None) -> None:
+def publish(feed_dir: Path, channel: str, tmp: Path, public: str = "off", public_build=None,
+            candidate: bool = False) -> None:
     if channel not in CHANNELS:
         raise Refused(f"channel must be one of {', '.join(CHANNELS)}")
     feed_path = feed_dir / "latest.json"
@@ -244,9 +264,23 @@ def publish(feed_dir: Path, channel: str, tmp: Path, public: str = "off", public
         local = feed_dir / row["url"].split("/", 1)[1]
         if not local.is_file() or local.stat().st_size != row["bytes"] or sha256(local) != row["sha256"]:
             raise Refused(f"{local} does not match latest.json")
+    staged = False
+    if candidate:
+        stable, release = read_stable(tmp), feed.get("wizardosRelease") or ""
+        if not stable:
+            raise Refused(f"WizardOS stable is unreadable ({STABLE_URL}): cannot tell whether disk {version} "
+                          f"(WizardOS {release or '?'}) is a promotion candidate")
+        if not re.fullmatch(r"\d+\.\d+\.\d+", release) or version_tuple(release) < version_tuple(stable):
+            raise Refused(f"candidate disk {version} carries WizardOS {release or '?'}, older than For everyone "
+                          f"({stable}): build it from a newer release")
+        staged = channel == "os-beta" and release != stable
+        if release == stable:
+            say(f"Candidate disk {version} carries WizardOS {release}, already For everyone: a promotion disk.")
+        elif not staged:
+            say(f"Dry run: candidate disk {version} (WizardOS {release}) would be staged on os/; {channel}/ only.")
     # Straight to os/ too (no promote copy) only for a promotion disk on the real channel.
-    direct = public == "auto" and channel == "os-beta" and carries_stable(feed, tmp)
-    channels = [channel] + (["os"] if direct else [])
+    direct = not staged and public == "auto" and channel == "os-beta" and carries_stable(feed, tmp)
+    channels = [channel] + (["os"] if direct or staged else [])
     s3 = S3(tmp)
     jobs = [(row, f"{c}/{row['url']}") for row in rows for c in channels]
     t0 = time.time()
@@ -259,6 +293,13 @@ def publish(feed_dir: Path, channel: str, tmp: Path, public: str = "off", public
     s3.put(key, feed_path, "application/json", "no-store", sha256(feed_path))
     check_public(key, feed_path.stat().st_size, sha256(feed_path), tmp)
     say(f"Published {DOWNLOADS}/{key}: WizardOS disk {version} for Mac (needs Mac app build {feed['minAppBuild']}+)")
+    if staged:
+        s3.put(CANDIDATE, feed_path, "application/json", "no-store", sha256(feed_path))
+        check_public(CANDIDATE, feed_path.stat().st_size, sha256(feed_path), tmp)
+        say(f"STAGED: disk {version} for WizardOS {feed['wizardosRelease']} is in os/{version}/ and {DOWNLOADS}/"
+            f"{CANDIDATE}; os/latest.json stays until For everyone reaches {feed['wizardosRelease']}, then `promote` "
+            f"switches it (release-promote notifies this workflow; the 6-hourly train is the backstop).")
+        return
     if not direct:
         return
     if public_build is None:
@@ -268,21 +309,64 @@ def publish(feed_dir: Path, channel: str, tmp: Path, public: str = "off", public
     promote(public_build, tmp, verified={f"os/{row['url']}" for row in rows})
 
 
-def promote(public_build: int, tmp: Path, verified=frozenset()) -> bool:
-    beta, beta_raw = fetch_json("os-beta/latest.json", tmp)
-    if beta is None:
-        say("No os-beta/latest.json: nothing to promote.")
-        return False
-    version = check_feed(beta)
+def wait_for_stable(want: str, tmp: Path) -> None:
+    """repository_dispatch wizardos-stable-moved: the public stable pointer (raw.githubusercontent, cached ~5 min)
+    may still name the old release for a few minutes after the promotion merged. Wait for <want>, then go on either
+    way (promote itself reads stable again and fails closed)."""
+    version_tuple(want)
+    end = time.time() + STABLE_WAIT
+    while True:
+        now = read_stable(tmp)
+        if now and version_tuple(now) >= version_tuple(want):
+            say(f"WizardOS For everyone reads {now} (expected {want}).")
+            return
+        if time.time() >= end:
+            say(f"WizardOS For everyone still reads {now or 'unreadable'} after {STABLE_WAIT}s (expected {want}).")
+            return
+        time.sleep(20)
+
+
+def candidate_feed(tmp: Path, live_version: str):
+    """The staged promotion candidate (os/candidate.json) when it is a newer disk than os/; (None, None) otherwise."""
+    try:
+        feed, raw = fetch_json(CANDIDATE, tmp)
+        if feed is None or version_tuple(check_feed(feed)) <= version_tuple(live_version):
+            return None, None
+        return feed, raw
+    except Refused as e:
+        say(f"Ignoring {CANDIDATE}: {e}")
+        return None, None
+
+
+def promote(public_build: int, tmp: Path, verified=frozenset(), expect_stable: str = "") -> bool:
+    if expect_stable:
+        wait_for_stable(expect_stable, tmp)
     live, _ = fetch_json("os/latest.json", tmp)
     live_version = (live or {}).get("version", "0.0.0")
-    if version_tuple(version) <= version_tuple(live_version):
-        say(f"os/latest.json already serves {live_version} (tester disk {version}): nothing to promote.")
+    beta, beta_raw = fetch_json("os-beta/latest.json", tmp)
+    cand, cand_raw = candidate_feed(tmp, live_version)
+    if beta is None and cand is None:
+        say("No os-beta/latest.json: nothing to promote.")
+        return False
+    # The newest disk that carries WizardOS For everyone: os-beta/latest.json, or the staged candidate (a nightly
+    # tester disk may have replaced os-beta/latest.json since the candidate was staged).
+    rows_ = [(f, r, k) for f, r, k in ((beta, beta_raw, "os-beta"), (cand, cand_raw, "candidate")) if f is not None]
+    for f, _r, _k in rows_:
+        check_feed(f)
+    rows_.sort(key=lambda x: version_tuple(x[0]["version"]), reverse=True)
+    newer = [x for x in rows_ if version_tuple(x[0]["version"]) > version_tuple(live_version)]
+    if not newer:
+        say(f"os/latest.json already serves {live_version} (tester disk {rows_[0][0]['version']}): nothing to promote.")
         return False
     # os/ serves WizardOS For everyone only: a disk carrying another release (a testers cut) stays on os-beta/.
-    if not carries_stable(beta, tmp):
-        say(f"HELD: disk {version} is not a promotion disk; os/latest.json stays {live_version}.")
+    pick = next((x for x in newer if carries_stable(x[0], tmp)), None)
+    if pick is None:
+        say(f"HELD: disk {newer[0][0]['version']} is not a promotion disk; os/latest.json stays {live_version}.")
         return False
+    beta, beta_raw, source = pick
+    version = beta["version"]
+    if source == "candidate":
+        say(f"Promoting the staged candidate disk {version} (WizardOS {beta.get('wizardosRelease')}).")
     needs = max(beta["minAppBuild"], SETUP_APP_BUILD)
     if needs > public_build:
         say(f"HELD: tester disk {version} needs Mac app build {needs}+, the public app is build "
@@ -291,7 +375,7 @@ def promote(public_build: int, tmp: Path, verified=frozenset()) -> bool:
     rows = parts_of(beta, version)
     s3 = S3(tmp)
     for row in rows:
-        src, key = f"os-beta/{row['url']}", f"os/{row['url']}"
+        src, key = f"os-beta/{row['url']}", f"os/{row['url']}"   # a staged candidate is already in os/
         head = s3.head(key)
         if head is not None:
             if not same_object(head, row["bytes"], row["sha256"]):
@@ -337,11 +421,11 @@ def published(version: str) -> list:
 
 
 def next_version(tmp: Path) -> str:
-    """One above the public and the tester disk (never below 0.6.0), skipping any version already used on os/,
+    """One above the public, the tester and a staged candidate disk (never below 0.6.0), skipping any version used on os/,
     os-beta/ or os-dryrun/ (dry runs try any number, so they never set the next one)."""
     top = (0, 6, 0)
-    for channel in ("os", "os-beta"):
-        feed, _ = fetch_json(f"{channel}/latest.json", tmp)
+    for key in ("os/latest.json", "os-beta/latest.json", CANDIDATE):
+        feed, _ = fetch_json(key, tmp)
         try:
             top = max(top, version_tuple((feed or {}).get("version", "0.0.0")))
         except Refused:
@@ -355,13 +439,75 @@ def next_version(tmp: Path) -> str:
     raise Refused(f"no free disk version above {'.'.join(map(str, top))}")
 
 
-def plan(event: str, schedule: str, nightly: str, wanted: str, tmp: Path) -> str:
+def staged_candidate(tmp: Path):
+    """(candidate release, disk version) when a promotion candidate above WizardOS stable is staged in os/ and is
+    younger than CANDIDATE_HOURS; None otherwise (none, promoted, stale, or stable unreadable)."""
+    try:
+        feed, _ = fetch_json(CANDIDATE, tmp)
+        live, _ = fetch_json("os/latest.json", tmp)
+    except Refused:
+        return None
+    if not feed:
+        return None
+    release, version = feed.get("wizardosRelease") or "", feed.get("version") or ""
+    stable = read_stable(tmp)
+    try:
+        if not stable or version_tuple(release) <= version_tuple(stable):
+            return None
+        if version_tuple(version) <= version_tuple((live or {}).get("version", "0.0.0")):
+            return None
+    except Refused:
+        return None
+    r = subprocess.run(["curl", "-sS", "-I", "-o", "/dev/null", "-w", "%header{last-modified}",
+                        f"{DOWNLOADS}/{CANDIDATE}?v={os.environ.get('GITHUB_RUN_ID', 'local')}-{int(time.time())}"],
+                       capture_output=True, text=True)
+    try:
+        from email.utils import parsedate_to_datetime
+        age = (time.time() - parsedate_to_datetime(r.stdout.strip()).timestamp()) / 3600
+    except (TypeError, ValueError, IndexError):
+        age = 0.0   # unknown age: treat as fresh (the next run asks again)
+    if age >= CANDIDATE_HOURS:
+        say(f"{CANDIDATE} (disk {version}, WizardOS {release}) is {age:.0f}h old: no longer holding disk builds.")
+        return None
+    return release, version
+
+
+def check_wizardos(wizardos: str, tmp: Path) -> str:
+    """A promotion candidate's WizardOS release: a version in the public mirror, not older than stable."""
+    version_tuple(wizardos)
+    stable = read_stable(tmp)
+    if not stable:
+        raise Refused(f"WizardOS stable is unreadable ({STABLE_URL}): cannot check --wizardos {wizardos}")
+    if version_tuple(wizardos) < version_tuple(stable):
+        raise Refused(f"--wizardos {wizardos} is older than WizardOS For everyone ({stable})")
+    out = tmp / "wizardos-release.json"
+    code = fetch("", out, url=STABLE_URL.rsplit("/", 1)[0] + f"/{wizardos}.json")
+    if code != 200:
+        raise Refused(f"WizardOS {wizardos} is not in the public release mirror (HTTP {code})")
+    return stable
+
+
+def plan(event: str, schedule: str, nightly: str, wanted: str, tmp: Path, wizardos: str = "") -> str:
     """Which disk this run builds ('' = only the release train).
 
     try-wizard#338: a new Mac should get a disk built from last night's WizardOS, so the nightly schedule builds one by
     itself with the next free version. A manual run builds the version typed in, or the next free one for `next`.
     The other schedule (every 6 hours) only runs the train."""
     wanted = "".join((wanted or "").split())
+    wizardos = "".join((wizardos or "").split())
+    if wizardos:
+        if event != "workflow_dispatch" or not wanted:
+            raise Refused("--wizardos (a promotion candidate) needs a manual run with a version (next or x.y.z)")
+        stable = check_wizardos(wizardos, tmp)
+        say(f"Promotion candidate: the disk carries WizardOS {wizardos} (For everyone is {stable}); "
+            + ("it is published like any promotion disk." if wizardos == stable else
+               "os/latest.json switches to it only once For everyone reaches it."))
+    elif event == "schedule":
+        held = staged_candidate(tmp)
+        if held:
+            say(f"No disk to build in this run: promotion candidate disk {held[1]} (WizardOS {held[0]}) is staged "
+                f"and waits for For everyone; only the release train.")
+            return ""
     if event == "workflow_dispatch" and wanted and wanted != "next":
         if version_tuple(wanted) < (0, 6, 0):
             raise Refused("disk versions start at 0.6.0 (the app treats 0.3.0 and 0.4.0 as the October disks)")
@@ -397,9 +543,18 @@ def disk_behind_stable(tmp: Path):
     if not re.fullmatch(r"\d+\.\d+\.\d+", stable):
         say(f"Could not read WizardOS stable from {STABLE_URL} (HTTP {r.stdout.strip() or 'none'}): no disk this run.")
         return None
-    newest = ""
-    for channel in ("os", "os-beta"):
-        feed, _ = fetch_json(f"{channel}/latest.json", tmp)
+    newest, live_version = "", "0.0.0"
+    for key in ("os/latest.json", "os-beta/latest.json", CANDIDATE):
+        feed, _ = fetch_json(key, tmp)
+        if key == "os/latest.json":
+            live_version = str((feed or {}).get("version") or "0.0.0")
+        elif key == CANDIDATE:
+            # A staged candidate that reached stable is promoted by the train, not rebuilt; only one newer than os/.
+            try:
+                if not feed or version_tuple(feed.get("version")) <= version_tuple(live_version):
+                    continue
+            except Refused:
+                continue
         release = (feed or {}).get("wizardosRelease", "")
         if isinstance(release, str) and re.fullmatch(r"\d+\.\d+\.\d+", release):
             if not newest or version_tuple(release) > version_tuple(newest):
@@ -418,29 +573,34 @@ def main() -> int:
     n.add_argument("--schedule", default="")
     n.add_argument("--nightly", required=True, help="the cron line of the nightly build")
     n.add_argument("--version", default="")
+    n.add_argument("--wizardos", default="", help="promotion candidate: the WizardOS release the disk carries")
     p = sub.add_parser("publish")
     p.add_argument("feed_dir", type=Path)
     p.add_argument("--channel", default="os-beta")
     p.add_argument("--public", choices=("auto", "off"), default="off")
     p.add_argument("--public-build", default="", help="the live Mac app build; empty: do not promote")
+    p.add_argument("--candidate", action="store_true",
+                   help="a promotion candidate (WizardOS above stable): stage it in os/, os/latest.json waits")
     q = sub.add_parser("promote")
     q.add_argument("--public-build", type=int, required=True)
+    q.add_argument("--expect-stable", default="", help="wait for the public stable pointer to show this release")
     a = ap.parse_args()
     with tempfile.TemporaryDirectory() as d:
         try:
             if a.cmd == "plan":
-                version = plan(a.event, a.schedule, a.nightly, a.version, Path(d))
+                version = plan(a.event, a.schedule, a.nightly, a.version, Path(d), a.wizardos)
                 out = os.environ.get("GITHUB_OUTPUT")
                 if out:
                     with open(out, "a") as f:
                         f.write(f"version={version}\n")
+                        f.write(f"wizardos={''.join(a.wizardos.split()) if version else ''}\n")
             elif a.cmd == "publish":
                 pb = a.public_build.strip()
                 if pb and not pb.isdigit():
                     raise Refused(f"--public-build must be a build number, not {pb!r}")
-                publish(a.feed_dir, a.channel, Path(d), a.public, int(pb) if pb else None)
+                publish(a.feed_dir, a.channel, Path(d), a.public, int(pb) if pb else None, a.candidate)
             else:
-                promoted = promote(a.public_build, Path(d))
+                promoted = promote(a.public_build, Path(d), expect_stable=a.expect_stable.strip())
                 out = os.environ.get("GITHUB_OUTPUT")
                 if out:
                     with open(out, "a") as f:
