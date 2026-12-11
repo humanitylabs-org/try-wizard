@@ -80,16 +80,22 @@ do {
 } catch { die("configuration: \(error.localizedDescription)") }
 
 final class Pump {
-    static func run(_ tcp: Int32, _ conn: VZVirtioSocketConnection) {
+    /// Copies both ways. When the Mac side ends a connection the guest never sent a byte on, vmrun.log says so
+    /// (try-wizard#413: a guest door that accepts and then stays silent).
+    static func run(_ tcp: Int32, _ conn: VZVirtioSocketConnection, guestPort: UInt32) {
         let v = conn.fileDescriptor
         var left = 2
+        var toGuest = 0
+        var fromGuest = 0
         let lock = NSLock()
-        func half(_ a: Int32, _ b: Int32) {
+        let opened = Date()
+        func half(_ a: Int32, _ b: Int32, _ up: Bool) {
             Thread {
                 var buf = [UInt8](repeating: 0, count: 65536)
                 outer: while true {
                     let n = buf.withUnsafeMutableBytes { read(a, $0.baseAddress, 65536) }
                     if n <= 0 { break }
+                    lock.lock(); if up { toGuest += n } else { fromGuest += n }; lock.unlock()
                     var off = 0
                     while off < n {
                         let w = buf.withUnsafeBytes { write(b, $0.baseAddress! + off, n - off) }
@@ -98,11 +104,35 @@ final class Pump {
                     }
                 }
                 shutdown(b, SHUT_WR)
-                lock.lock(); left -= 1; let done = left == 0; lock.unlock()
+                lock.lock(); left -= 1; let done = left == 0; let silent = up && fromGuest == 0; let sent = toGuest; lock.unlock()
+                if silent {
+                    note("bridge vsock \(guestPort): the Mac side ended after \(Int(Date().timeIntervalSince(opened)))s and the guest sent nothing (\(sent) bytes went to it)")
+                }
                 if done { close(tcp); conn.close() }
             }.start()
         }
-        half(tcp, v); half(v, tcp)
+        half(tcp, v, true); half(v, tcp, false)
+    }
+}
+
+/// vsock connects that fail, at most one line a minute per port (a booting guest refuses for a while).
+final class ConnectLog {
+    static let lock = NSLock()
+    static var last: [UInt32: Date] = [:]
+    static var skipped: [UInt32: Int] = [:]
+    static var connected: Set<UInt32> = []
+    static func failed(_ port: UInt32, _ why: String) {
+        lock.lock()
+        let now = Date()
+        if let t = last[port], now.timeIntervalSince(t) < 60 { skipped[port, default: 0] += 1; lock.unlock(); return }
+        let more = skipped[port] ?? 0
+        last[port] = now; skipped[port] = 0
+        lock.unlock()
+        note("bridge vsock \(port): connect failed: \(why)" + (more > 0 ? " (and \(more) more since the last line)" : ""))
+    }
+    static func ok(_ port: UInt32) {
+        lock.lock(); let first = connected.insert(port).inserted; lock.unlock()
+        if first { note("bridge vsock \(port): first connection to the guest") }
     }
 }
 
@@ -131,9 +161,22 @@ final class Runner: NSObject, VZVirtualMachineDelegate {
             while true {
                 let s = accept(fd, nil, nil); if s < 0 { continue }
                 DispatchQueue.main.async {
-                    guard let dev = self.vm.socketDevices.first as? VZVirtioSocketDevice else { close(s); return }
+                    guard let dev = self.vm.socketDevices.first as? VZVirtioSocketDevice else {
+                        ConnectLog.failed(guestPort, "the VM has no socket device"); close(s); return
+                    }
+                    let answered = NSLock()
+                    var done = false
                     dev.connect(toPort: guestPort) { r in
-                        if case .success(let conn) = r { Pump.run(s, conn) } else { close(s) }
+                        answered.lock(); done = true; answered.unlock()
+                        switch r {
+                        case .success(let conn): ConnectLog.ok(guestPort); Pump.run(s, conn, guestPort: guestPort)
+                        case .failure(let e): ConnectLog.failed(guestPort, e.localizedDescription); close(s)
+                        }
+                    }
+                    // A connect the framework never completes leaves the Mac side waiting with no error at all.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+                        answered.lock(); let pending = !done; answered.unlock()
+                        if pending { note("bridge vsock \(guestPort): connect still pending after 15s (no answer from the framework)") }
                     }
                 }
             }
