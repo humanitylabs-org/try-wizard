@@ -51,6 +51,14 @@ messenger). Guest-side scenarios for the same flow are `next/guest/fresh-guest-s
   the data home's `logs/` (host.log, console.log, app-hang.log); `support/data-home.txt` lists the data home. A silent
   window with a working poster is a product FAIL (filed); a poster that can't run is TEST-FAULT. `qa.sh` builds the
   poster once and rebuilds it only when its source changes.
+- **macOS waiting for a disk permission is BLOCKED, not a bug** (try-wizard#404). On Thales the check's HOME, data
+  home and app sit on the external media disk, so macOS asks once "WizardOS would like to access files on a removable
+  volume". Nobody is at the screen to answer, and the app's first write (its main thread in `mkdirat`) waits forever.
+  When the silent-60s sample shows the main thread in one file-system call for the whole sample and the data home is
+  on an external or removable disk, the check stops at once with boot BLOCKED (never filed) and names the fix: on
+  Thales, allow WizardOS once in System Settings > Privacy & Security > Files & Folders (Removable Volumes) or Full
+  Disk Access. The diagnose file also lists the data home's disk (`diskutil info`) and the privacy (TCC) log lines,
+  and the display is woken first so a prompt shows in the screen picture.
 - **Boot waits for the disk.** Setup shows in the window within seconds (the page the app carries) while the disk still
   downloads and boots, so `/wizard/health` gets the rest of the 40-minute boot budget.
 

@@ -36,7 +36,8 @@
 #   install-app one Store app installs (App Manager, as the Store's Get does) and shows as installed in the window
 #   messenger  Messenger is installed on the fresh Wizard
 # Exit 0 PASS: every non-advisory step passed. 1 FAIL: a step failed. 2 BLOCKED: nothing failed, but a step could not be
-# tried for a reason outside the change (no brain key on this runner). 3 TEST-FAULT: nothing failed in the product, but
+# tried for a reason outside the change (no brain key on this runner, or macOS waiting for a disk permission nobody on
+# the runner can give: the data home on an external disk, try-wizard#404). 3 TEST-FAULT: nothing failed in the product, but
 # the test itself could not drive a step (never filed as a product bug). Never prints the key.
 set -u
 DMG=${1:?usage: fresh-mac-check.sh <dmg> <evidence dir>}; EV=${2:?evidence dir}
@@ -85,15 +86,48 @@ poster_ok() { [ -x "$QA_POST" ] && "$QA_POST" ping >/dev/null 2>&1; }
 # the app's main thread is (sample), which Wizard processes run from where, and what the data home holds.
 diagnose() {
   mkdir -p "$EV/support"
+  caffeinate -u -t 3 >/dev/null 2>&1 & sleep 2   # wake the display, so a macOS prompt shows in the picture (#404: black)
   screencapture -x "$EV/$1-screen.png" 2>/dev/null || echo "screencapture failed" >> "$EV/support/$1-diagnose.txt"
   local pid; pid=$(app_pid)
   { echo "== $(date -u +%FT%TZ) $1"; echo "HOME=$HOME; account home: $(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
     echo "app pid: ${pid:-none}"; echo "== Wizard processes"; ps -axo pid,ppid,etime,stat,command | grep -i '[W]izard'
     echo "== QA poster"; ls -la "$QA_POST"* 2>&1; poster_ok && echo "poster runs: yes" || echo "poster runs: NO"
     echo "== QA state file"; ls -la /tmp/wizard-mvp-qa-state.json 2>&1
-    echo "== data home $AS"; ls -laR "$AS" 2>&1 | grep -v '^total' | head -80; } >> "$EV/support/$1-diagnose.txt" 2>&1
+    echo "== data home $AS"; ls -laR "$AS" 2>&1 | grep -v '^total' | head -80
+    echo "== data home volume"; df -P "$AS" 2>&1 | tail -1; diskutil info "$(df -P "$AS" 2>/dev/null | awk 'NR==2{print $NF}')" 2>&1 | grep -E 'Device Location|Removable Media|Protocol|Volume Name'
+    echo "== privacy (TCC) log, last 15 min"; log show --last 15m --style compact --predicate 'subsystem == "com.apple.TCC"' 2>/dev/null | grep -iE 'wizard|RemovableVolumes' | tail -40
+  } >> "$EV/support/$1-diagnose.txt" 2>&1
   [ -n "$pid" ] && sample "$pid" 5 -file "$EV/support/$1-sample.txt" >/dev/null 2>&1
   echo "diagnosed $1: $(ls "$EV/$1-screen.png" "$EV/support/$1-sample.txt" 2>/dev/null | xargs -n1 basename 2>/dev/null | tr '\n' ' ')"
+}
+# disk_wait <sample file>: prints the stuck call when the app's main thread spent the whole sample in one file-system
+# call (mkdir, open, stat ...) while its data home is on a disk that is not the Mac's own. That is macOS holding the
+# app's first write behind its "WizardOS would like to access files on a removable volume" prompt, which nobody on the
+# runner can answer (try-wizard#404: 40 minutes in mkdirat, black screen). An owner's data home is on the internal disk.
+data_home_external() {
+  local mnt info; mnt=$(df -P "$AS" 2>/dev/null | awk 'NR==2{print $NF}'); [ -n "$mnt" ] || return 1
+  info=$(diskutil info "$mnt" 2>/dev/null)
+  if [ -n "$info" ]; then printf '%s\n' "$info" | grep -qE 'Device Location: *External|Removable Media: *(Removable|Yes)'
+  else case "$mnt" in /Volumes/*) return 0;; *) return 1;; esac; fi
+}
+disk_wait() {
+  [ -s "$1" ] && data_home_external || return 1
+  python3 - "$1" <<'PY'
+import re, sys
+text = open(sys.argv[1], errors='replace').read()
+m = re.search(r'^ +(\d+) Thread_\S+ +DispatchQueue_1: com\.apple\.main-thread.*$', text, re.M)
+if not m:
+    sys.exit(1)
+total, body = int(m.group(1)), text[m.end():]
+nxt = re.search(r'^ {4}\d+ Thread_', body, re.M)
+body = body[:nxt.start()] if nxt else body
+calls = r'(mkdirat|mkdir|openat|open|__open\w*|open\$NOCANCEL|stat\w*|fstatat\w*|lstat\w*|getattrlist\w*|access|faccessat|rename\w*|unlinkat)'
+for line in body.splitlines():
+    f = re.match(r'^[ +!:|]*(\d+) ' + calls + r'  \(in libsystem_kernel\.dylib\)', line)
+    if f and int(f.group(1)) >= total * 0.95:
+        print(f.group(2)); sys.exit(0)
+sys.exit(1)
+PY
 }
 guest() { bash "$HERE/qa-guest.sh" "$1"; }
 # Is the setup field <id> shown in the window? Asks the page through the app's QA hook (qa.sh eval). 0 shown, 1 not,
@@ -232,13 +266,19 @@ launch_window() {
   fmw_until 60 1 sh -c 'pgrep -f "/WizardOS.app/Contents/MacOS/Wizard$" >/dev/null' || true
   sleep 2; qa choose-this-mac; sleep 2; [ "$tag" = 1 ] && snap 0-files-folder-prompt
   T0=$(now); qa files-folder
-  BOOT_OK=no; BOOT_WHY=""; local silent_diag="" last_poke=$T0
+  BOOT_OK=no; BOOT_WHY=""; DISK_WAIT=""; local silent_diag="" last_poke=$T0
   while :; do
     s=$(state); [ "$s" != "$seen" ] && { echo "$(since "$T0")s $s"; seen="$s"; }
     # The window has not answered its QA hook (no state file): once after 60 s, look at the screen and the main thread;
     # every 2 min answer the two prompts again, as a person clicks again on a window that seems stuck.
     if [ ! -s /tmp/wizard-mvp-qa-state.json ]; then
-      python3 -c "import time,sys;sys.exit(0 if time.time()-$T0>60 else 1)" && [ -z "$silent_diag" ] && { silent_diag=1; diagnose "$tag-silent-60s"; }
+      python3 -c "import time,sys;sys.exit(0 if time.time()-$T0>${QA_SILENT:-60} else 1)" && [ -z "$silent_diag" ] && { silent_diag=1; diagnose "$tag-silent-60s"
+        # macOS is holding the app's first write behind a permission prompt nobody here can answer: say so now
+        # instead of waiting 40 minutes and filing it as a WizardOS bug (try-wizard#404).
+        if DISK_WAIT=$(disk_wait "$EV/support/$tag-silent-60s-sample.txt"); then
+          BOOT_WHY="macOS is waiting for permission for WizardOS to use the disk its data home is on ($(df -P "$AS" 2>/dev/null | awk 'NR==2{print $NF}')): the app's main thread sat in $DISK_WAIT for the whole sample. On this runner, allow WizardOS once in System Settings > Privacy & Security > Files & Folders (Removable Volumes) or Full Disk Access"
+          return
+        fi; }
       python3 -c "import time,sys;sys.exit(0 if time.time()-$last_poke>120 else 1)" && { last_poke=$(now); qa choose-this-mac; qa files-folder; }
     fi
     case "$s" in *"didn't go in"*|*"Putting WizardOS back"*) [ -n "$ROLLBACK_SEEN" ] || { ROLLBACK_SEEN="$s"; snap "$tag-rollback-screen"; };; esac
@@ -257,8 +297,10 @@ if [ "$BOOT_OK" != yes ]; then
   # The window never answered its QA hook (no state file all run). It used to be compared with an empty string while
   # state prints "None | | |", so it was never seen (try-wizard#404). A poster that can't run is the test's fault; a
   # working poster and an app that never answers is a window that does not respond: a product FAIL, with the screen
-  # and the main thread's sample in the evidence.
-  if [ ! -s /tmp/wizard-mvp-qa-state.json ]; then
+  # and the main thread's sample in the evidence. A main thread held in a file-system call on an external data home is
+  # macOS waiting for a permission on the runner: BLOCKED, not a WizardOS bug.
+  if [ -n "$DISK_WAIT" ]; then result boot BLOCKED "$BOOT_WHY"
+  elif [ ! -s /tmp/wizard-mvp-qa-state.json ]; then
     if ! poster_ok; then result boot TEST-FAULT "the QA poster stopped working, so the test could not reach the window: $BOOT_WHY"
     elif [ -z "$(app_pid)" ]; then result boot FAIL "the app quit during first launch (no Wizard process left): $BOOT_WHY"
     else result boot FAIL "the window never answered (QA hook silent while the app ran; screen and main-thread sample in support/): $BOOT_WHY"; fi
@@ -314,7 +356,7 @@ if [[ "$START_MODE" == "from zero"* ]] && [ -n "$SNAP" ] && grep -q '"step": "gu
   fi
   # Back up like a person who restarted the Mac: launch again and wait for setup (a slow restart is waited out).
   launch_window 9
-  [ "$BOOT_OK" = yes ] || { result name FAIL "after saving the installed Mac the window did not come back: $BOOT_WHY"; finish; }
+  [ "$BOOT_OK" = yes ] || { [ -n "$DISK_WAIT" ] && result name BLOCKED "$BOOT_WHY" || result name FAIL "after saving the installed Mac the window did not come back: $BOOT_WHY"; finish; }
 fi
 
 # ---- name ----
