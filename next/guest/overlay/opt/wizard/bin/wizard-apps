@@ -44,7 +44,10 @@
       Tailscale sign-in, when there is no tailnet name to trust; the App Manager adds it after the sign-in only to its
       fresh-install apps, so Calendar and the rest answered every request through Serve (the Mac window and the phone)
       with 403 untrusted_host_or_site. Uses the App Manager's own rules (keep_trusted_hosts, backfill_owner_login): only
-      adds, never drops a host or replaces an owner. Run at boot and on every App Manager publish (wizard-app-trust.path).
+      adds, never drops a host or replaces an owner. Each such app also trusts its own loopback address
+      (127.0.0.1:<APP_PORT>), which is how the Mac window reaches it before the sign-in (try-wizard#409: agent-built
+      apps answered the window with "Unknown host."). Run at boot and on every App Manager publish
+      (wizard-app-trust.path), so a new install or preview gets it at once.
 """
 import json
 import os
@@ -819,12 +822,51 @@ def runs_without(c, app_id: str) -> bool:
     return bool(owner and takes and owner not in takes)
 
 
+def takes_trusted_hosts(c, app_id: str) -> bool:
+    """The app's recipe takes a host allow-list: the same test the App Manager's keep_trusted_hosts uses (the store
+    copy before install, the installed copy after)."""
+    for comp in (c.runtipi_root / "repos" / cli.STORE / "apps" / app_id / "docker-compose.yml",
+                 c.runtipi_root / "apps" / cli.STORE / app_id / "docker-compose.yml"):
+        try:
+            return "WIZARD_TRUSTED_HOSTS" in comp.read_text()
+        except OSError:
+            continue
+    return False
+
+
+def trust_own_address(c, app_id: str, write) -> dict:
+    """Before the Tailscale sign-in the Mac window reaches an app as its own loopback address (wizard-local-routes
+    app_location: Host `127.0.0.1:<port>`, the window's Origin rewritten to `http://127.0.0.1:<port>`), but nothing
+    told the app to trust it: the App Manager derives trusted hosts only from a tailnet name, and an agent-built app
+    trusts only its internal port, so the window showed `{"error": "Unknown host."}` (try-wizard#409). Adds
+    `127.0.0.1:<APP_PORT>` and `http://127.0.0.1:<APP_PORT>` to the user-config app.env with keep_trusted_hosts' rules:
+    only adds, a list already in user-config (the owner's) is kept and extended. Grants nothing new: whatever reaches
+    127.0.0.1:<port> already reaches the app. Returns what it wrote."""
+    if not takes_trusted_hosts(c, app_id):
+        return {}
+    user = _env(c.runtipi_root / "user-config" / cli.STORE / app_id / "app.env")
+    live = _env(c.runtipi_root / "app-data" / cli.STORE / app_id / "app.env")
+    port = (live.get("APP_PORT") or "").strip()
+    if not port.isdigit() or not 0 < int(port) < 65536:
+        return {}
+    own = {"WIZARD_TRUSTED_HOSTS": f"127.0.0.1:{int(port)}", "WIZARD_TRUSTED_ORIGINS": f"http://127.0.0.1:{int(port)}"}
+    out = {}
+    for k, v in own.items():
+        have = [x.strip() for x in (user[k] if k in user else live.get(k, "")).split(",") if x.strip()]
+        if v not in have:
+            out[k] = ",".join(have + [v])
+    if out:
+        write(c.runtipi_root, app_id, out)
+    return out
+
+
 def trust_hosts() -> list[str]:
     """`wizard-apps trust-hosts`: see the module doc. Returns the ids of the apps it restarted. Never fails on one app;
     raises only when the App Manager or Runtipi can't be read at all (the unit retries)."""
     keep = getattr(cli, "keep_trusted_hosts", None)
     backfill = getattr(cli, "backfill_owner_login", None)
     recreate = getattr(cli, "recreate_apps", None)
+    write_env = getattr(cli, "write_user_env", None)
     if not (keep and backfill and recreate):
         say("trust-hosts: this App Manager has no trusted-host rules; nothing to do")
         return []
@@ -835,6 +877,8 @@ def trust_hosts() -> list[str]:
         try:
             wrote = keep(c, app_id)
             owner = backfill(c, app_id)
+            if write_env:
+                wrote = {**wrote, **trust_own_address(c, app_id, write_env)}
             if runs_without(c, app_id):
                 stale.append(app_id)
         except Exception as e:  # noqa: BLE001 - one app's unreadable recipe or env never stops the others
