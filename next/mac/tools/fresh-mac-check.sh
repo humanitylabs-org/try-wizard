@@ -190,7 +190,6 @@ clone_tree() { rm -rf "$2"; mkdir -p "$(dirname "$2")"; cp -cR "$1" "$2" 2>/dev/
 echo "== stop any Wizard; wipe WizardOS, logs, prefs and the files-folder choice (a brand-new Mac)"
 stop_wizard
 rm -rf "$AS"
-rm -f /tmp/wizard-mvp-qa-state.json   # so "the window answered" means this run's app answered (try-wizard#404)
 defaults delete org.humanitylabs.wizard.mvp >/dev/null 2>&1 || true
 if snap_fresh; then
   START_MODE="from the saved installed Mac (disk $DISK_VERSION, saved $(date -u -r "$SNAP/ready" +%F 2>/dev/null))"
@@ -226,6 +225,9 @@ ROLLBACK_SEEN=""
 # Sets BOOT_OK (yes/no) and BOOT_WHY. Each prompt is answered once it can be (the overlay asks, then the next).
 launch_window() {
   local tag=$1 seen="" s
+  # Each launch starts without a state file, so "the window answered" means this launch's app answered, also after a
+  # relaunch (try-wizard#404).
+  rm -f /tmp/wizard-mvp-qa-state.json
   open "$APP"
   fmw_until 60 1 sh -c 'pgrep -f "/WizardOS.app/Contents/MacOS/Wizard$" >/dev/null' || true
   sleep 2; qa choose-this-mac; sleep 2; [ "$tag" = 1 ] && snap 0-files-folder-prompt
