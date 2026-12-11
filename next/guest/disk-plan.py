@@ -5,7 +5,7 @@ A full build installs WizardOS from scratch in the build VM (os.sh, about 27 min
 the previous published disk and updates it to today's WizardOS the way a new Mac does at first setup
 (provision-update.sh), which only fetches what changed.
 
-  disk-plan.py plan --mode auto|full|incremental [--from-feed <key>]
+  disk-plan.py plan --mode auto|full|incremental [--from-feed <key>] [--target <x.y.z>]
       Decides, and writes mode=, target=, base_inputs=, full_build_at=, chain=, from_feed=, from_disk=, from_release=
       to GITHUB_OUTPUT. auto takes the incremental path only when all hold:
         - a previous disk (os/latest.json, or --from-feed: a feed key under os/, os-beta/ or os-dryrun/) that names its
@@ -15,6 +15,8 @@ the previous published disk and updates it to today's WizardOS the way a new Mac
           incremental builds ago, so drift never piles up;
         - WizardOS stable (WIZARDOS_STABLE_URL) is readable and not older than the previous disk's release.
       `incremental` forces it (refused only without a previous disk, without a readable stable, or for a downgrade).
+      --target (a promotion candidate, os-image.yml input `wizardos`): build for that WizardOS release instead of
+      stable (refused when it is older than stable); a full build passes it to os.sh as WIZARD_RELEASE.
   disk-plan.py base-hash
       SHA-256 of what a code-only guest update cannot change on a disk: next/guest/Dockerfile, every guest overlay file
       except the code-only update's (build-code-payload.py CODE), and the base step of build-image.sh.
@@ -151,6 +153,16 @@ def plan(a):
         stable = get(STABLE_URL).decode().strip()
     except Exception as e:  # noqa: BLE001
         log(f"WizardOS stable: {e}")
+    target = "".join((a.target or "").split())
+    if target:
+        if not re.fullmatch(r"\d+\.\d+\.\d+", target):
+            raise SystemExit(f"::error::--target must be a WizardOS release like 0.3.780: {target!r}")
+        if not re.fullmatch(r"\d+\.\d+\.\d+", stable):
+            raise SystemExit("::error::WizardOS stable is unreadable: cannot check the candidate's --target")
+        if vt(target) < vt(stable):
+            raise SystemExit(f"::error::--target {target} is older than WizardOS stable {stable}")
+        print(f"Promotion candidate: building for WizardOS {target} (stable {stable})")
+        stable = target
     today = datetime.datetime.now(datetime.timezone.utc).date()
     mode, why = decide(a.mode, prev, stable, here, today)
     b = (prev or {}).get("build") or {}
@@ -224,6 +236,7 @@ def main():
     p = sub.add_parser("plan")
     p.add_argument("--mode", choices=("auto", "full", "incremental"), default="auto")
     p.add_argument("--from-feed", default="")
+    p.add_argument("--target", default="", help="promotion candidate: the WizardOS release to build (default stable)")
     sub.add_parser("base-hash")
     sub.add_parser("inject-list")
     f = sub.add_parser("fetch")
