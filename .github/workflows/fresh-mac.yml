@@ -19,8 +19,11 @@ name: Fresh Mac check
 #                and next/mac/tools/fresh-mac-check.sh are reviewed code; the PR's code arrives only as the built app.
 #                No checkout credentials, no environment; only the setup brain key (WIZARD_QA_ANTHROPIC_KEY, or
 #                WIZARD_QA_OPENROUTER_KEY), passed only to the check script. Takes Thales's shared worker lock so two
-#                fresh-Mac runs (or another heavy job) never overlap. Starts from the saved installed Mac (WizardCI/fresh-mac-snapshot on the
-#                media disk; from zero once a week, on a new disk, or with full). Evidence: the
+#                fresh-Mac runs (or another heavy job) never overlap. Its data home and the saved installed Mac live on
+#                the internal disk (~/WizardCI/fresh-mac/{home,snapshot} of the runner's account, try-wizard#413: the
+#                media disk needs a removable-volume permission nobody can give; needs 40 GB free there or it stops;
+#                the data home is removed after every run). Starts from the saved installed Mac (from zero once a week,
+#                on a new disk, or with full). Evidence: the
 #                fresh-mac-check-evidence artifact and Acceptance/fresh-mac-check/run-<id>/ on Thales's media disk (the
 #                repository variable FRESH_MAC_MEDIA_ROOT names that disk).
 #  3. report     ubuntu-latest. A PR run puts the verdict on the PR's head commit as "Fresh Mac check (advisory)".
@@ -180,9 +183,21 @@ jobs:
           ok="$MEDIA/WizardCI/fresh-mac-check.enabled"
           [[ -f "$ok" ]] || { echo "::error::Thales has not opted in to fresh-Mac checks ($ok missing; see try-wizard#306)"; exit 1; }
           [[ "$(launchctl managername)" == Aqua ]] || { echo "::error::the runner is not in a logged-in desktop session (launchctl managername: $(launchctl managername)); the Wizard window cannot open"; exit 1; }
-          free=$(df -g "$HOME" | awk 'NR==2{print $4}')
-          (( free >= 40 )) || { echo "::error::only ${free} GB free in $HOME; a fresh WizardOS disk needs 40"; exit 1; }
-          echo "user $(id -un), macOS $(sw_vers -productVersion), ${free} GB free"
+          # try-wizard#413: the runner's HOME is on the media disk, and macOS holds the app's first write to a data home
+          # there behind the "removable volume" prompt nobody can answer (boot BLOCKED since 8 Dec, #404). So the data
+          # home and the saved installed Mac go on the Mac's internal disk, under the account's own home, like a real
+          # owner's install; both on one volume so the saved Mac is an instant APFS clone.
+          acct=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
+          [[ -n "$acct" && -d "$acct" ]] || { echo "::error::no account home for $(id -un) (dscl NFSHomeDirectory)"; exit 1; }
+          root="$acct/WizardCI/fresh-mac"; mkdir -p "$root"
+          vol=$(df -P "$root" | awk 'NR==2{print $NF}')
+          where=$(diskutil info "$vol" 2>/dev/null | awk -F: '/Device Location/{gsub(/[ \t]/,"",$2); print $2}')
+          [[ "$where" != External ]] || { echo "::error::$root is on an external disk ($vol); the check needs the Mac's internal disk (try-wizard#413)"; exit 1; }
+          free=$(df -g "$root" | awk 'NR==2{print $4}')
+          # Never fill the internal disk: below 40 GB the run stops here and says so (try-wizard#413).
+          (( free >= 40 )) || { echo "::error::only ${free} GB free on the internal disk ($vol); a fresh WizardOS disk needs 40. Free space on Thales first"; exit 1; }
+          { echo "FRESH_MAC_DATA_HOME=$root/home"; echo "SNAPSHOT_DIR=$root/snapshot"; echo "FREE_BEFORE=$free"; } >> "$GITHUB_ENV"
+          echo "user $(id -un), macOS $(sw_vers -productVersion), data home $root/home on $vol (${where:-?}), ${free} GB free" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Set up the Wizard like a new Mac and check it
         id: run
@@ -196,8 +211,8 @@ jobs:
           set -uo pipefail
           EV="$RUNNER_TEMP/evidence"; echo "EV=$EV" >> "$GITHUB_ENV"
           # One fresh-Mac run at a time on Thales (Thales's shared worker lock; other heavy jobs take it too).
-          # The saved installed Mac lives on the media disk next to the data home (same volume: APFS clones are instant).
-          export SNAPSHOT_DIR="$MEDIA/WizardCI/fresh-mac-snapshot"
+          # FRESH_MAC_DATA_HOME and SNAPSHOT_DIR (the saved installed Mac) come from the step above: both on the
+          # internal disk, same volume, so starting from the saved Mac is an instant APFS clone.
           # run: steps are `bash -e {0}`, and `set -uo pipefail` does not turn -e off: a bare non-zero exit here stopped
           # the step before the verdict line, so file-bug never ran on a FAIL (try-wizard#404). Catch the code instead.
           rc=0
@@ -226,6 +241,20 @@ jobs:
           path: ${{ env.EV }}
           if-no-files-found: ignore
           retention-days: 30
+
+      - name: Give the internal disk its space back
+        if: always() && env.FRESH_MAC_DATA_HOME != ''
+        run: |
+          # try-wizard#413: the run's data home (its WizardOS disk) is removed after every run, also a cancelled or
+          # timed-out one; only the saved installed Mac (one disk version) stays for the next run. Stops this check's
+          # own app first (its path is unique to the check; the Mac's daily Wizard is never touched).
+          pkill -f "$HOME/Applications/WizardOS.app/" 2>/dev/null || true
+          for _ in $(seq 1 30); do pgrep -f "$HOME/Applications/WizardOS.app/" >/dev/null || break; sleep 2; done
+          pkill -KILL -f "$HOME/Applications/WizardOS.app/" 2>/dev/null || true
+          rm -rf "$FRESH_MAC_DATA_HOME"
+          free=$(df -g "$(dirname "$FRESH_MAC_DATA_HOME")" | awk 'NR==2{print $4}')
+          kept=$(du -sg "$SNAPSHOT_DIR" 2>/dev/null | awk '{print $1}')
+          echo "Internal disk: ${FREE_BEFORE:-?} GB free before the run, ${free:-?} GB after (saved installed Mac: ${kept:-0} GB)" | tee -a "$GITHUB_STEP_SUMMARY"
 
   report:
     name: Put the verdict on the PR (advisory)
