@@ -104,4 +104,18 @@ final class DockAppsTests: XCTestCase {
         XCTAssertEqual(r("http://127.0.0.1:48023/unknown/"), .stay)
         XCTAssertEqual(r("http://127.0.0.1:48023/tg/%2e%2e/apps/"), .stay)
     }
+
+    func testAppWindowMarksItselfAndNeverStaysEmpty() {
+        XCTAssertTrue(R.appWindowMarkerJS.contains("'wizardMacAppWindow'"))
+        XCTAssertTrue(R.appWindowMarkerJS.contains("value: true, writable: false"))
+        XCTAssertTrue(R.appWindowMarkerJS.contains("configurable: false"))
+        func off(_ s: String) -> Bool { R.handsOwnAppOff(URL(string: s)!, appId: "wizard-calendar") }
+        XCTAssertTrue(off("http://127.0.0.1:48023/wizard-os-home/?open=wizard-calendar&iw=1"))
+        XCTAssertTrue(off("http://127.0.0.1:48023/wizard-os-home/desktop.html?open=wizard-calendar"))
+        XCTAssertFalse(off("http://127.0.0.1:48023/wizard-os-home/?app-session=wizard-calendar"))
+        XCTAssertFalse(off("http://127.0.0.1:48023/wizard-os-home/?open=wizard-calendar&app-session=wizard-calendar"))
+        XCTAssertFalse(off("http://127.0.0.1:48023/wizard-os-home/?open=tg"), "another app opens its own window")
+        XCTAssertFalse(off("http://127.0.0.1:48023/wizard-os-home/?session=abc"), "a chat goes to the main window, this one stays")
+        XCTAssertFalse(off("http://127.0.0.1:48023/wizard-calendar/?open=wizard-calendar"), "the app's own page")
+    }
 }

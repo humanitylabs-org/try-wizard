@@ -60,6 +60,22 @@ enum WizardDockAppsRule {
         return c.url
     }
 
+    /// Runs first in every page of an app's own window (try-wizard#416): tells the shell this is the Mac's one-app window,
+    /// so wizard-ux core/home-screen-policy.js keeps the one-app page instead of handing the app to the main Wizard (its
+    /// rule for phone and web app icons, wizard-ux#2713). Read-only, so nothing on the page can unset it.
+    static let appWindowMarkerJS =
+        "Object.defineProperty(window, 'wizardMacAppWindow', { value: true, writable: false, enumerable: false, configurable: false });"
+
+    /// The app window's page handing its own app to the main Wizard (`…/wizard-os-home/?open=<its id>`): what a shell
+    /// without the marker rule does. The window passes it on and closes, so it never stays behind empty.
+    static func handsOwnAppOff(_ url: URL, appId: String) -> Bool {
+        let path = url.path
+        guard path == "/wizard-os-home" || path.hasPrefix("/wizard-os-home/") || path.hasPrefix("/wizard-os-home-"),
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              !items.contains(where: { $0.name == "app-session" }) else { return false }
+        return items.first(where: { $0.name == "open" })?.value == appId
+    }
+
     /// The name the shell sent, made safe as a file name (it is the name the Dock, Launchpad and Spotlight show).
     static func cleanName(_ raw: String, appId: String) -> String? {
         var s = String(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })

@@ -437,6 +437,9 @@ private extension Data {
         self.appId = appId
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = WizardAppWindows.shared.dataStore()
+        // The shell keeps its one-app page in this window (try-wizard#416); the main window's portJS stays out of it.
+        cfg.userContentController.addUserScript(WKUserScript(source: WizardDockAppsRule.appWindowMarkerJS,
+                                                             injectionTime: .atDocumentStart, forMainFrameOnly: true))
         web = WKWebView(frame: .zero, configuration: cfg)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 740),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -577,6 +580,11 @@ private extension Data {
             if r == .stay { decisionHandler(.allow); return }
             decisionHandler(.cancel)
             follow(r, url)
+            // The page gave its own app to the main Wizard (a shell without the marker rule): nothing is left to show
+            // here, so the window closes instead of staying behind empty (try-wizard#416).
+            if WizardDockAppsRule.handsOwnAppOff(url, appId: appId) {
+                DispatchQueue.main.async { [weak self] in self?.window?.close() }
+            }
             return
         }
         switch r {
