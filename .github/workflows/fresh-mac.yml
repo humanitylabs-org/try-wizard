@@ -251,7 +251,7 @@ jobs:
           pkill -f "$HOME/Applications/WizardOS.app/" 2>/dev/null || true
           for _ in $(seq 1 30); do pgrep -f "$HOME/Applications/WizardOS.app/" >/dev/null || break; sleep 2; done
           pkill -KILL -f "$HOME/Applications/WizardOS.app/" 2>/dev/null || true
-          rm -rf "$FRESH_MAC_DATA_HOME"
+          [[ "$FRESH_MAC_DATA_HOME" == */WizardCI/fresh-mac/home ]] && rm -rf "$FRESH_MAC_DATA_HOME"
           free=$(df -g "$(dirname "$FRESH_MAC_DATA_HOME")" | awk 'NR==2{print $4}')
           kept=$(du -sg "$SNAPSHOT_DIR" 2>/dev/null | awk '{print $1}')
           echo "Internal disk: ${FREE_BEFORE:-?} GB free before the run, ${free:-?} GB after (saved installed Mac: ${kept:-0} GB)" | tee -a "$GITHUB_STEP_SUMMARY"
