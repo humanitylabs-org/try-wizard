@@ -186,7 +186,9 @@ jobs:
           # try-wizard#413: the runner's HOME is on the media disk, and macOS holds the app's first write to a data home
           # there behind the "removable volume" prompt nobody can answer (boot BLOCKED since 8 Dec, #404). So the data
           # home and the saved installed Mac go on the Mac's internal disk, under the account's own home, like a real
-          # owner's install; both on one volume so the saved Mac is an instant APFS clone.
+          # owner's install; both on one volume so the saved Mac is an instant APFS clone. This is #413's Fresh Mac check
+          # half; its guest check half (why a silent VM stays silent: fresh-guest.sh, vmrun.swift) is PR #414, which
+          # needs this on main first, because this workflow only ever runs main's copy on Thales.
           acct=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
           [[ -n "$acct" && -d "$acct" ]] || { echo "::error::no account home for $(id -un) (dscl NFSHomeDirectory)"; exit 1; }
           root="$acct/WizardCI/fresh-mac"; mkdir -p "$root"
