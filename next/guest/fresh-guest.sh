@@ -22,6 +22,8 @@
 # each door (setup 8930, window 8923, control 9100, root shell 9200) does when asked (refused, closed with no answer,
 # silent, or its answer), vmrun's process state and a short sample of it, the disk space, and the boot log's tail.
 # vmrun.log has every bridge connect that failed or hung (mac/tools/vmrun.swift).
+# The other half of #413 (the Fresh Mac check's data home and saved Mac on the internal disk, so macOS no longer
+# holds it for a removable-volume permission) is already on main: .github/workflows/fresh-mac.yml (PR #418).
 set -euo pipefail
 SCENARIO=${1:?scenario}; W=${2:?work dir}
 HERE="$(cd "$(dirname "$0")" && pwd)"
