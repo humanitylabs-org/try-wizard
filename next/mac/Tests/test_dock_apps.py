@@ -139,10 +139,7 @@ class WiringTests(unittest.TestCase):
         adapter = self.main.index('WKUserScript(source: MeetingBridge.adapterJS')
         port = self.main.index('WKUserScript(source: WizardDockApps.portJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)')
         self.assertLess(adapter, port)
-        # The app window's only page script is its marker (try-wizard#416): never the port.
-        self.assertEqual(self.dock.count('WKUserScript('), 1)
-        self.assertIn('WKUserScript(source: WizardDockAppsRule.appWindowMarkerJS,', self.dock)
-        self.assertNotIn('WizardDockApps.portJS', block(self.dock, 'init(appId: String, name: String) {', 'required init?'))
+        self.assertNotIn('WKUserScript(', self.dock)
 
     def test_bridge_handler_and_pin_needs_a_fresh_click(self):
         self.assertIn('NativeBridge.shared.register("dock.")', self.main)
@@ -163,27 +160,16 @@ class WiringTests(unittest.TestCase):
 
     def test_app_window_keeps_its_one_app_page(self):
         # try-wizard#416: the shell (wizard-ux home-screen-policy.js) hands an app-session page to the main Wizard unless
-        # the Mac app window marks itself first, in the main frame, before any page script runs.
-        init = block(self.dock, 'init(appId: String, name: String) {', 'required init?')
-        marker = init.index('WKUserScript(source: WizardDockAppsRule.appWindowMarkerJS,')
-        self.assertLess(marker, init.index('web = WKWebView(frame: .zero, configuration: cfg)'))
-        self.assertIn('injectionTime: .atDocumentStart, forMainFrameOnly: true', init[marker:])
+        # the page says it is the Mac's own app window (app-window=mac, wizard-ux#2847).
+        session = block(self.rule, 'static func sessionURL(home: URL, appId: String', '\n    }')
+        self.assertIn('static let appWindowItem = URLQueryItem(name: "app-window", value: "mac")', self.rule)
+        self.assertIn('items.append(appWindowItem)', session)
+        self.assertIn('WizardDockAppsRule.sessionURL(home: home, appId: appId, path: path)', self.dock)
         # A shell without that rule still hands off: the window passes the app on and closes instead of staying empty.
         main_frame = block(self.dock, 'if action.targetFrame?.isMainFrame == true {', '        switch r {')
         self.assertIn('if WizardDockAppsRule.handsOwnAppOff(url, appId: appId) {', main_frame)
         self.assertIn('self?.window?.close()', main_frame)
         self.assertLess(main_frame.index('follow(r, url)'), main_frame.index('handsOwnAppOff'))
-
-    @unittest.skipUnless(shutil.which('node'), 'node not installed')
-    def test_marker_is_read_only_true_in_a_page(self):
-        start = 'static let appWindowMarkerJS =\n        "'
-        js = block(self.rule, start, '"\n')[len(start):]
-        page = js + ("\ntry { window.wizardMacAppWindow = false; } catch (_) {}"
-                     "\ntry { delete window.wizardMacAppWindow; } catch (_) {}"
-                     "\nconsole.log(JSON.stringify([window.wizardMacAppWindow === true, Object.keys(window).includes('wizardMacAppWindow')]));")
-        r = subprocess.run(['node', '-e', 'global.window = global;\n' + page], capture_output=True, text=True, timeout=30)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout.strip()), [True, False])
 
     def test_add_all_and_refresh_come_from_the_shell(self):
         self.assertIn('Add Apps to Dock…', self.main)

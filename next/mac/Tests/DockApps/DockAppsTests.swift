@@ -34,12 +34,13 @@ final class DockAppsTests: XCTestCase {
     func testSessionURLIsTheAndroidOneAppPage() {
         let home = URL(string: "http://127.0.0.1:48023/wizard-os-home/")!
         XCTAssertEqual(R.sessionURL(home: home, appId: "wizard-notes")?.absoluteString,
-                       "http://127.0.0.1:48023/wizard-os-home/?app-session=wizard-notes")
+                       "http://127.0.0.1:48023/wizard-os-home/?app-session=wizard-notes&app-window=mac")
         let desktop = URL(string: "https://box.example/wizard-os-home/desktop.html#x")!
-        XCTAssertEqual(R.sessionURL(home: desktop, appId: "tg")?.absoluteString, "https://box.example/wizard-os-home/?app-session=tg")
+        XCTAssertEqual(R.sessionURL(home: desktop, appId: "tg")?.absoluteString, "https://box.example/wizard-os-home/?app-session=tg&app-window=mac")
         let deep = R.sessionURL(home: home, appId: "wizard-notes", path: "/apps/wizard-notes/n/1")!
         let items = URLComponents(url: deep, resolvingAgainstBaseURL: false)!.queryItems!
         XCTAssertEqual(items.first { $0.name == "app-path" }?.value, "/apps/wizard-notes/n/1")
+        XCTAssertEqual(items.first { $0.name == "app-window" }?.value, "mac", "the shell keeps the one-app page in this window (try-wizard#416)")
         XCTAssertNil(R.sessionURL(home: home, appId: "bad id"))
     }
 
@@ -105,10 +106,7 @@ final class DockAppsTests: XCTestCase {
         XCTAssertEqual(r("http://127.0.0.1:48023/tg/%2e%2e/apps/"), .stay)
     }
 
-    func testAppWindowMarksItselfAndNeverStaysEmpty() {
-        XCTAssertTrue(R.appWindowMarkerJS.contains("'wizardMacAppWindow'"))
-        XCTAssertTrue(R.appWindowMarkerJS.contains("value: true, writable: false"))
-        XCTAssertTrue(R.appWindowMarkerJS.contains("configurable: false"))
+    func testAppWindowNeverStaysEmptyAfterAHandOff() {
         func off(_ s: String) -> Bool { R.handsOwnAppOff(URL(string: s)!, appId: "wizard-calendar") }
         XCTAssertTrue(off("http://127.0.0.1:48023/wizard-os-home/?open=wizard-calendar&iw=1"))
         XCTAssertTrue(off("http://127.0.0.1:48023/wizard-os-home/desktop.html?open=wizard-calendar"))
