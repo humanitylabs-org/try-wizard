@@ -167,7 +167,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn('WizardDockAppsRule.sessionURL(home: home, appId: appId, path: path)', self.dock)
         # A shell without that rule still hands off: the window passes the app on and closes instead of staying empty.
         main_frame = block(self.dock, 'if action.targetFrame?.isMainFrame == true {', '        switch r {')
-        self.assertIn('if WizardDockAppsRule.handsOwnAppOff(url, appId: appId) {', main_frame)
+        self.assertIn('if case .shell = r, WizardDockAppsRule.handsOwnAppOff(url, appId: appId) {', main_frame)
         self.assertIn('self?.window?.close()', main_frame)
         self.assertLess(main_frame.index('follow(r, url)'), main_frame.index('handsOwnAppOff'))
 

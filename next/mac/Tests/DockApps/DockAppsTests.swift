@@ -115,5 +115,6 @@ final class DockAppsTests: XCTestCase {
         XCTAssertFalse(off("http://127.0.0.1:48023/wizard-os-home/?open=tg"), "another app opens its own window")
         XCTAssertFalse(off("http://127.0.0.1:48023/wizard-os-home/?session=abc"), "a chat goes to the main window, this one stays")
         XCTAssertFalse(off("http://127.0.0.1:48023/wizard-calendar/?open=wizard-calendar"), "the app's own page")
+        XCTAssertTrue(R.isShellPath("/wizard-os-home") && R.isShellPath("/wizard-os-home-2/") && !R.isShellPath("/wizard-os-homes"))
     }
 }
