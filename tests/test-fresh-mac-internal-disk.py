@@ -43,7 +43,8 @@ STUBS = {
 
 class FreshMacInternalDisk(unittest.TestCase):
     def run_step(self, name, env_extra, free=65, location='Internal', mount='/System/Volumes/Data'):
-        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup)
+        tmp = Path(td.name)
         bin_ = tmp / 'bin'; bin_.mkdir()
         for tool, body in STUBS.items():
             (bin_ / tool).write_text('#!/bin/bash\n' + body + '\n'); (bin_ / tool).chmod(0o755)
