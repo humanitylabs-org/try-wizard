@@ -16,7 +16,8 @@ class Upstream(http.server.BaseHTTPRequestHandler):
   if self.path.endswith('/own-redirect'):   # an app on its own loopback address redirects to that address
    self.send_response(302);self.send_header('Location',f"http://{self.headers['Host']}/signed-in");self.end_headers();return
   self.send_response(200);self.end_headers()
-  self.wfile.write(json.dumps({'port':self.server.server_port,'path':self.path,'login':self.headers.get('Tailscale-User-Login',''),'fwd':self.headers.get('X-Forwarded-For',''),'origin':self.headers.get('Origin',''),'host':self.headers.get_all('Host',[])}).encode())
+  self.wfile.write(json.dumps({'port':self.server.server_port,'path':self.path,'login':self.headers.get('Tailscale-User-Login',''),
+   'logins':self.headers.get_all('Tailscale-User-Login',[]),'fwd':self.headers.get('X-Forwarded-For',''),'origin':self.headers.get('Origin',''),'host':self.headers.get_all('Host',[])}).encode())
  def log_message(self,*args):pass
 def serve():
  s=http.server.ThreadingHTTPServer(('127.0.0.1',0),Upstream);threading.Thread(target=s.serve_forever,daemon=True).start();return s
@@ -368,6 +369,61 @@ class AppPages(unittest.TestCase):
    finally:
     process.terminate();process.communicate(timeout=5)
     for s in (shell,store,app,files):s.shutdown();s.server_close()
+ @unittest.skipUnless(pathlib.Path(NGINX).exists(),'nginx not installed')
+ def test_messenger_knows_the_window_is_its_owner_before_and_after_a_sign_in(self):
+  # try-wizard#420: before a Tailscale sign-in the window's /messenger/ route cleared Tailscale-User-Login, so Messenger's
+  # front door never saw its owner: the first open got in on the fresh-box exception, every later one was refused
+  # ("Open Messages from your Wizard to sign in on this device"). Its route now names the owner exactly once, the way
+  # Serve does after the sign-in (owner.conf: owner@wizard.local before, the tailnet login after); a client-sent login
+  # never passes. Other app pages keep no identity, as before (try-wizard#300).
+  m=load_routes()
+  for login,want in (('','owner@wizard.local'),('me@example.com','me@example.com')):
+   with tempfile.TemporaryDirectory() as td:
+    root=pathlib.Path(td);run=root/'run'
+    shell,messenger,app=serve(),serve(),serve()
+    with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+    apps=root/'apps.json';apps.write_text(json.dumps({'apps':[{'id':'messenger','name':'Messenger','view':{'url':f'http://127.0.0.1:{messenger.server_port}/'}},
+     {'id':'wizard-tinfoil','view':{'url':f'http://127.0.0.1:{app.server_port}/'}}]}))
+    status={'Self':{'UserID':7},'User':{'7':{'LoginName':login}}} if login else {}
+    m.OUT=run;m.SHELL_COMPOSE=[];m.shell_port=lambda:shell.server_port;m.APPS_JSON=apps
+    m.tailscale_json=lambda *a,status=status:status if a[0]=='status' else {}   # signed in, Serve has no row yet
+    m.main()
+    routes=(run/'routes.conf').read_text()
+    block=routes[routes.index('location ~ ^/messenger/'):];block=block[:block.index('\n}\n')]
+    self.assertEqual(block.count('Tailscale-User-Login'),0,block)   # only owner.conf names it
+    self.assertEqual(block.count('include /run/wizard-local-proxy/owner.conf;'),1,block)
+    self.assertIn(f'Tailscale-User-Login "{want}";',(run/'owner.conf').read_text())
+    for name in ('routes.conf','owner.conf','shell-owner.conf','shell.conf'):
+     p=run/name;p.write_text(p.read_text().replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
+      .replace('/run/wizard-local-proxy/',f'{run}/'))
+    (root/'owner.inc').write_text(OWNER_INC.read_text().replace('/run/wizard-local-proxy/',f'{run}/'))
+    (root/'nginx.conf').write_text(CONFIG.read_text().replace('/run/wizard-local-proxy.pid',str(root/'nginx.pid')).replace('user root root;','')
+     .replace('/run/wizard-local-proxy/',f'{run}/').replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
+     .replace('127.0.0.1:8924',f'127.0.0.1:{port}').replace('127.0.0.1:8798',f'127.0.0.1:{shell.server_port}'))
+    process=subprocess.Popen([NGINX,'-p',td,'-c',str(root/'nginx.conf'),'-g','daemon off;'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    try:
+     for _ in range(80):
+      try:
+       with socket.create_connection(('127.0.0.1',port),timeout=.1):break
+      except OSError:time.sleep(.05)
+     class UnixHTTP(http.client.HTTPConnection):
+      def connect(self):
+       self.sock=socket.socket(socket.AF_UNIX);self.sock.connect(str(run/'window.sock'))
+     def window(path,headers=None):
+      c=UnixHTTP('localhost',timeout=2);c.request('GET',path,headers={'Host':'127.0.0.1:48023',**(headers or {})});r=c.getresponse();b=r.read();c.close()
+      return json.loads(b)
+     own=f'127.0.0.1:{messenger.server_port}'
+     for headers in ({},{'Tailscale-User-Login':'attacker@example.com'}):   # open, close, open again: the same owner each time
+      for _ in range(2):
+       body=window('/messenger/api/view/boot',headers)
+       self.assertEqual((body['port'],body['path'],body['logins'],body['host']),(messenger.server_port,'/api/view/boot',[want],[own]),(login,headers))
+     body=window('/wizard-tinfoil/x',{'Tailscale-User-Login':'attacker@example.com'})
+     self.assertEqual((body['port'],body['logins']),(app.server_port,[]))   # other apps: no identity, as before
+     c=http.client.HTTPConnection('127.0.0.1',port,timeout=2);c.request('GET','/messenger/',headers={'Host':'127.0.0.1:48023'})
+     self.assertEqual(json.loads(c.getresponse().read())['port'],shell.server_port);c.close()   # guest loopback: shell only
+    finally:
+     process.terminate();process.communicate(timeout=5)
+     for s in (shell,messenger,app):s.shutdown();s.server_close()
 class AppWaits(unittest.TestCase):
  APPS={'apps':[{'id':'messenger','name':'Messenger','status':'installing','view':{'url':'http://127.0.0.1:9245/'}},
   {'id':'files','name':'Files','status':'error','view':{'url':'http://127.0.0.1:8794/files/'}},

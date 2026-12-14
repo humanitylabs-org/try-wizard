@@ -32,7 +32,8 @@ app's own path such as `/files/`) are routed the same way while Serve has no row
 is asked as if the window had opened its own loopback address, the only address a box without Serve trusts: Host
 `127.0.0.1:<app port>`, a same-origin write's Origin `http://127.0.0.1:<app port>`, and no identity or forwarding
 headers. Before, these paths went through the shell, whose Agent Service passed the window's Host on, and every app
-with a host allow-list answered `403 Untrusted host` (Tinfoil's sign-in at Mac setup).
+with a host allow-list answered `403 Untrusted host` (Tinfoil's sign-in at Mac setup). An app that knows its owner only
+by Serve's Tailscale login (Messenger) gets the owner's name from owner.conf there too (try-wizard#420).
 
 Writes /run/wizard-local-proxy/routes.conf, owner.conf, shell-owner.conf and shell.conf; prints "changed" when any
 changed (the caller reloads nginx).
@@ -87,6 +88,14 @@ APP_VIEW = re.compile(r"^http://(127\.0\.0\.1|localhost):(\d{1,5})(/[^\s?#]*)?$"
 APP_PATH = re.compile(r"^/[a-z0-9][a-z0-9/-]*/$")
 RESERVED = {"wizard-os-home", "wizard-ux", "wizard", "api", "mcp", "v1", "troubleshoot", "login", "logout", "assets",
             "static", "fonts", "health", "healthz", "shell-health", "pages", "hermes", "favicon.ico", "apps"}
+# Identity and forwarding headers an app page route never passes on from the client (try-wizard#300).
+APP_CLEARED_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP",
+                       "CF-Access-Jwt-Assertion", "CF-Connecting-IP", "Tailscale-User-Login", "Tailscale-User-Name",
+                       "Tailscale-User-Profile-Pic", "X-Wizard-Shell-Token", "X-Wizard-Owner-Proof", "Authorization")
+# Apps (by their /<app id>/ page) that know their owner only by the Tailscale login Serve sends: their page route names
+# the owner from owner.conf (owner@wizard.local before a Tailscale sign-in), or the window is a stranger there.
+# Messenger's front door let only the fresh box's first open in and refused every later one (try-wizard#420).
+OWNER_LOGIN_APPS = {"messenger"}
 OWNER_LOGINS = re.compile(r"""^\s*-?\s*["']?WIZARD_APP_OWNER_LOGINS["']?\s*[:=]\s*["']?([^"'#\n]*)""", re.M)
 
 
@@ -296,9 +305,14 @@ def app_location(path: str, view_host: str, port: int, strip: bool, wait: bool =
 
     Without Serve, the only Host and Origin a builder-made or AI connection app trusts are its own loopback address
     (127.0.0.1:<port>); the window's 127.0.0.1:48023 got `403 Untrusted host`. No owner or forwarding headers either:
-    the app sees exactly what a request to its own port brings, as with the Agent Service's local app routes."""
+    the app sees exactly what a request to its own port brings, as with the Agent Service's local app routes.
+
+    Except the owner's name for an app in OWNER_LOGIN_APPS (try-wizard#420): it gets owner.conf's login exactly once,
+    as from Serve, in place of the client's copy (the clear below skips it, the include sets it)."""
     head = "/" if strip else path
     own = f"http://{view_host}"
+    owner = path.strip("/") in OWNER_LOGIN_APPS
+    cleared = [h for h in APP_CLEARED_HEADERS if not (owner and h == "Tailscale-User-Login")]
     return (f"location ~ ^{re.escape(path)}(.*)$ {{\n"
             f"  set $wz_rest $1;\n"
             f"  set $wz_app_origin $http_origin;\n"
@@ -308,10 +322,8 @@ def app_location(path: str, view_host: str, port: int, strip: bool, wait: bool =
             f"  proxy_redirect {own}/ {'$scheme://$http_host' + path if strip else '$scheme://$http_host/'};\n"
             f"  proxy_set_header Host \"{view_host}\";\n"
             f"  proxy_set_header Origin $wz_app_origin;\n"
-            + "".join(f"  proxy_set_header {h} \"\";\n" for h in (
-                "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP",
-                "CF-Access-Jwt-Assertion", "CF-Connecting-IP", "Tailscale-User-Login", "Tailscale-User-Name",
-                "Tailscale-User-Profile-Pic", "X-Wizard-Shell-Token", "X-Wizard-Owner-Proof", "Authorization"))
+            + "".join(f"  proxy_set_header {h} \"\";\n" for h in cleared)
+            + ("  include /run/wizard-local-proxy/owner.conf;\n" if owner else "")
             + f"  proxy_set_header Upgrade $http_upgrade;\n"
             f"  proxy_set_header Connection $connection_upgrade;\n"
             f"}}\n")
