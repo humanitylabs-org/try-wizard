@@ -34,6 +34,12 @@ is asked as if the window had opened its own loopback address, the only address 
 headers. Before, these paths went through the shell, whose Agent Service passed the window's Host on, and every app
 with a host allow-list answered `403 Untrusted host` (Tinfoil's sign-in at Mac setup).
 
+Messenger is the one app that knows its owner by Tailscale's name (wizard-messenger front_door.py: a host-side request
+is the owner only with a `Tailscale-User-Login`). Its window route therefore names the owner the way every Serve row
+does, from owner.conf (owner@wizard.local before a sign-in, the Tailscale login after), exactly once, in place of any
+copy a client sent. Without it the window got Messages once (the fresh-box first open) and "Open Messages from your
+Wizard" ever after, until a Tailscale sign-in (wizard-messenger#793, try-wizard#420). Every other app keeps no name.
+
 Writes /run/wizard-local-proxy/routes.conf, owner.conf, shell-owner.conf and shell.conf; prints "changed" when any
 changed (the caller reloads nginx).
 
@@ -79,6 +85,9 @@ STORE_TARGET = "http://127.0.0.1:7791"
 STORE_DATA_MOUNT = "/wizard-os-home/store-data"
 STORE_DATA_TARGET = "http://127.0.0.1:9584/wizard-os-home/store-data"
 LOCAL_OWNER = "owner@wizard.local"
+# Installed apps whose window route names the owner (app_location `named`): the ones that know the owner only by
+# Tailscale's name, like a Serve row gives it (wizard-messenger#793). Others are asked with no name, as on their own port.
+OWNER_NAMED = {"messenger"}
 # The App Manager's list of installed apps (wam apps.json), and the rules the Agent Service's local app routes use for
 # it (wizard-agent-service server/local-app-routes.mjs routeOf): top-level paths the shell answers itself are never an app's.
 APPS_JSON = Path(os.environ.get("WIZARD_APPS_JSON", "/home/wizard/.wizard-os/apps.json"))
@@ -291,13 +300,18 @@ def read_apps() -> dict:
         return {}
 
 
-def app_location(path: str, view_host: str, port: int, strip: bool, wait: bool = False) -> str:
+def app_location(path: str, view_host: str, port: int, strip: bool, wait: bool = False, named: bool = False) -> str:
     """An app's page for the window as if the window had opened the app's own loopback address (try-wizard#300).
 
     Without Serve, the only Host and Origin a builder-made or AI connection app trusts are its own loopback address
     (127.0.0.1:<port>); the window's 127.0.0.1:48023 got `403 Untrusted host`. No owner or forwarding headers either:
-    the app sees exactly what a request to its own port brings, as with the Agent Service's local app routes."""
+    the app sees exactly what a request to its own port brings, as with the Agent Service's local app routes.
+    `named` (OWNER_NAMED): the owner's name from owner.conf instead, once, as a Serve row sends it (wizard-messenger#793)."""
     head = "/" if strip else path
+    cleared = [h for h in ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP",
+                           "CF-Access-Jwt-Assertion", "CF-Connecting-IP", "Tailscale-User-Login", "Tailscale-User-Name",
+                           "Tailscale-User-Profile-Pic", "X-Wizard-Shell-Token", "X-Wizard-Owner-Proof", "Authorization")
+               if not (named and h == "Tailscale-User-Login")]
     own = f"http://{view_host}"
     return (f"location ~ ^{re.escape(path)}(.*)$ {{\n"
             f"  set $wz_rest $1;\n"
@@ -308,10 +322,8 @@ def app_location(path: str, view_host: str, port: int, strip: bool, wait: bool =
             f"  proxy_redirect {own}/ {'$scheme://$http_host' + path if strip else '$scheme://$http_host/'};\n"
             f"  proxy_set_header Host \"{view_host}\";\n"
             f"  proxy_set_header Origin $wz_app_origin;\n"
-            + "".join(f"  proxy_set_header {h} \"\";\n" for h in (
-                "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP",
-                "CF-Access-Jwt-Assertion", "CF-Connecting-IP", "Tailscale-User-Login", "Tailscale-User-Name",
-                "Tailscale-User-Profile-Pic", "X-Wizard-Shell-Token", "X-Wizard-Owner-Proof", "Authorization"))
+            + "".join(f"  proxy_set_header {h} \"\";\n" for h in cleared)
+            + ("  include /run/wizard-local-proxy/owner.conf;\n" if named else "")
             + f"  proxy_set_header Upgrade $http_upgrade;\n"
             f"  proxy_set_header Connection $connection_upgrade;\n"
             f"}}\n")
@@ -400,6 +412,7 @@ def copy_once() -> bool:
     apps = read_apps()
     facts = app_facts(apps)
     pages = app_routes(apps, [m for m, _ in rows])
+    named = {f"/{a}/" for a in OWNER_NAMED}
     # An installed app's page, from Serve or from apps.json, gets its "getting ready" page (try-wizard#336).
     serve_waits = {m: urlsplit(t).port for m, t in rows if urlsplit(t).port in facts}
     waits = sorted(set(serve_waits.values()) | {r[2] for r in pages if r[2] in facts})
@@ -407,7 +420,7 @@ def copy_once() -> bool:
         "".join(location(m, t, wait=serve_waits.get(m, 0)) for m, t in rows) + \
         ("" if any(m == STORE_MOUNT for m, _ in rows) else store_location()) + \
         ("" if any(m == STORE_DATA_MOUNT for m, _ in rows) else store_data_location()) + \
-        "".join(app_location(*r, wait=r[2] in facts) for r in pages) + \
+        "".join(app_location(*r, wait=r[2] in facts, named=r[0] in named) for r in pages) + \
         "".join(wait_location(port, *facts[port]) for port in waits)
     owner = owner_conf(login or LOCAL_OWNER)
     shell_owner = owner_conf(shell_login(login, service_owners()))
