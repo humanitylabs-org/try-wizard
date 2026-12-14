@@ -338,6 +338,135 @@ class OSFeed(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertNotIn('version=', (self.dir / 'output').read_text() if (self.dir / 'output').exists() else '')
 
+    # Promotion disk first (Miguel, 11 Dec 2026): the disk for the release about to go For everyone is built and
+    # staged BEFORE releases/stable moves; os/latest.json switches the moment stable reaches it.
+    def stage(self, version='0.6.0', release='0.3.701', stable=b'0.3.700\n'):
+        self.put('wizardos-stable', stable)
+        d = self.feed(version, release=release)
+        r = self.run_feed('publish', str(d), '--public', 'auto', '--public-build', '360', '--candidate')
+        return d, r
+
+    def test_a_candidate_is_staged_in_os_and_os_latest_waits_for_stable(self):
+        d, r = self.stage()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('STAGED', r.stdout)
+        for ch in ('os-beta', 'os'):
+            for name in ('wizard-os-0.6.0.tar.xz.part00', 'wizard-os-0.6.0.tar.xz.part01'):
+                self.assertEqual((self.bucket / ch / '0.6.0' / name).read_bytes(), (d / name).read_bytes())
+        self.assertEqual((self.bucket / 'os-beta/latest.json').read_bytes(), (d / 'latest.json').read_bytes())
+        self.assertEqual((self.bucket / 'os/candidate.json').read_bytes(), (d / 'latest.json').read_bytes())
+        self.assertEqual((self.bucket / 'os/latest.json').read_bytes(), self.live)
+        self.assertNotIn('put-object os/latest.json', self.calls())
+        # The train before stable moves: held, os/ untouched.
+        r = self.run_feed('promote', '--public-build', '360')
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('not a promotion disk', r.stdout)
+        self.assertEqual((self.bucket / 'os/latest.json').read_bytes(), self.live)
+        # Stable reaches 0.3.701 (release-promote's wizardos-stable-moved): os/latest.json switches, no copy.
+        self.put('wizardos-stable', b'0.3.701\n')
+        r = self.run_feed('promote', '--public-build', '360', '--expect-stable', '0.3.701')
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('reads 0.3.701', r.stdout)
+        self.assertEqual((self.bucket / 'os/latest.json').read_bytes(), (d / 'latest.json').read_bytes())
+        self.assertEqual((self.bucket / 'os/rollback/latest-before-0.6.0.json').read_bytes(), self.live)
+        self.assertFalse([c for c in self.calls() if c.startswith('copy-object')])
+        self.assertEqual([c for c in self.calls() if c.startswith('put-object')][-1], 'put-object os/latest.json')
+
+    def test_a_later_tester_disk_on_os_beta_does_not_strand_the_candidate(self):
+        d, r = self.stage()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        # Someone publishes another disk from the old stable meanwhile, held (no public build): os-beta/latest.json moves.
+        r = self.run_feed('publish', str(self.feed('0.6.1', release='0.3.700')), '--public', 'auto', '--public-build', '')
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(json.loads((self.bucket / 'os-beta/latest.json').read_text())['version'], '0.6.1')
+        self.put('wizardos-stable', b'0.3.701\n')
+        r = self.run_feed('promote', '--public-build', '360')
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('staged candidate disk 0.6.0', r.stdout)
+        self.assertEqual((self.bucket / 'os/latest.json').read_bytes(), (d / 'latest.json').read_bytes())
+
+    def test_a_candidate_must_not_be_older_than_stable_and_needs_a_readable_stable(self):
+        for stable, why in ((b'0.3.702\n', 'older than For everyone'), (b'<html>', 'stable is unreadable')):
+            shutil.rmtree(self.bucket / 'os-beta', ignore_errors=True)
+            _d, r = self.stage(stable=stable)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn(why, r.stderr)
+            self.assertFalse((self.bucket / 'os/candidate.json').exists())
+            self.assertFalse((self.bucket / 'os-beta/latest.json').exists())
+
+    def test_a_candidate_that_is_already_stable_is_a_plain_promotion_disk(self):
+        d, r = self.stage(stable=b'0.3.701\n')
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('a promotion disk', r.stdout)
+        self.assertEqual((self.bucket / 'os/latest.json').read_bytes(), (d / 'latest.json').read_bytes())
+        self.assertFalse((self.bucket / 'os/candidate.json').exists())
+
+    def test_a_dry_run_candidate_never_touches_os(self):
+        self.put('wizardos-stable', b'0.3.700\n')
+        r = self.run_feed('publish', str(self.feed(release='0.3.701')), '--channel', 'os-dryrun', '--public', 'auto',
+                          '--public-build', '360', '--candidate')
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('Dry run: candidate disk', r.stdout)
+        self.assertFalse([c for c in self.calls() if ' os/' in c])
+        self.assertTrue((self.bucket / 'os-dryrun/latest.json').exists())
+
+    def test_expect_stable_gives_up_after_the_wait_and_fails_closed(self):
+        self.stage()
+        r = self.run_feed('promote', '--public-build', '360', '--expect-stable', '0.3.701', STABLE_WAIT='1')
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('still reads 0.3.700', r.stdout)
+        self.assertEqual((self.bucket / 'os/latest.json').read_bytes(), self.live)
+
+    def plan_w(self, wizardos, version='next', event='workflow_dispatch'):
+        out = self.dir / 'output'
+        out.unlink(missing_ok=True)
+        r = self.run_feed('plan', '--event', event, '--schedule', '', '--nightly', self.NIGHTLY, '--version', version,
+                          '--wizardos', wizardos)
+        lines = out.read_text().splitlines() if out.exists() else []
+        get = lambda k: next((l.split('=', 1)[1] for l in lines if l.startswith(k + '=')), None)  # noqa: E731
+        return r, get('version'), get('wizardos')
+
+    def test_a_candidate_run_checks_the_wizardos_release(self):
+        self.put('wizardos-stable', b'0.3.700\n')
+        self.put('0.3.701.json', b'{}')
+        r, v, w = self.plan_w('0.3.701')
+        self.assertEqual((r.returncode, v, w), (0, '0.6.1', '0.3.701'), r.stderr + r.stdout)
+        self.assertIn('Promotion candidate', r.stdout)
+        for wizardos, version, why in (('0.3.699', 'next', 'older than WizardOS For everyone'),
+                                       ('0.3.705', 'next', 'not in the public release mirror'),
+                                       ('0.3.701', '', 'needs a manual run with a version'),
+                                       ('latest', 'next', 'not a disk version')):
+            r, v, w = self.plan_w(wizardos, version)
+            self.assertEqual(r.returncode, 1, (wizardos, r.stdout))
+            self.assertIn(why, r.stderr)
+        # No wizardos: the output says so (empty), the build follows stable as before.
+        r, v, w = self.plan_w('')
+        self.assertEqual((r.returncode, w), (0, ''), r.stderr)
+
+    def test_scheduled_runs_build_no_disk_while_a_candidate_waits(self):
+        self.put('os-beta/latest.json', json.dumps({'version': '0.4.0', 'wizardosRelease': '0.3.690'}).encode())
+        self.put('wizardos-stable', b'0.3.700\n')
+        self.put('os/candidate.json', json.dumps({'version': '0.6.3', 'wizardosRelease': '0.3.701',
+                                                  'minAppBuild': 354}).encode())
+        for schedule in (self.NIGHTLY, '17 */6 * * *'):
+            r, v = self.plan('schedule', schedule)
+            self.assertEqual((r.returncode, v), (0, ''), r.stderr + r.stdout)
+            self.assertIn('is staged and waits for For everyone', r.stdout)
+        # A manual `next` still builds (the operator's choice).
+        r, v = self.plan('workflow_dispatch', version='next')
+        self.assertEqual((r.returncode, v), (0, '0.6.4'), r.stderr + r.stdout)
+        # Stale (its promotion never came): the nightly builds again.
+        r = self.run_feed('plan', '--event', 'schedule', '--schedule', self.NIGHTLY, '--nightly', self.NIGHTLY,
+                          CANDIDATE_HOURS='0')
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('no longer holding disk builds', r.stdout)
+        self.assertIn('version=0.6.4', (self.dir / 'output').read_text())
+        # Stable reached the candidate: the 6-hourly train does not build another disk; its promote job switches os/.
+        self.put('wizardos-stable', b'0.3.701\n')
+        r, v = self.plan('schedule', '17 */6 * * *')
+        self.assertEqual((r.returncode, v), (0, ''), r.stderr + r.stdout)
+        self.assertIn('already carry WizardOS 0.3.701', r.stdout)
+
     def test_split_release_writes_min_app_build(self):
         if not shutil.which('xz'):
             self.skipTest('needs xz')
@@ -383,6 +512,23 @@ class Workflow(unittest.TestCase):
         self.assertIn('label:release-blocker state:open', text)
         self.assertIn("!inputs.dry_run", text)
         self.assertIn('os-feed.py promote --public-build', text)
+
+
+    def test_a_promotion_switches_os_within_minutes_of_stable_moving(self):
+        text = WORKFLOW.read_text()
+        self.assertIn('types: [wizardos-stable-moved]', text)
+        # Its own concurrency group: never queued behind an hour-long disk build.
+        self.assertIn("github.event_name == 'repository_dispatch' && 'wizardos-mac-disk-promote'", text)
+        self.assertIn('EXPECT_STABLE: ${{ github.event.client_payload.stable }}', text)
+        self.assertIn('--expect-stable "$EXPECT_STABLE"', text)
+        # The candidate input reaches the plan, the build (os.sh WIZARD_RELEASE), the release check and the publish.
+        self.assertIn('--wizardos "${WIZARDOS:-}"', text)
+        self.assertIn('--target "${WIZARDOS:-}"', text)
+        self.assertIn('WIZARD_RELEASE: ${{ needs.plan.outputs.wizardos }}', text)
+        self.assertIn('the promotion candidate disk carries WizardOS', text)
+        self.assertIn('${CANDIDATE:+--candidate}', text)
+        build = (GUEST / 'build-image.sh').read_text()
+        self.assertIn("printf 'export WIZARD_RELEASE=%s\\n' \"$WIZARD_RELEASE\" >> \"$WORK/g/provision.env\"", build)
 
 
 class BootTest(unittest.TestCase):

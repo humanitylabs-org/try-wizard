@@ -29,6 +29,10 @@ OUT=$W/out; WORK=$W/work; mkdir -p "$OUT" "$WORK"
 # box): .github/workflows/os-image.yml builds the Mac disk that way (try-wizard#266). Unset keeps the old pins.
 WAM_COMMIT=${WAM_COMMIT-1eab0eb991e4031f3fd992c9745f0f9d9f4bfd7a}
 WAM_IMAGE=${WAM_IMAGE-ghcr.io/humanitylabs-org/wizard-app-manager@sha256:8afef790d701d8bdd6728187f943c5d4de50cd09da5dc29f245f636af32c1117}
+# WIZARD_RELEASE (full build; an incremental one uses TARGET_RELEASE): install exactly that WizardOS release, a
+# promotion candidate built before releases/stable moves. Empty: os.sh takes releases/stable.
+WIZARD_RELEASE=${WIZARD_RELEASE:-}
+[[ -z "$WIZARD_RELEASE" || "$WIZARD_RELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "WIZARD_RELEASE must look like 0.3.780"; exit 1; }
 BUILD_DISK_GB=${BUILD_DISK_GB:-48}
 # Slim factory (default): voice, Browser and AI Accounts are left out of the download (voice installs itself after
 # first launch). FACTORY=full keeps every default app. HERMES_IMAGE pins the Hermes engine image (slim build).
@@ -54,6 +58,8 @@ cp -R "$HERE/host-update" "$WORK/g/host-update"
 # A locally built engine image (docker save) rides into the build disk and is loaded during provisioning.
 if [ -n "${HERMES_IMAGE_TAR:-}" ]; then cp "$HERMES_IMAGE_TAR" "$WORK/g/hermes-image.tar"; fi
 printf 'WAM_COMMIT=%s\nWAM_IMAGE=%s\nHERMES_IMAGE=%s\nFACTORY=%s\n' "$WAM_COMMIT" "$WAM_IMAGE" "$HERMES_IMAGE" "$FACTORY" > "$WORK/g/provision.env"
+# A promotion candidate (os-image.yml input wizardos): os.sh installs that WizardOS release instead of releases/stable.
+if [ -n "$WIZARD_RELEASE" ]; then printf 'export WIZARD_RELEASE=%s\n' "$WIZARD_RELEASE" >> "$WORK/g/provision.env"; fi
 docker run --rm --privileged -e GB=$BUILD_DISK_GB -v "$WORK:/w" alpine:3.21 sh -eu -c '
 apk add -q e2fsprogs tar coreutils shadow file >/dev/null
 R=/r; rm -rf $R; mkdir -p $R

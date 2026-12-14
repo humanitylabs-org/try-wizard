@@ -44,6 +44,41 @@ class Decide(unittest.TestCase):
                 dp.decide('incremental', p, stable, HASH, TODAY)
 
 
+class Target(unittest.TestCase):
+    """A promotion candidate (os-image.yml input wizardos) is built for its own release, never an older one."""
+
+    def run_plan(self, target, stable='0.3.728'):
+        import argparse
+        import contextlib
+        import io
+        import json
+        from unittest import mock
+        feed = json.dumps(prev()).encode()
+
+        def get(url, timeout=60):
+            return stable.encode() if url == dp.STABLE_URL else feed
+        out = io.StringIO()
+        with mock.patch.object(dp, 'get', side_effect=get), mock.patch.dict('os.environ', {'GITHUB_OUTPUT': ''}), \
+                contextlib.redirect_stdout(out):
+            dp.plan(argparse.Namespace(mode='auto', from_feed='', target=target))
+        text = out.getvalue()
+        return json.loads(text[text.index('{'):]), text
+
+    def test_the_target_replaces_stable(self):
+        got, text = self.run_plan('0.3.730')
+        self.assertEqual(got['target'], '0.3.730')
+        self.assertIn('Promotion candidate: building for WizardOS 0.3.730 (stable 0.3.728)', text)
+        got, _ = self.run_plan('')
+        self.assertEqual(got['target'], '0.3.728')
+
+    def test_an_older_or_odd_target_is_refused(self):
+        for target in ('0.3.700', 'latest', '0.3'):
+            with self.assertRaises(SystemExit):
+                self.run_plan(target)
+        with self.assertRaises(SystemExit):
+            self.run_plan('0.3.730', stable='<html>')
+
+
 class Inputs(unittest.TestCase):
     def test_injected_files_are_the_code_only_update(self):
         names = dp.inject_list()
