@@ -112,5 +112,15 @@ class NewerIsSuccess(unittest.TestCase):
         self.assertIn("return x[i] > y[i]", n)
 
 
+class ReasonCode(unittest.TestCase):
+    def test_local_changes_refusal_has_its_own_code(self):
+        # The App Manager's installer refuses a hand-edited checkout ("... has local changes; a pinned install would
+        # run them"); the owner's Details should say so, not "The installer stopped with an error".
+        rc = body("reasonCode")
+        self.assertIn('("has local changes", "localchanges")', rc)
+        self.assertLess(rc.index('"has local changes"'), rc.index('"installer said"'))   # first match wins
+        self.assertRegex("localchanges", r"^[a-z]{1,20}$")   # what wizard-ctl update-phase accepts
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
