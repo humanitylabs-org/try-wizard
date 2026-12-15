@@ -19,7 +19,8 @@
 # SNAPSHOT_MAX_DAYS (default 7: one true from-zero run a week), or when FULL=true.
 #
 # Env: FEED_URL (default os-beta/latest.json: the disk a fresh Mac gets with a tester app), WIZARD_QA_ANTHROPIC_KEY or
-# WIZARD_QA_OPENROUTER_KEY (setup's brain step, "Use an API key"; read from the env, never argv), STORE_APP (default
+# WIZARD_QA_OPENROUTER_KEY (setup's brain step: a `claude setup-token` connects as the owner's Claude sign-in, an API
+# key through "Use an API key"; read from the env, never argv; fresh-mac-first-chat.py), STORE_APP (default
 # wizard-notes), QA_TIMEOUT (seconds for the disk download + first boot, default 2400), ADVISORY (comma list of step ids
 # that are reported but do not fail), SNAPSHOT_DIR (where saved installed Macs live; unset = always from zero),
 # SNAPSHOT_MAX_DAYS, FULL (true = from zero).
@@ -29,9 +30,9 @@
 #   boot       the disk downloads from the feed, WizardOS boots, the window leaves "Setting up", /wizard/health 200
 #   guest      the bundled guest update does not roll back or fail (transaction.json phase), no rollback screen
 #   name       setup's name saves (POST /api/name 200, /api/state shows it)
-#   brain      Claude connects with the key and the wake-up check gets a reply
+#   brain      Claude connects (Claude sign-in hand-over, or the API key) and the wake-up check gets a reply
 #   phone      the phone step's Connect shows a pairing (Tailscale sign-in link or wizard://connect link)
-#   chat       setup finishes and the first chat gets the agent's reply
+#   chat       setup finishes (Start chatting) and one message sent into the first chat gets the agent's reply
 #   store      the window's App Store lists apps from the App Index
 #   install-app one Store app installs (App Manager, as the Store's Get does) and shows as installed in the window
 #   messenger  Messenger is installed on the fresh Wizard
@@ -377,10 +378,17 @@ else
 fi
 
 # ---- brain ----
-if [ -n "${WIZARD_QA_ANTHROPIC_KEY:-}${WIZARD_QA_OPENROUTER_KEY:-}" ]; then
+# Claude connects the way an owner connects it (try-wizard#425): a Claude subscription sign-in (`claude setup-token` on
+# a test Claude account, in WIZARD_QA_CLAUDE_TOKEN or WIZARD_QA_ANTHROPIC_KEY) goes through setup's Claude sign-in
+# hand-over, the path the Mac app takes after the owner signs in; an API key still goes through "Use an API key".
+FIRST_CHAT="$HERE/tools/fresh-mac-first-chat.py"
+if BREQ=$(python3 "$FIRST_CHAT" brain-request); then
   t=$(now)
-  BODY=$(python3 -c 'import json,os;a=os.environ.get("WIZARD_QA_ANTHROPIC_KEY");print(json.dumps({"kind":"apikey","provider":"anthropic" if a else "openrouter","key":a or os.environ["WIZARD_QA_OPENROUTER_KEY"]}))')
-  FMW_MAX_TIME=200 fmw_post 600 /api/brain "$BODY" "$EV/brain.json"; unset BODY
+  BPATH=$(printf '%s' "$BREQ" | python3 -c 'import json,sys;print(json.load(sys.stdin)["path"])')
+  BHOW=$(printf '%s' "$BREQ" | python3 -c 'import json,sys;print(json.load(sys.stdin)["how"])')
+  BODY=$(printf '%s' "$BREQ" | python3 -c 'import json,sys;print(json.dumps(json.load(sys.stdin)["body"]))'); unset BREQ
+  echo "== brain: $BHOW"
+  FMW_MAX_TIME=200 fmw_post 600 "$BPATH" "$BODY" "$EV/brain.json"; unset BODY
   BL=$(python3 -c "import json;d=json.load(open('$EV/brain.json'));print((d.get('brain') or {}).get('label') or 'ERROR '+str(d.get('error','')))" 2>/dev/null)
   RP=""; VE=""
   for try in 1 2; do   # a person who sees no reply presses Check again once
@@ -389,10 +397,10 @@ if [ -n "${WIZARD_QA_ANTHROPIC_KEY:-}${WIZARD_QA_OPENROUTER_KEY:-}" ]; then
     VE=$(python3 -c "import json;d=json.load(open('$EV/verify.json'));print(d.get('error') or '')" 2>/dev/null)
     [ -n "$RP" ] && break
   done
-  [ -n "$RP" ] && result brain PASS "brain '$BL' answered the wake-up check in $(since "$t")s: $RP" \
-               || { result brain FAIL "brain '$BL': no wake-up reply after $(since "$t")s ${VE:+($VE)}"; snap 5-brain-failure; }
+  [ -n "$RP" ] && result brain PASS "brain '$BL' ($BHOW) answered the wake-up check in $(since "$t")s: $RP" \
+               || { result brain FAIL "brain '$BL' ($BHOW): no wake-up reply after $(since "$t")s ${VE:+($VE)}"; snap 5-brain-failure; }
 else
-  result brain BLOCKED "no brain key on this runner (repository secret WIZARD_QA_ANTHROPIC_KEY or WIZARD_QA_OPENROUTER_KEY), so setup's brain step could not be tried"
+  result brain BLOCKED "no brain key on this runner: put a test Claude account's \`claude setup-token\` (or an API key) in the repository secret WIZARD_QA_ANTHROPIC_KEY (or WIZARD_QA_OPENROUTER_KEY), so setup's brain step could not be tried"
 fi
 
 # ---- phone ----
@@ -421,22 +429,32 @@ done
 result phone "${PHONE%% *}" "${PHONE#* } (after $(since "$t")s)"; snap 6-phone
 
 # ---- chat ----
+# Start chatting like the owner, then the owner's first message into that chat and the agent's reply to it
+# (try-wizard#425). Since chat onboarding (wizard-setup, 10 Dec 2026) Start chatting opens a scripted welcome and starts
+# no agent run, so waiting for a reply nobody asked for could never pass; a run that ends "Needs retry"
+# (wizard-agent-service#964) is a FAIL that names the run's own error.
+# chat_send <session>: the message goes in from inside the guest (fresh-mac-first-chat.py send, as Wizard UX sends it).
+chat_send() {
+  { printf "cat > /tmp/fmc-first-chat.py <<'FMC_FIRST_CHAT_PY'\n"; cat "$FIRST_CHAT"; printf 'FMC_FIRST_CHAT_PY\n'
+    printf 'python3 /tmp/fmc-first-chat.py send %q %q\n' "$1" "${CHAT_TIMEOUT:-300}"; } | bash "$HERE/qa-guest.sh"
+}
 SID=""
 if grep -q '"step": "brain", "verdict": "PASS"' "$RES"; then
-  TF=$(now); fmw_post 300 /api/finish '{}' "$EV/finish.json"
+  fmw_post 300 /api/finish '{}' "$EV/finish.json"
   SID=$(python3 -c "import json;print(json.load(open('$EV/finish.json')).get('firstSessionId') or '')" 2>/dev/null)
-  R=""
-  for _ in $(seq 1 150); do
-    [ -n "$SID" ] || break
-    R=$(curl -s -m 10 "$U/wizard/hermes/api/sessions/$SID/messages?limit=50" | python3 -c "
-import json,sys
-d=json.load(sys.stdin); ms=(d.get('data') or d.get('messages')) if isinstance(d,dict) else d
-txt=[m.get('content') for m in ms or [] if m.get('role')=='assistant' and isinstance(m.get('content'),str) and m.get('content').strip()]
-print(txt[-1].replace(chr(10),' ')[:160] if txt else '')" 2>/dev/null)
-    [ -n "$R" ] && break; sleep 2
-  done
-  [ -n "$R" ] && result chat PASS "setup finished; first chat replied in $(since "$TF")s: $R" \
-              || result chat FAIL "setup finish ${SID:+made chat $SID but it got}${SID:-gave no first chat; }no reply in 300s"
+  if [ -z "$SID" ]; then
+    result chat FAIL "Start chatting (POST /api/finish, HTTP $FMW_CODE) opened no first chat: $(head -c 300 "$EV/finish.json" 2>/dev/null)"
+  else
+    chat_send "$SID" > "$EV/first-chat.log" 2>&1
+    CH=$(grep '^{.*"verdict"' "$EV/first-chat.log" | tail -1); printf '%s\n' "$CH" > "$EV/first-chat.json"
+    CV=$(printf '%s' "$CH" | python3 -c 'import json,sys;print(json.load(sys.stdin)["verdict"])' 2>/dev/null)
+    CD=$(printf '%s' "$CH" | python3 -c 'import json,sys;print(json.load(sys.stdin)["detail"])' 2>/dev/null)
+    case "$CV" in
+      PASS) result chat PASS "setup finished (first chat $SID); the first message $CD" ;;
+      FAIL) result chat FAIL "setup finished (first chat $SID); the first message got no reply: $CD" ;;
+      *) result chat TEST-FAULT "could not send the first message from inside the guest (no answer from fresh-mac-first-chat.py; see first-chat.log)" ;;
+    esac
+  fi
   qa reload; sleep 8; snap 7-wizard-ux
 elif grep -q '"step": "brain", "verdict": "BLOCKED"' "$RES"; then
   result chat BLOCKED "not tried: no brain key on this runner"
