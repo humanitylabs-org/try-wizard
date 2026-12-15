@@ -142,6 +142,46 @@ final class EarlySetupTests: XCTestCase {
         XCTAssertNil(s.brain)
     }
 
+    /// try-wizard#428: the Tailscale card's "I've done this" on the early page reaches WizardOS's setup, last.
+    func testTailscaleReadyIsAnsweredHereAndHandedOverLast() {
+        let s = make()
+        XCTAssertEqual(call(s, "GET", "/api/state").1["tailscaleReady"] as? Bool, false)
+        let r = call(s, "POST", "/api/tailscale-ready", [:])
+        XCTAssertEqual(r.0, 200)
+        XCTAssertEqual(r.1["tailscaleReady"] as? Bool, true)
+        XCTAssertEqual(r.1["preboot"] as? Bool, true)
+        XCTAssertEqual(call(s, "POST", "/api/tailscale-ready", [:]).0, 200, "tapping again is fine")
+        XCTAssertEqual(call(s, "GET", "/api/state").1["tailscaleReady"] as? Bool, true)
+
+        _ = call(s, "POST", "/api/name", ["name": "Merlin"])
+        _ = call(s, "POST", "/api/brain", ["kind": "apikey", "provider": "openrouter", "key": "sk-or-" + String(repeating: "x", count: 20)])
+        let supported: [String: Any] = ["brain": NSNull(), "done": false, "tailscaleReady": false]
+        let steps = s.applySteps(guestState: supported)
+        XCTAssertEqual(steps.map(\.path), ["/api/name", "/api/brain", "/api/tailscale-ready"], "after the brain, never before it")
+        XCTAssertEqual(steps.last?.isBrain, false)
+        XCTAssertEqual(steps.last?.contentType, "application/json")
+        XCTAssertEqual(String(decoding: steps.last!.body, as: UTF8.self), "{}")
+        // An older WizardOS setup (no `tailscaleReady` in its state, or no state) would answer 404: left out.
+        XCTAssertEqual(s.applySteps(guestState: ["brain": NSNull(), "done": false]).map(\.path), ["/api/name", "/api/brain"])
+        XCTAssertEqual(s.applySteps(guestState: nil).map(\.path), ["/api/name", "/api/brain"])
+        // A setup that already has a brain or is finished still gets nothing.
+        XCTAssertEqual(s.applySteps(guestState: ["brain": ["kind": "claude"], "tailscaleReady": false]), [])
+        XCTAssertEqual(s.applySteps(guestState: ["done": true, "brain": NSNull(), "tailscaleReady": false]), [])
+    }
+
+    func testTailscaleNotTappedIsNotHandedOver() {
+        let s = make()
+        _ = call(s, "POST", "/api/name", ["name": "Ada"])
+        _ = call(s, "POST", "/api/brain/private", ["key": String(repeating: "t", count: 30)])
+        XCTAssertEqual(s.applySteps(guestState: ["brain": NSNull(), "done": false, "tailscaleReady": false]).map(\.path),
+                       ["/api/name", "/api/brain/private"])
+        // Also with only a deferred ChatGPT (no brain step), the answer would still come last.
+        XCTAssertEqual(call(s, "POST", "/api/tailscale-ready", [:]).0, 200)
+        XCTAssertEqual(call(s, "POST", "/api/brain/chatgpt/later").0, 200)
+        XCTAssertEqual(s.applySteps(guestState: ["brain": NSNull(), "tailscaleReady": false]).map(\.path),
+                       ["/api/name", "/api/tailscale-ready"])
+    }
+
     func testClaudeAndTinfoilAndChatGPTHandOver() {
         let s = make()
         _ = call(s, "POST", "/api/name", ["name": "Ada"])
