@@ -4,7 +4,7 @@
   fresh-mac-first-chat.py brain-request
       On the runner. Prints {"path", "body", "how"} for setup's brain step from the env, never argv:
       a Claude subscription sign-in (the output of `claude setup-token` on a test Claude account, starts sk-ant-oat) in
-      WIZARD_QA_CLAUDE_TOKEN or WIZARD_QA_ANTHROPIC_KEY goes through setup's own Claude sign-in hand-over
+      the repository secret WIZARD_QA_ANTHROPIC_KEY goes through setup's own Claude sign-in hand-over
       (POST /api/brain/claude/token: what the Mac app sends after the owner signs in to Claude); an Anthropic or
       OpenRouter API key goes through "Use an API key" (POST /api/brain). Exit 1 when there is none.
 
@@ -37,10 +37,10 @@ NOT_A_REPLY = re.compile(r"Provider said:|\b(?:HTTP\s*)?40[13]\b|invalid[ _-]?(?
 
 
 def brain_request():
-    claude = os.environ.get("WIZARD_QA_CLAUDE_TOKEN", "").strip()
+    claude = ""
     anthropic = os.environ.get("WIZARD_QA_ANTHROPIC_KEY", "").strip()
     openrouter = os.environ.get("WIZARD_QA_OPENROUTER_KEY", "").strip()
-    if not claude and anthropic.startswith("sk-ant-oat"):
+    if anthropic.startswith("sk-ant-oat"):
         claude, anthropic = anthropic, ""
     if claude:
         out = {"path": "/api/brain/claude/token", "body": {"token": claude},

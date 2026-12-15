@@ -379,7 +379,7 @@ fi
 
 # ---- brain ----
 # Claude connects the way an owner connects it (try-wizard#425): a Claude subscription sign-in (`claude setup-token` on
-# a test Claude account, in WIZARD_QA_CLAUDE_TOKEN or WIZARD_QA_ANTHROPIC_KEY) goes through setup's Claude sign-in
+# a test Claude account, in the secret WIZARD_QA_ANTHROPIC_KEY) goes through setup's Claude sign-in
 # hand-over, the path the Mac app takes after the owner signs in; an API key still goes through "Use an API key".
 FIRST_CHAT="$HERE/tools/fresh-mac-first-chat.py"
 if BREQ=$(python3 "$FIRST_CHAT" brain-request); then

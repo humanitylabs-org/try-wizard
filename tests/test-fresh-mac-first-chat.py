@@ -35,8 +35,6 @@ class BrainRequest(unittest.TestCase):
         rc, req = brain(WIZARD_QA_ANTHROPIC_KEY=OAT)
         self.assertEqual((rc, req['path'], req['body']), (0, '/api/brain/claude/token', {'token': OAT}))
         self.assertIn('Claude sign-in', req['how'])
-        rc, req = brain(WIZARD_QA_CLAUDE_TOKEN=OAT, WIZARD_QA_ANTHROPIC_KEY='sk-ant-api03-key')
-        self.assertEqual(req['path'], '/api/brain/claude/token')
 
     def test_an_api_key_still_uses_use_an_api_key(self):
         rc, req = brain(WIZARD_QA_ANTHROPIC_KEY='sk-ant-api03-key')
