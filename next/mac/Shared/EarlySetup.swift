@@ -91,6 +91,8 @@ public final class WizardEarlySetup {
     public var install: (fraction: Double, line: String) = (0, "")
     /// Set while the Mac hands the answers to WizardOS (the page says so instead of the install line).
     public var applying: String?
+    /// The owner tapped "I've done this" on the optional Tailscale card (try-wizard#428); handed to WizardOS last.
+    public private(set) var tailscaleReady = false
     /// Called once the owner has chosen a brain (the Mac hands the answers over then if WizardOS is already up).
     public var onAnswered: (() -> Void)?
     private var claude: (attempt: String, verifier: String, state: String, url: URL)?
@@ -146,6 +148,7 @@ public final class WizardEarlySetup {
                                 "privateFirst": ["on": false, "offered": true, "supported": false],
                                 // The page signs in to ChatGPT right here (an older Mac app leaves this out: deferred).
                                 "chatgptEarly": true,
+                                "tailscaleReady": tailscaleReady,
                                 "install": ["fraction": install.fraction, "line": applying ?? install.line]]
         if let brain { s["brain"] = ["kind": brain.kind, "label": brain.label, "later": brain == .chatgpt] }
         else { s["brain"] = NSNull() }
@@ -184,6 +187,10 @@ public final class WizardEarlySetup {
             guard data.count <= 6 * 1024 * 1024 else { reply(.error("Pick an image under 6 MB.")); return }
             guard Self.isImage(data) else { reply(.error("Use a PNG, JPEG, WebP, or GIF image.")); return }
             portrait = data
+            reply(.json(state()))
+        case "/api/tailscale-ready":
+            // The Tailscale card's "I've done this" (wizard-setup#12): kept here, handed to WizardOS after the brain.
+            tailscaleReady = true
             reply(.json(state()))
         case "/api/brain":
             let provider = json["provider"] as? String ?? ""
@@ -456,6 +463,9 @@ public final class WizardEarlySetup {
             steps.append(json("/api/brain/chatgpt/token", ["access_token": access, "refresh_token": refresh], timeout: 180, brain: true))
         case .chatgpt?, nil: break
         }
+        // Last, after the brain (the hand-over stops at the first refused step), and only when WizardOS's setup says it
+        // takes the call: its state carries `tailscaleReady` as true/false (wizard-setup#12); an older one would answer 404.
+        if tailscaleReady, guestState?["tailscaleReady"] is Bool { steps.append(json("/api/tailscale-ready", [:])) }
         return steps
     }
 
