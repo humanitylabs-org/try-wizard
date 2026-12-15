@@ -163,6 +163,7 @@ final class EarlySetupTests: XCTestCase {
         XCTAssertEqual(String(decoding: steps.last!.body, as: UTF8.self), "{}")
         // An older WizardOS setup (no `tailscaleReady` in its state, or no state) would answer 404: left out.
         XCTAssertEqual(s.applySteps(guestState: ["brain": NSNull(), "done": false]).map(\.path), ["/api/name", "/api/brain"])
+        XCTAssertEqual(s.applySteps(guestState: ["brain": NSNull(), "tailscaleReady": NSNull()]).map(\.path), ["/api/name", "/api/brain"])
         XCTAssertEqual(s.applySteps(guestState: nil).map(\.path), ["/api/name", "/api/brain"])
         // A setup that already has a brain or is finished still gets nothing.
         XCTAssertEqual(s.applySteps(guestState: ["brain": ["kind": "claude"], "tailscaleReady": false]), [])

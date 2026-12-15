@@ -464,8 +464,8 @@ public final class WizardEarlySetup {
         case .chatgpt?, nil: break
         }
         // Last, after the brain (the hand-over stops at the first refused step), and only when WizardOS's setup says it
-        // takes the call: its state carries `tailscaleReady` (wizard-setup#12); an older setup page would answer 404.
-        if tailscaleReady, guestState?["tailscaleReady"] != nil { steps.append(json("/api/tailscale-ready", [:])) }
+        // takes the call: its state carries `tailscaleReady` as true/false (wizard-setup#12); an older one would answer 404.
+        if tailscaleReady, guestState?["tailscaleReady"] is Bool { steps.append(json("/api/tailscale-ready", [:])) }
         return steps
     }
 
