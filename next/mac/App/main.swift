@@ -1814,7 +1814,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     /// While the owner is still answering on the page the app carries, the hand-over waits for the brain, so setup
     /// never asks again and a Claude sign-in in progress is not lost (try-wizard#341).
     func openSetupAfterInstall() {
-        if let early = earlySetup, showingEarlySetup, early.brain == nil {
+        if let early = earlySetup, showingEarlySetup, !early.answered {
             NSLog("Wizard: WizardOS is ready; waiting for the owner to finish Name and Connect brain")
             early.applying = "\(WizardOSName.text) is ready"
             pushEarlyInstall()
