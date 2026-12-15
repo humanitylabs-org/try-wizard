@@ -8,7 +8,8 @@ name: Fresh Mac check
 # Advisory (James, 9 Dec 2026, try-wizard#387): it never blocks a merge. Quick checks gate merges (CI, the Mac release
 # build with its hosted launch and upgrade tests, the Builder's tester); this full run happens once a day on the newest
 # tester build and on demand, and its commit status "Fresh Mac check (advisory)" is information only (main keeps no
-# required check for it). A failing daily run opens or updates one try-wizard bug per failing step set.
+# required check for it). Releases are different (try-wizard#425): once it has passed once, release.yml's
+# fresh-mac-gate runs it on the release PR's build and a run that does not pass blocks publish. A failing daily run opens or updates one try-wizard bug per failing step set.
 #
 # Jobs:
 #  1. candidate  ubuntu-latest, read-only token. Finds the DMG: the newest tester build (mac-beta, the daily run and a
