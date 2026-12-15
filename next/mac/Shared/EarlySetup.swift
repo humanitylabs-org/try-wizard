@@ -13,8 +13,12 @@ import FoundationNetworking
 /// `applySteps()` are posted to its setup server and the window opens the real setup page, which goes straight on to
 /// waking the Wizard. Offline (the page can't be fetched) the window keeps the plain install bar.
 ///
-/// The Claude sign-in is finished here as soon as the code is pasted (Anthropic's code would not wait for the unpack);
-/// ChatGPT's sign-in runs inside WizardOS, so choosing it is kept and its sign-in starts once WizardOS is ready.
+/// The Claude sign-in is finished here as soon as the code is pasted (Anthropic's code would not wait for the unpack).
+/// ChatGPT's sign-in runs here too (James, 15 Dec 2026: it used to wait for WizardOS): the same OpenAI device login
+/// Hermes runs (hermes_cli/auth_codex.py, same client and endpoints), answered through the same
+/// /api/brain/chatgpt/start + GET /api/brain/chatgpt?attempt= calls the page makes to WizardOS's setup, and the tokens
+/// are handed over to /api/brain/chatgpt/token (hermes_brain.py `codextoken`). A page that still asks for
+/// /api/brain/chatgpt/later (an older setup page) keeps the old deferred sign-in.
 public final class WizardEarlySetup {
     public static let scheme = "wizard-setup"
     public static let home = URL(string: "wizard-setup://setup/")!
@@ -23,13 +27,16 @@ public final class WizardEarlySetup {
         case apikey(provider: String, key: String)
         case claude(token: String)
         case tinfoil(key: String)
+        /// ChatGPT chosen, its sign-in left to WizardOS (an older setup page).
         case chatgpt
+        /// ChatGPT signed in here: Hermes's device login finished on the Mac.
+        case chatgptSignedIn(access: String, refresh: String)
         public var kind: String {
             switch self {
             case .apikey: return "apikey"
             case .claude: return "claude"
             case .tinfoil: return "private"
-            case .chatgpt: return "chatgpt"
+            case .chatgpt, .chatgptSignedIn: return "chatgpt"
             }
         }
         var label: String {
@@ -37,7 +44,7 @@ public final class WizardEarlySetup {
             case .apikey(let provider, _): return (provider == "openrouter" ? "OpenRouter" : "Anthropic") + " key"
             case .claude: return "Claude account"
             case .tinfoil: return "Tinfoil (private)"
-            case .chatgpt: return "ChatGPT account"
+            case .chatgpt, .chatgptSignedIn: return "ChatGPT account"
             }
         }
     }
@@ -68,6 +75,15 @@ public final class WizardEarlySetup {
     static let claudeRedirect = "https://platform.claude.com/oauth/code/callback"
     static let claudeTokenURLs = ["https://platform.claude.com/v1/oauth/token", "https://console.anthropic.com/v1/oauth/token"]
 
+    // Hermes's own ChatGPT (OpenAI Codex) device login, pinned Hermes v0.23.6 hermes_cli/auth_constants.py +
+    // auth_codex.py (_codex_request_device_code, _codex_poll_authorization_code, _codex_exchange_authorization_code).
+    static let codexIssuer = "https://auth.openai.com"
+    static let codexClient = "app_EMoamEEZ73f0CkXaXp7hrann"
+    static let codexTokenURL = "https://auth.openai.com/oauth/token"
+    static let codexDeviceURL = "https://auth.openai.com/codex/device"
+    static let codexMaxWait: TimeInterval = 15 * 60
+    static let codexMaxBlips = 6
+
     public private(set) var name = ""
     public private(set) var portrait: Data?
     public private(set) var brain: Brain?
@@ -79,17 +95,46 @@ public final class WizardEarlySetup {
     public var onAnswered: (() -> Void)?
     private var claude: (attempt: String, verifier: String, state: String, url: URL)?
     private var claudeBusy = false
+    /// The ChatGPT device login running now (the page's attempt), as WizardOS's setup reports it.
+    struct Codex {
+        var attempt: String
+        var status = "starting"
+        var userCode: String?
+        var deviceAuthID: String?
+        var interval: TimeInterval = 5
+        var started = Date()
+        var blips = 0
+        var openedOnMac: Bool?
+        var error: String?
+    }
+    private(set) var codex: Codex?
+    /// The ChatGPT sign-in is told to the Mac (onAnswered) once the page has seen it, so the page closes the sign-in
+    /// window before the hand-over moves the window on (or after `codexToldAfter` seconds if the page never asks).
+    private var codexTold = true
+    static let codexToldAfter: TimeInterval = 5
+
+    /// The owner has finished Connect brain here (a ChatGPT sign-in counts once the page has seen it).
+    public var answered: Bool { brain != nil && codexTold }
 
     let pageRoot: URL
     let open: (URL) -> Bool
     let sha256: (Data) -> Data
     let random: (Int) -> Data
     let post: (_ url: URL, _ body: Data, _ done: @escaping (Int, Data?) -> Void) -> Void
+    /// OpenAI's device login: a POST with this content type (JSON or a form), status 0 = not reachable.
+    let openaiPost: (_ url: URL, _ body: Data, _ contentType: String, _ done: @escaping (Int, Data?) -> Void) -> Void
+    /// Runs the block after that many seconds (the device login's poll), on the main queue.
+    let after: (_ seconds: TimeInterval, _ block: @escaping () -> Void) -> Void
+    let now: () -> Date
 
     public init(pageRoot: URL, open: @escaping (URL) -> Bool, sha256: @escaping (Data) -> Data,
                 random: @escaping (Int) -> Data = WizardEarlySetup.secureRandom,
-                post: @escaping (_ url: URL, _ body: Data, _ done: @escaping (Int, Data?) -> Void) -> Void = WizardEarlySetup.httpPost) {
+                post: @escaping (_ url: URL, _ body: Data, _ done: @escaping (Int, Data?) -> Void) -> Void = WizardEarlySetup.httpPost,
+                openaiPost: @escaping (_ url: URL, _ body: Data, _ contentType: String, _ done: @escaping (Int, Data?) -> Void) -> Void = WizardEarlySetup.openaiHTTPPost,
+                after: @escaping (_ seconds: TimeInterval, _ block: @escaping () -> Void) -> Void = { s, b in DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: b) },
+                now: @escaping () -> Date = Date.init) {
         self.pageRoot = pageRoot; self.open = open; self.sha256 = sha256; self.random = random; self.post = post
+        self.openaiPost = openaiPost; self.after = after; self.now = now
     }
 
     /// Something to hand over: a name at least (the page asks for it first).
@@ -99,6 +144,8 @@ public final class WizardEarlySetup {
         var s: [String: Any] = ["name": name, "hasPortrait": portrait != nil, "verified": false, "done": false,
                                 "preboot": true, "bringOffered": false,
                                 "privateFirst": ["on": false, "offered": true, "supported": false],
+                                // The page signs in to ChatGPT right here (an older Mac app leaves this out: deferred).
+                                "chatgptEarly": true,
                                 "install": ["fraction": install.fraction, "line": applying ?? install.line]]
         if let brain { s["brain"] = ["kind": brain.kind, "label": brain.label, "later": brain == .chatgpt] }
         else { s["brain"] = NSNull() }
@@ -111,6 +158,10 @@ public final class WizardEarlySetup {
         let path = url.path.isEmpty ? "/" : url.path
         if method == "GET" || method == "HEAD" {
             if path == "/api/state" { reply(.json(state())); return }
+            if path == "/api/brain/chatgpt" {
+                let attempt = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "attempt" }?.value
+                reply(codexView(attempt)); return
+            }
             if path == "/api/portrait" {
                 guard let portrait else { reply(.error("No portrait yet.", status: 404)); return }
                 reply(Reply(status: 200, body: portrait, contentType: Self.imageType(portrait))); return
@@ -150,7 +201,15 @@ public final class WizardEarlySetup {
             choose(.tinfoil(key: key)); reply(.json(state())); onAnswered?()
         case "/api/brain/chatgpt/later":
             choose(.chatgpt); reply(.json(state())); onAnswered?()
+        case "/api/brain/chatgpt/start":
+            startCodex(json, reply: reply)
+        case "/api/brain/chatgpt/open":
+            guard let attempt = Self.attempt(json["attempt"]), let c = codex, c.attempt == attempt, c.status == "waiting" else {
+                reply(.error("This sign-in attempt is no longer waiting.", status: 409)); return
+            }
+            reply(.json(["opened": open(URL(string: Self.codexDeviceURL)!), "attempt": attempt]))
         case "/api/brain/chatgpt/cancel":
+            if let attempt = Self.attempt(json["attempt"]), codex?.attempt == attempt { codex = nil }
             reply(.json(["status": "idle", "attempt": json["attempt"] ?? NSNull()]))
         case "/api/brain/claude/start":
             guard let attempt = Self.attempt(json["attempt"]) else { reply(.error("A valid sign-in attempt ID is required.")); return }
@@ -176,7 +235,140 @@ public final class WizardEarlySetup {
 
     static let notYet = "That works once setup finishes."
 
-    private func choose(_ b: Brain) { brain = b; claude = nil }
+    private func choose(_ b: Brain) { brain = b; claude = nil; codex = nil; codexTold = true }
+
+    // MARK: ChatGPT: Hermes's device login, run on the Mac
+
+    private func startCodex(_ json: [String: Any], reply: @escaping (Reply) -> Void) {
+        guard let attempt = Self.attempt(json["attempt"]) else { reply(.error("A valid sign-in attempt ID is required.")); return }
+        if let c = codex {
+            if c.attempt == attempt { reply(.json(["status": c.status, "attempt": attempt])); return }
+            if c.status == "starting" || c.status == "waiting" {
+                reply(.error("Cancel the previous sign-in before starting another.", status: 409)); return
+            }
+        }
+        claude = nil
+        if case .chatgptSignedIn? = brain { brain = nil }   // a new sign-in replaces the last one
+        codexTold = true
+        codex = Codex(attempt: attempt, started: now())
+        // `open: false`: the page opens the device page in the app's own sign-in window with the code typed in.
+        let openHere = json["open"] as? Bool != false
+        let body = (try? JSONSerialization.data(withJSONObject: ["client_id": Self.codexClient])) ?? Data()
+        reply(.json(["status": "starting", "attempt": attempt]))
+        requestDeviceCode(attempt, body: body, openHere: openHere, tries: 1)
+    }
+
+    private func codexFail(_ attempt: String, _ text: String) {
+        guard codex?.attempt == attempt else { return }
+        codex?.status = "error"; codex?.error = text
+    }
+
+    /// Step 1 (hermes `_codex_request_device_code`): a user code, retried on 429 like Hermes (2 s, 4 s, 8 s).
+    private func requestDeviceCode(_ attempt: String, body: Data, openHere: Bool, tries: Int) {
+        openaiPost(URL(string: Self.codexIssuer + "/api/accounts/deviceauth/usercode")!, body, "application/json") { [weak self] status, data in
+            guard let self, self.codex?.attempt == attempt, self.codex?.status == "starting" else { return }
+            if status == 429 && tries < 4 {
+                self.after(TimeInterval(1 << tries)) { self.requestDeviceCode(attempt, body: body, openHere: openHere, tries: tries + 1) }
+                return
+            }
+            if status == 429 { self.codexFail(attempt, "OpenAI is busy with sign-ins right now. Wait a minute, then try again."); return }
+            guard status == 200, let d = data.flatMap({ try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any],
+                  let code = d["user_code"] as? String, !code.isEmpty, let device = d["device_auth_id"] as? String, !device.isEmpty else {
+                self.codexFail(attempt, status == 0 ? "ChatGPT's sign-in service couldn't be reached. Check the internet, then try again."
+                                                     : "ChatGPT's sign-in didn't start. Try again.")
+                return
+            }
+            // Hermes: interval = max(3, int(interval or 5)); OpenAI sends it as a string.
+            let raw = (d["interval"] as? NSNumber)?.doubleValue ?? Double(d["interval"] as? String ?? "") ?? 5
+            self.codex?.userCode = code; self.codex?.deviceAuthID = device; self.codex?.interval = max(3, raw.rounded(.down))
+            self.codex?.status = "waiting"
+            if openHere { self.codex?.openedOnMac = self.open(URL(string: Self.codexDeviceURL)!) }
+            self.pollCodex(attempt)
+        }
+    }
+
+    /// Step 3 (hermes `_codex_poll_authorization_code`): every interval until signed in; 403/404 = not yet.
+    private func pollCodex(_ attempt: String) {
+        guard let c = codex, c.attempt == attempt, c.status == "waiting" else { return }
+        after(c.interval) { [weak self] in
+            guard let self, let c = self.codex, c.attempt == attempt, c.status == "waiting",
+                  let device = c.deviceAuthID, let code = c.userCode else { return }
+            if self.now().timeIntervalSince(c.started) > Self.codexMaxWait {
+                self.codexFail(attempt, "ChatGPT's sign-in timed out. Try again."); return
+            }
+            let body = (try? JSONSerialization.data(withJSONObject: ["device_auth_id": device, "user_code": code])) ?? Data()
+            self.openaiPost(URL(string: Self.codexIssuer + "/api/accounts/deviceauth/token")!, body, "application/json") { [weak self] status, data in
+                guard let self, self.codex?.attempt == attempt, self.codex?.status == "waiting" else { return }
+                if status == 0 {
+                    self.codex?.blips += 1
+                    if (self.codex?.blips ?? 0) >= Self.codexMaxBlips {
+                        self.codexFail(attempt, "ChatGPT's sign-in service couldn't be reached. Check the internet, then try again.")
+                    } else { self.pollCodex(attempt) }
+                    return
+                }
+                self.codex?.blips = 0
+                if status == 403 || status == 404 { self.pollCodex(attempt); return }
+                guard status == 200, let d = data.flatMap({ try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] else {
+                    self.codexFail(attempt, "ChatGPT's sign-in stopped. Try again."); return
+                }
+                self.exchangeCodex(attempt, d, tries: 1)
+            }
+        }
+    }
+
+    /// Step 4 (hermes `_codex_exchange_authorization_code`): the code and verifier for the tokens; a dropped
+    /// connection is tried twice more (a sign-in the owner already approved is not thrown away).
+    private func exchangeCodex(_ attempt: String, _ d: [String: Any], tries: Int) {
+        let code = d["authorization_code"] as? String ?? "", verifier = d["code_verifier"] as? String ?? ""
+        guard !code.isEmpty, !verifier.isEmpty else { codexFail(attempt, "ChatGPT's sign-in finished without a usable sign-in. Try again."); return }
+        let form = Self.form([("grant_type", "authorization_code"), ("code", code),
+                              ("redirect_uri", Self.codexIssuer + "/deviceauth/callback"), ("client_id", Self.codexClient),
+                              ("code_verifier", verifier)])
+        codex?.status = "exchanging"   // still "waiting" to the page; no second poll
+        openaiPost(URL(string: Self.codexTokenURL)!, form, "application/x-www-form-urlencoded") { [weak self] status, data in
+            guard let self, self.codex?.attempt == attempt, self.codex?.status == "exchanging" else { return }
+            if status == 0 && tries < 3 {
+                self.after(TimeInterval(tries)) { self.exchangeCodex(attempt, d, tries: tries + 1) }
+                return
+            }
+            let t = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] ?? [:]
+            let access = t["access_token"] as? String ?? "", refresh = t["refresh_token"] as? String ?? ""
+            guard status == 200, !access.isEmpty, !access.contains(where: \.isWhitespace), !refresh.contains(where: \.isWhitespace) else {
+                self.codexFail(attempt, status == 429 ? "OpenAI is busy with sign-ins right now. Wait a minute, then try again."
+                                                      : "ChatGPT's sign-in didn't finish. Try again.")
+                return
+            }
+            self.brain = .chatgptSignedIn(access: access, refresh: refresh)
+            self.claude = nil
+            self.codex?.status = "signed-in"; self.codex?.deviceAuthID = nil
+            self.codexTold = false
+            self.after(Self.codexToldAfter) { [weak self] in self?.tellCodexSignedIn() }
+        }
+    }
+
+    private func tellCodexSignedIn() {
+        guard !codexTold, case .chatgptSignedIn? = brain else { return }
+        codexTold = true
+        onAnswered?()
+    }
+
+    /// What WizardOS's setup answers to GET /api/brain/chatgpt?attempt= (server.py get_codex), never a token.
+    func codexView(_ attempt: String?) -> Reply {
+        defer { if codex?.attempt == attempt, codex?.status == "signed-in" { after(0) { [weak self] in self?.tellCodexSignedIn() } } }
+        guard let attempt, let c = codex, c.attempt == attempt else { return .error("This sign-in attempt is no longer current.", status: 409) }
+        var v: [String: Any] = ["status": c.status == "exchanging" ? "waiting" : c.status, "attempt": attempt]
+        if let code = c.userCode { v["userCode"] = code; v["url"] = Self.codexDeviceURL }
+        if let o = c.openedOnMac { v["openedOnMac"] = o }
+        if let e = c.error { v["error"] = e }
+        if c.status == "signed-in", let b = brain { v["brain"] = ["kind": b.kind, "provider": "openai-codex", "label": b.label] }
+        return .json(v)
+    }
+
+    /// application/x-www-form-urlencoded, every reserved character escaped.
+    static func form(_ pairs: [(String, String)]) -> Data {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return Data(pairs.map { "\($0.0)=\($0.1.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")" }.joined(separator: "&").utf8)
+    }
 
     private func finishClaude(_ json: [String: Any], reply: @escaping (Reply) -> Void) {
         guard let attempt = Self.attempt(json["attempt"]), let c = claude, c.attempt == attempt, !claudeBusy else {
@@ -260,6 +452,8 @@ public final class WizardEarlySetup {
         case .claude(let token)?: steps.append(json("/api/brain/claude/token", ["token": token], timeout: 180, brain: true))
         // Tinfoil: setup waits for the private agent (up to 5 minutes on a first start).
         case .tinfoil(let key)?: steps.append(json("/api/brain/private", ["key": key], timeout: 420, brain: true))
+        case .chatgptSignedIn(let access, let refresh)?:
+            steps.append(json("/api/brain/chatgpt/token", ["access_token": access, "refresh_token": refresh], timeout: 180, brain: true))
         case .chatgpt?, nil: break
         }
         return steps
@@ -277,7 +471,7 @@ public final class WizardEarlySetup {
     }
 
     /// After the hand-over nothing secret stays in the Mac app.
-    public func forgetSecrets() { brain = brain == .chatgpt ? .chatgpt : nil; claude = nil }
+    public func forgetSecrets() { brain = brain == .chatgpt ? .chatgpt : nil; claude = nil; codex = nil }
 
     // MARK: Files of the page
 
@@ -357,6 +551,20 @@ public final class WizardEarlySetup {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("axios/1.7.9", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            DispatchQueue.main.async { done(status, data) }
+        }.resume()
+    }
+
+    /// A POST to OpenAI's device login (15 s, like Hermes). An explicit User-Agent: a request without one was turned
+    /// away at OpenAI's edge (HTTP 530) when this was built. Status 0 = not reachable.
+    public static func openaiHTTPPost(_ url: URL, _ body: Data, _ contentType: String, _ done: @escaping (Int, Data?) -> Void) {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        req.httpMethod = "POST"; req.httpBody = body
+        req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("Wizard-Mac-early-setup", forHTTPHeaderField: "User-Agent")
         URLSession.shared.dataTask(with: req) { data, resp, _ in
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             DispatchQueue.main.async { done(status, data) }
