@@ -29,9 +29,21 @@ messenger). Guest-side scenarios for the same flow are `next/guest/fresh-guest-s
   (the newest tester build); `full` starts from zero. `gh workflow run fresh-mac.yml -f pr=<n>`.
 - **Never blocks anything.** A PR run sets the commit status `Fresh Mac check (advisory)`, information only; `main`
   keeps no required check for it.
+- **Gates Mac releases once it has passed** (try-wizard#425). It never blocks a merge. A real Mac release (release.yml
+  job `fresh-mac-gate`, `next/mac/tools/fresh-mac-gate.py`) runs it on the release PR's build and publish waits for a
+  PASS, as soon as any Fresh Mac check run on main has ever passed; until then the job only says it is not armed. A
+  person can still release without it: Run workflow with `skip_fresh_mac`.
 - **A failing daily run files one bug.** Verdict FAIL (a product failure) opens one try-wizard `bug` with the failing
   steps, the screenshot names and the log tail, or adds a comment to the open bug with the same failing steps
   (`next/mac/tools/fresh-mac-file-bug.py`). BLOCKED (no brain key) and TEST-FAULT are never filed.
+- **Brain and first chat like an owner** (try-wizard#425, `next/mac/tools/fresh-mac-first-chat.py`, tested on Linux by
+  `tests/test-fresh-mac-first-chat.py`). Brain: a test Claude account's `claude setup-token` (starts `sk-ant-oat`) in
+  the repository secret `WIZARD_QA_ANTHROPIC_KEY` connects through setup's Claude sign-in hand-over
+  (`/api/brain/claude/token`, what the Mac sends after the owner signs in to Claude); an API key there (or
+  `WIZARD_QA_OPENROUTER_KEY`) uses "Use an API key". Chat: Start chatting, then one message into that first chat the
+  way Wizard UX sends it (an Agent Service run, from inside the guest with the shell token). It passes only when the
+  run completes with a real reply; a run that ends failed ("Needs retry") is a FAIL naming the run's error. No
+  credential on the runner: brain and chat are BLOCKED, never PASS.
 - **Waits like a person** (`next/mac/tools/fresh-mac-wait.sh`, tested on Linux by `tests/test-fresh-mac-wait.py`).
   Every step waits until its screen reports ready (setup `/api/state` answers 200 twice in a row and the field is
   shown in the window), acts, and when the action does not take, waits for ready again and retries. Only a step still
