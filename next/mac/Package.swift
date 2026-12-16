@@ -13,6 +13,8 @@ let package = Package(
         .testTarget(name: "WizardBundleNameTests", dependencies: ["WizardBundleName"], path: "Tests/BundleName"),
         .target(name: "WizardBringFromMac", path: "Shared", exclude: ["Shared.swift"], sources: ["BringFromMac.swift"]),
         .testTarget(name: "WizardBringFromMacTests", dependencies: ["WizardBringFromMac"], path: "Tests/BringFromMac"),
+        .target(name: "WizardMediaHelper", path: "Shared", exclude: ["Shared.swift"], sources: ["MediaHelper.swift"]),
+        .testTarget(name: "WizardMediaHelperTests", dependencies: ["WizardMediaHelper"], path: "Tests/MediaHelper"),
         .target(name: "WizardHostHandover", path: "Shared", exclude: ["Shared.swift"], sources: ["HostHandover.swift"]),
         .testTarget(name: "WizardHostHandoverTests", dependencies: ["WizardHostHandover"], path: "Tests/HostHandover"),
         .target(name: "WizardAppLocation", path: "Shared", exclude: ["Shared.swift"], sources: ["AppLocation.swift"]),
