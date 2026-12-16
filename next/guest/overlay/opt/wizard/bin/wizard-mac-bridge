@@ -9,6 +9,14 @@ folder (app-data/<store>/importer/data/mac-bridge.sock, /data/mac-bridge.sock in
 user. No other app mounts that folder, no port is opened, and every other line (open-url included) is refused.
 
 A box without the Mac app (Linux) never runs this; an Importer that finds no socket hides the section.
+
+The Mac's media helper (try-wizard#435): a second, media-only door, `mac-media.sock`, in the data folder of each app
+in MEDIA_APPS (DeFleur Video: /data/mac-media.sock in its container). It passes `media-caps`, `media-encode {json}`,
+`media-probe {json}`, `media-status <id>` and `media-cancel <id>` (next/mac/Shared/MediaHelper.swift) and nothing
+else. Paths are re-written relative to the Files folder (`/media/Videos/a.mov` -> `Videos/a.mov`); the Mac refuses
+anything outside it. When no Mac answers (Linux, VPS, an older Mac app, or the Mac's MediaHelper switch off),
+`media-caps` answers {"helper":"none"} and every other line {"ok":false,"error":"no_helper"}, so the app stays on
+the CPU. On the box itself: `wizard-mac-bridge media caps` (or `media encode <in> <out> [--wait]`, `media status <id>`).
 """
 import glob
 import json
@@ -29,6 +37,13 @@ MAX_REPLY = 8 * 1024 * 1024
 TIMEOUTS = {'bring-scan': 60.0, 'bring-pack': 20.0, 'bring-status': 10.0, 'bring-clean': 20.0}
 SCAN_EVERY = 5.0
 MAX_CLIENTS = 8
+MEDIA_SOCK = 'mac-media.sock'
+MEDIA_APPS = ('defleur-video',)          # apps that may ask the Mac to encode (their container sees Files at /media)
+MEDIA_MAX_LINE = 2000                    # the Host reads one 2100-byte line
+MEDIA_TIMEOUTS = {'media-caps': 30.0, 'media-encode': 30.0, 'media-probe': 45.0, 'media-status': 10.0, 'media-cancel': 10.0}
+# Where the Files folder appears: in an app's container, on the box (Runtipi media), and the raw virtio-fs mount.
+FILES_PREFIXES = ('/media/', '/home/wizard/runtipi/media/', '/var/lib/wizard/mac-files/')
+JOB_ID_CHARS = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.')
 
 
 def allowed(line):
@@ -43,6 +58,55 @@ def allowed(line):
     return None
 
 
+def files_path(path):
+    """A path the app names -> relative to the Files folder (the Mac checks it stays inside), or None."""
+    if not isinstance(path, str) or not path or len(path) > 512 or '\0' in path:
+        return None
+    for prefix in FILES_PREFIXES:
+        if path.startswith(prefix):
+            return path[len(prefix):] or None
+    return None if path.startswith('/') else path
+
+
+def media_allowed(line):
+    """The exact media line to send to the Mac, or None. JSON requests are rebuilt from known keys only."""
+    line = line.strip()
+    parts = line.split(' ', 1)
+    if parts == ['media-caps']:
+        return 'media-caps'
+    if len(parts) != 2:
+        return None
+    verb, rest = parts
+    if verb in ('media-status', 'media-cancel'):
+        return line if rest and len(rest) <= 64 and set(rest) <= JOB_ID_CHARS else None
+    if verb not in ('media-encode', 'media-probe'):
+        return None
+    try:
+        req = json.loads(rest)
+    except ValueError:
+        return None
+    if not isinstance(req, dict) or not isinstance(req.get('job_id'), str):
+        return None
+    out = {'job_id': req['job_id'], 'input': files_path(req.get('input'))}
+    if out['input'] is None:
+        return None
+    if verb == 'media-encode':
+        out['output'] = files_path(req.get('output'))
+        if out['output'] is None:
+            return None
+        if isinstance(req.get('options'), dict):
+            out['options'] = req['options']        # the Mac checks every option against its allowlist
+    command = verb + ' ' + json.dumps(out, separators=(',', ':'))
+    return command if len(command.encode()) <= MEDIA_MAX_LINE else None
+
+
+def media_reply(command, reply):
+    """What an app sees: the Mac's answer, or "none" when there is no helper to ask."""
+    if reply.get('error') in ('no_bridge', 'mac_app_old'):
+        return {'helper': 'none'} if command == 'media-caps' else {'ok': False, 'error': 'no_helper'}
+    return reply
+
+
 def connect_host(timeout):
     s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
     s.settimeout(timeout)
@@ -53,7 +117,8 @@ def connect_host(timeout):
 def ask_mac(command, connect=connect_host):
     """One command to the Mac; its one JSON object back, or a plain refusal the Importer can show."""
     try:
-        with connect(TIMEOUTS[command.split(' ')[0]]) as s:
+        verb = command.split(' ')[0]
+        with connect(TIMEOUTS.get(verb) or MEDIA_TIMEOUTS[verb]) as s:
             s.sendall(command.encode() + b'\n')
             data = b''
             while len(data) <= MAX_REPLY:
@@ -84,22 +149,25 @@ def drain(conn, limit=65536):
         pass
 
 
-def serve_client(conn, connect=connect_host):
+def serve_client(conn, connect=connect_host, media=False):
+    limit, allow = (MEDIA_MAX_LINE, media_allowed) if media else (MAX_LINE, allowed)
     with conn:
         conn.settimeout(10)
         line = b''
         try:
-            while b'\n' not in line and len(line) <= MAX_LINE:
-                chunk = conn.recv(MAX_LINE + 1)
+            while b'\n' not in line and len(line) <= limit:
+                chunk = conn.recv(limit + 1)
                 if not chunk:
                     break
                 line += chunk
         except OSError:
             return
-        command = allowed(line.split(b'\n')[0].decode(errors='replace')) if len(line) <= MAX_LINE else None
+        command = allow(line.split(b'\n')[0].decode(errors='replace')) if len(line) <= limit else None
         if command is None:
             drain(conn)
         reply = ask_mac(command, connect) if command else {'ok': False, 'error': 'refused'}
+        if command and media:
+            reply = media_reply(command, reply)
         try:
             conn.sendall(json.dumps(reply, separators=(',', ':')).encode() + b'\n')
         except OSError:
@@ -120,8 +188,9 @@ def safe_dir(path):
 class Door:
     """One listening socket in one Importer data folder."""
 
-    def __init__(self, folder, connect=connect_host, uid=APP_UID, gid=APP_GID):
-        self.path = os.path.join(folder, SOCK_NAME)
+    def __init__(self, folder, connect=connect_host, uid=APP_UID, gid=APP_GID, media=False):
+        self.media = media
+        self.path = os.path.join(folder, MEDIA_SOCK if media else SOCK_NAME)
         self.connect, self.slots = connect, threading.BoundedSemaphore(MAX_CLIENTS)
         try:
             st = os.lstat(self.path)
@@ -162,7 +231,7 @@ class Door:
 
     def run(self, conn):
         try:
-            serve_client(conn, self.connect)
+            serve_client(conn, self.connect, self.media)
         finally:
             self.slots.release()
 
@@ -173,23 +242,70 @@ class Door:
             pass
 
 
-def folders():
-    return sorted(p for p in glob.glob(os.path.join(APP_DATA, '*', 'importer', 'data')) if safe_dir(p))
+def folders(app='importer'):
+    return sorted(p for p in glob.glob(os.path.join(APP_DATA, '*', app, 'data')) if safe_dir(p))
 
 
 def sweep(doors, connect=connect_host, uid=APP_UID, gid=APP_GID):
-    """Open a door in every Importer data folder (installed later, reinstalled), close the ones that went away."""
-    want = set(folders())
-    for folder in list(doors):
-        if folder not in want or not doors[folder].alive():
-            doors.pop(folder).close()
-    for folder in want - set(doors):
+    """Open a door in every Importer data folder (installed later, reinstalled), close the ones that went away.
+    Media-only doors open the same way in the data folder of each app in MEDIA_APPS (keyed by their socket path)."""
+    want = {f: False for f in folders()}
+    for app in MEDIA_APPS:
+        want.update({os.path.join(f, MEDIA_SOCK): True for f in folders(app)})
+    for key in list(doors):
+        if key not in want or not doors[key].alive():
+            doors.pop(key).close()
+    for key, media in want.items():
+        if key in doors:
+            continue
+        folder = os.path.dirname(key) if media else key
         try:
-            doors[folder] = Door(folder, connect, uid, gid)
-            print(f'wizard-mac-bridge: listening in {folder}', flush=True)
+            doors[key] = Door(folder, connect, uid, gid, media)
+            print(f'wizard-mac-bridge: listening in {folder}' + (' (media)' if media else ''), flush=True)
         except OSError as e:
             print(f'wizard-mac-bridge: {folder}: {e}', file=sys.stderr, flush=True)
     return doors
+
+
+def media_cli(args, connect=connect_host, out=print, wait_every=1.0):
+    """`wizard-mac-bridge media caps|encode <in> <out> [--codec h264|hevc] [--bitrate-kbps N] [--wait]|status <id>|
+    cancel <id>|probe <in>`: the same media lines as the app door, from the box itself. Prints one JSON line each."""
+    def send(line):
+        command = media_allowed(line)
+        reply = media_reply(command, ask_mac(command, connect)) if command else {'ok': False, 'error': 'refused'}
+        out(json.dumps(reply, separators=(',', ':')))
+        return reply
+    if not args:
+        out('usage: wizard-mac-bridge media caps|encode <in> <out> [--codec c] [--bitrate-kbps n] [--wait]|probe <in>|status <id>|cancel <id>')
+        return 2
+    verb, rest = args[0], args[1:]
+    job = 'cli-%d' % int(time.time() * 1000)
+    if verb == 'caps':
+        return 0 if send('media-caps').get('helper') not in (None, 'none') else 1
+    if verb in ('status', 'cancel') and len(rest) == 1:
+        return 0 if send('media-%s %s' % (verb, rest[0])).get('ok', True) else 1
+    if verb == 'probe' and len(rest) == 1:
+        return 0 if send('media-probe ' + json.dumps({'job_id': job, 'input': rest[0]})).get('status') == 'done' else 1
+    if verb == 'encode' and len(rest) >= 2:
+        options, wait, i = {}, False, 2
+        while i < len(rest):
+            if rest[i] == '--wait':
+                wait = True
+            elif rest[i] == '--codec' and i + 1 < len(rest):
+                options['codec'] = rest[i + 1]; i += 1
+            elif rest[i] == '--bitrate-kbps' and i + 1 < len(rest) and rest[i + 1].isdigit():
+                options['bitrate_kbps'] = int(rest[i + 1]); i += 1
+            else:
+                out(json.dumps({'ok': False, 'error': 'usage', 'arg': rest[i]}))
+                return 2
+            i += 1
+        reply = send('media-encode ' + json.dumps({'job_id': job, 'input': rest[0], 'output': rest[1], 'options': options}))
+        while wait and reply.get('status') == 'running':
+            time.sleep(wait_every)
+            reply = send('media-status ' + job)
+        return 0 if reply.get('status') in ('running', 'done') else 1
+    out(json.dumps({'ok': False, 'error': 'usage'}))
+    return 2
 
 
 def main():
@@ -200,4 +316,6 @@ def main():
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['media']:
+        sys.exit(media_cli(sys.argv[2:]))
     main()

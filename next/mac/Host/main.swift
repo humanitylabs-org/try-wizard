@@ -215,6 +215,18 @@ enum WizardBringFromMacHost {
         })
 }
 
+// MARK: - Media helper (try-wizard#435)
+
+/// WizardOS asks the Mac to encode with VideoToolbox (Shared/MediaHelper.swift). Off unless the owner sets
+/// `defaults write org.humanitylabs.wizard.mvp MediaHelper -bool YES`; off, media lines get `unavailable` as before.
+enum WizardMediaHelperHost {
+    static var on: Bool { UserDefaults(suiteName: WizardShared.appBundleID)?.bool(forKey: WizardMediaHelper.switchKey) == true }
+    static let jobs = WizardMediaJobs(
+        root: { WizardShared.activeSharedFolder },
+        ffmpeg: { WizardMediaHelper.locate("ffmpeg", bundled: Bundle.main.resourceURL?.appendingPathComponent("media", isDirectory: true)) },
+        logs: WizardShared.supportDir.appendingPathComponent("media-helper", isDirectory: true))
+}
+
 // MARK: - WizardOS virtual machine
 
 final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListenerDelegate {
@@ -524,6 +536,10 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
                 // Mac setup's "Bring what your old AI knows" (BringFromMac.swift): counts and allowlisted zips only.
                 reply = WizardBringFromMacHost.job.reply(line) + "\n"
                 if !line.hasPrefix("bring-status") { log("bring from Mac: \(line.prefix(40))") }
+            } else if let line, line.hasPrefix("media-"), WizardMediaHelperHost.on {
+                // try-wizard#435: encode/probe with this Mac's ffmpeg + VideoToolbox, paths inside the Files folder only.
+                reply = WizardMediaHelperHost.jobs.reply(line) + "\n"
+                if !line.hasPrefix("media-status") { log("media helper: \(line.split(separator: " ").first ?? "")") }
             }
             let bytes = Array(reply.utf8)
             var sent = 0
