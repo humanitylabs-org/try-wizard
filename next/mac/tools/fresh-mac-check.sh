@@ -286,7 +286,12 @@ launch_window() {
     case "$s" in *"Setting up"*) [ -f "$EV/$tag-download.png" ] || snap "$tag-download";; esac
     case "$s" in True*) BOOT_OK=yes; return;; *"Get WizardOS"*|*"Couldn"*) BOOT_WHY="the window stopped at: $s"; snap "$tag-boot-failure"; diagnose "$tag-boot-failure"; return;; esac
     # Still on the folder or Mac prompt after a minute: answer it again, as a person would click it again.
-    case "$s" in *"Choose"*|*"folder"*|*"Where"*) python3 -c "import time,sys;sys.exit(0 if time.time()-$T0>60 else 1)" && { qa choose-this-mac; qa files-folder; };; esac
+    # Match the overlay's TITLE only ("Where should Wizard live?", "Choose your shared folder"): the boot line under
+    # "Waking up your Wizard…" says "If macOS asks about a folder, click Allow.", and answering files-folder there makes
+    # the app send the Host `restart` (setFilesFolder), so every relaunch after the saved-Mac snapshot restarted
+    # WizardOS every ~95 s for 40 min (runs 49413718622, 49691974697, 49736802248).
+    title=$(printf '%s' "$s" | awk -F' [|] ' '{print $2}')
+    case "$title" in *"Choose"*|*"folder"*|*"Where"*) python3 -c "import time,sys;sys.exit(0 if time.time()-$T0>60 else 1)" && { qa choose-this-mac; qa files-folder; };; esac
     python3 -c "import time,sys;sys.exit(0 if time.time()-$T0<${QA_TIMEOUT:-2400} else 1)" || { BOOT_WHY="no setup page in the window after ${QA_TIMEOUT:-2400}s (last: $s)"; snap "$tag-boot-timeout"; diagnose "$tag-boot-timeout"; return; }
     sleep 1
   done
@@ -485,7 +490,7 @@ fi
 installed_ids() { curl -s -m 30 "$U/wizard-os-home/store-data/wizard/v1/installed-apps" | tee "$EV/installed-apps.json" | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
-items=d if isinstance(d,list) else (d.get('apps') or d.get('items') or d.get('installed') or d.get('data') or [])
+items=d if isinstance(d,list) else (d.get('wam') or d.get('apps') or d.get('items') or d.get('installed') or d.get('data') or [])
 print(' '.join(str(a.get('id') or a.get('app_id') or a.get('appId') or '') if isinstance(a,dict) else str(a) for a in items))" 2>/dev/null; }
 shows_installed() { IDS=$(installed_ids); [[ " $IDS " == *"$1"* ]]; }
 t=$(now); IE=""
@@ -501,7 +506,8 @@ else
 fi
 
 # ---- messenger ----
-fmw_until 300 10 shows_installed messenger && result messenger PASS "Messenger is installed on the fresh Wizard" \
+app_status() { python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(next((a.get('status','') for a in (d.get('wam') or []) if a.get('id')==sys.argv[2]),''))" "$EV/installed-apps.json" "$1" 2>/dev/null; }
+fmw_until 300 10 shows_installed messenger && result messenger PASS "Messenger is installed on the fresh Wizard (status $(app_status messenger))" \
   || result messenger FAIL "Messenger is not installed on the fresh Wizard after 5 min (installed: ${IDS:-nothing})"
 snap 8-end
 finish
