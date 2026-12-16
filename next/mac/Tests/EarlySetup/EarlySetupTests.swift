@@ -416,6 +416,40 @@ final class EarlySetupTests: XCTestCase {
         XCTAssertEqual(String(decoding: call(make(), "GET", "/").2, as: UTF8.self), "<h1>Name your Wizard</h1>")
     }
 
+    /// Miguel's tester Mac, 16 Dec 2026: disk 0.3.844 from os-beta, stable 0.3.815. The page must be 0.3.844's (it has
+    /// ChatGPT's early sign-in), not stable's, and the shown release must be the disk's so first setup doesn't go back.
+    func testThePageFollowsTheDisksReleaseNotStable() {
+        let cache = cacheDir()
+        let feed = URL(string: "https://downloads.aiwizards.com/os-beta/latest.json")!
+        let diskPin = "5d742112bbf4582a33d3f43a6f9f15d522b2371c", stablePin = "b4917d508dca228eddd300db7f65fdbda6461467"
+        var asked: [String] = []
+        let get: (URL, @escaping (Data?) -> Void) -> Void = { url, done in
+            asked.append(url.absoluteString)
+            if url == feed { done(try! JSONSerialization.data(withJSONObject: ["version": "0.6.36", "wizardosRelease": "0.3.844"])) }
+            else if url.lastPathComponent == "stable" { done(Data("0.3.815".utf8)) }
+            else if url.lastPathComponent == "0.3.844.json" { done(Self.manifest(commit: diskPin)) }
+            else if url.lastPathComponent == "0.3.815.json" { done(Self.manifest(commit: stablePin)) }
+            else { done(Data("archive".utf8)) }
+        }
+        let untar: (URL, URL) -> Bool = { _, into in
+            try? FileManager.default.createDirectory(at: into.appendingPathComponent("static"), withIntermediateDirectories: true)
+            return (try? Data("page".utf8).write(to: into.appendingPathComponent("static/index.html"))) != nil
+        }
+        var got: URL?
+        WizardSetupPageSource.fetch(cache: cache, feed: feed, get: get, untar: untar) { got = $0 }
+        XCTAssertEqual(got?.path, cache.appendingPathComponent("\(diskPin)/static").path, "the disk's release pins the page")
+        XCTAssertFalse(asked.contains { $0.hasSuffix("/stable") || $0.hasSuffix("0.3.815.json") }, "stable is never read")
+        XCTAssertEqual(WizardSetupPageSource.shownRelease(cache), "0.3.844")
+        // A feed without wizardosRelease (or unreachable) falls back to stable, as before.
+        asked = []; got = nil
+        let old: (URL, @escaping (Data?) -> Void) -> Void = { url, done in
+            if url == feed { done(Data("{\"version\":\"0.6.1\"}".utf8)) } else { get(url, done) }
+        }
+        WizardSetupPageSource.fetch(cache: cacheDir(), feed: feed, get: old, untar: untar) { got = $0 }
+        XCTAssertTrue(got?.path.contains(stablePin) == true)
+        XCTAssertNil(WizardSetupPageSource.diskRelease(Data("{\"wizardosRelease\":\"../x\"}".utf8)))
+    }
+
     func testOfflineOrABadArchiveKeepsTheBar() {
         var got: URL? = URL(fileURLWithPath: "/")
         WizardSetupPageSource.fetch(cache: cacheDir(), get: { _, done in done(nil) }, untar: { _, _ in true }) { got = $0 }

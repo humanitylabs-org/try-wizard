@@ -583,8 +583,9 @@ public final class WizardEarlySetup {
 }
 
 /// Where the early window's setup page comes from: WizardOS's own setup page (humanitylabs-org/wizard-setup) at the
-/// commit the current WizardOS release pins, never a copy built into the Mac app. The release is
-/// humanitylabs-org/wizard-os `releases/stable` -> `releases/<version>.json` `components.wizard-setup.commit`; the page
+/// commit the installed WizardOS release pins, never a copy built into the Mac app. The release is the OS feed's
+/// `wizardosRelease` (the disk being installed; `releases/stable` only when the feed doesn't say) ->
+/// humanitylabs-org/wizard-os `releases/<version>.json` `components.wizard-setup.commit`; the page
 /// is that commit's `static/` folder from GitHub's archive, kept under `<cache>/<commit>/static` so a retried install
 /// does not fetch it again. Any failure (offline, a manifest without the pin) gives nil: the window keeps the bar.
 public enum WizardSetupPageSource {
@@ -620,14 +621,36 @@ public enum WizardSetupPageSource {
         return FileManager.default.fileExists(atPath: page.appendingPathComponent("index.html").path) ? page : nil
     }
 
-    /// Resolves the pin, fetches the page if it isn't cached and gives its `static` folder (or nil). `get` answers nil
-    /// for anything but a 200; `untar` unpacks a .tar.gz into a folder dropping the archive's top folder.
-    public static func fetch(cache: URL,
+    /// The WizardOS release the disk this install downloads carries: the OS feed's `wizardosRelease` (os/ or
+    /// os-beta/latest.json), or nil.
+    public static func diskRelease(_ feed: Data?) -> String? {
+        guard let feed, let json = (try? JSONSerialization.jsonObject(with: feed)) as? [String: Any],
+              let v = json["wizardosRelease"] as? String else { return nil }
+        return stableVersion(Data(v.utf8))
+    }
+
+    /// Which release's page to show: the release on the disk this install downloads (`feed`), else `releases/stable`.
+    /// Miguel's tester Mac, 16 Dec 2026: the disk was 0.3.844 (os-beta) but the page came from stable 0.3.815, whose
+    /// setup page predates ChatGPT's early sign-in, so "Sign in with ChatGPT" still said "You sign in once setup
+    /// finishes". The page must match the WizardOS that boots.
+    public static func resolveVersion(feed: URL?, get: @escaping (URL, @escaping (Data?) -> Void) -> Void,
+                                      done: @escaping (String?) -> Void) {
+        let stable = { get(releases.appendingPathComponent("stable")) { done(stableVersion($0)) } }
+        guard let feed else { stable(); return }
+        get(feed) { data in
+            if let v = diskRelease(data) { done(v) } else { stable() }
+        }
+    }
+
+    /// Resolves the pin, fetches the page if it isn't cached and gives its `static` folder (or nil). `feed`: the OS feed
+    /// this install downloads from (its `wizardosRelease` picks the release). `get` answers nil for anything but a 200;
+    /// `untar` unpacks a .tar.gz into a folder dropping the archive's top folder.
+    public static func fetch(cache: URL, feed: URL? = nil,
                              get: @escaping (URL, @escaping (Data?) -> Void) -> Void = WizardSetupPageSource.httpGet,
                              untar: @escaping (URL, URL) -> Bool = WizardSetupPageSource.untar,
                              done: @escaping (URL?) -> Void) {
-        get(releases.appendingPathComponent("stable")) { data in
-            guard let version = stableVersion(data) else { done(nil); return }
+        resolveVersion(feed: feed, get: get) { version in
+            guard let version else { done(nil); return }
             get(manifestURL(version)) { manifest in
                 guard let commit = pinnedCommit(manifest) else { done(nil); return }
                 recordShown(cache, version: version, commit: commit)
