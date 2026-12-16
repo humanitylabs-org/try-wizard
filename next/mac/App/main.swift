@@ -2964,6 +2964,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.backup = backup
         }
         appMenu.addItem(withTitle: "Check for Updates…", action: #selector(WizardUpdater.checkForUpdates(_:)), keyEquivalent: "").target = WizardUpdater.shared
+        // try-wizard#434: Settings › Wizard (how much of this Mac WizardOS gets), only with switch VMResources on.
+        WizardVMResourcesSettings.shared.restart = { [weak self] in self?.restartLocal() }
+        WizardVMResourcesSettings.addMenuItem(to: appMenu)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Wizard", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
