@@ -80,7 +80,7 @@ def ask(path, line):
 
 class MacBridgeTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(prefix='mb', dir='/tmp')   # macOS: AF_UNIX paths max 104 bytes
         root = Path(self.tmp.name)
         self.app_data = root / 'app-data'
         self.data = self.app_data / 'wizardapps' / 'importer' / 'data'
@@ -161,7 +161,7 @@ class MediaDoorTests(unittest.TestCase):
     """try-wizard#435: DeFleur Video's media-only door to the Mac's media helper."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(prefix='mb', dir='/tmp')   # macOS: AF_UNIX paths max 104 bytes
         self.app_data = Path(self.tmp.name) / 'app-data'
         self.video = self.app_data / 'wizardapps' / 'defleur-video' / 'data'
         self.video.mkdir(parents=True)
