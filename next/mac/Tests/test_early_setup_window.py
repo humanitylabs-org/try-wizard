@@ -83,7 +83,7 @@ class EarlySetupWindow(unittest.TestCase):
         self.assertIn('pin["repo"] as? String == repo', SHARED)
         self.assertIn('components["wizard-setup"]', SHARED)
         self.assertIn("https://codeload.github.com/", SHARED)
-        self.assertIn("WizardSetupPageSource.fetch(cache: pageCache)", PAGE)
+        self.assertIn("WizardSetupPageSource.fetch(cache: pageCache, feed: Store.osFeedURL)", PAGE)   # #433: the disk release pin
         # No copy of the page in the app: nothing reads it from the bundle, and the build carries no setup page.
         self.assertNotIn("bundledPage", SHARED + PAGE + MAIN)
         self.assertNotIn("Bundle.main.resourceURL", PAGE)
