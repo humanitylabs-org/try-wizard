@@ -13,14 +13,14 @@ import IOKit.ps
 ///   anything else -> stop -> put the copy back -> start, and say so in one line.
 ///
 /// Ask me (the default) never updates by itself: the owner sees "WizardOS x is ready" on every device and taps
-/// Update now (confirmed there), or updates any time from Settings or this menu.
-/// Automatic (the owner's choice in Settings): only at night (01:00-05:00 Mac time), when the App Manager says
+/// Update now (confirmed there), or updates any time from Settings or this menu. Tonight (wizard-os#1672) is Ask me's
+/// one yes for the coming night: the App Manager reports it (`tonight`) and that night runs like Automatic, with the
+/// newest release then.
+/// Automatic (the owner's choice in Settings), on every channel, For testers included (wizard-os#1672: no more
+/// installs at any hour): only at night (01:00-05:00 Mac time, the owner's own clock), when the App Manager says
 /// Automatic would install now (channel, promotion, the agent not working), the Mac is on power, untouched for 15
 /// minutes and not recording; then a 5-minute heads-up on every device (Update now / Not tonight), cancelled if
-/// anyone comes to the Mac. Update now runs the same steps at once.
-/// For testers (the For testers channel, `latest`) on Automatic: the team's own Macs stay on the newest build, so the
-/// night, power and idle rules don't apply. A new release installs as soon as Wizard isn't working on anything the
-/// update would stop and nothing is recording, after the same heads-up (Update now / Not now; Not now waits 3 hours).
+/// anyone comes to the Mac. Update now runs the same steps at once. No quiet moment: it waits for the next night.
 /// The disk copy, the wait for running work and one Automatic try per release stay.
 /// The journal (os-updates/journal.json) survives a Host restart, so an interrupted update is finished or undone
 /// on the next launch. Wizard.app reads it to show progress and the result.
@@ -190,13 +190,8 @@ final class OSUpdates {
             }
             if inbox["postponed"] is [String: Any] {
                 self.vm.control("update-postpone-clear") { _ in }
-                if self.tester {
-                    self.postponedUntil = Date().addingTimeInterval(Self.testerPostpone)
-                    if self.headsUp != nil { log("WizardOS update: Not now (For testers: next try in 3 hours)") }
-                } else {
-                    self.postponedNight = Self.nightKey(Date())
-                    if self.headsUp != nil { log("WizardOS update: Not tonight") }
-                }
+                self.postponedNight = Self.nightKey(Date())
+                if self.headsUp != nil { log("WizardOS update: Not tonight") }
                 self.clearHeadsUp()
             }
             if self.headsUp != nil { self.headsUpTick() } else { self.autoTick() }
@@ -335,28 +330,10 @@ final class OSUpdates {
         get { Self.journal()["postponedNight"] as? String }
         set { save(["postponedNight": newValue ?? NSNull()]) }
     }
-    private var headsUp: (target: String, at: Date, since: Date, tester: Bool)?
+    private var headsUp: (target: String, at: Date, since: Date)?
     private var lastWaitingLog: String?
     private var lastSkipLog: String?
 
-    // MARK: For testers: any hour, as soon as Wizard is free
-
-    /// For testers checks every 5 minutes (a new For testers release is cut at most every 30 minutes).
-    static let testerEvery: TimeInterval = 5 * 60
-    /// Not now on the heads-up waits this long (wizard-app-manager TESTER_POSTPONE_HOURS words it).
-    static let testerPostpone: TimeInterval = 3 * 3600
-    /// The box's channel as the App Manager last reported it (journal, so it survives a Host restart).
-    private var tester: Bool {
-        get { Self.journal()["channel"] as? String == "latest" }
-    }
-    private func noteChannel(_ st: [String: Any]) {
-        guard let c = st["channel"] as? String, c != Self.journal()["channel"] as? String else { return }
-        save(["channel": c])
-    }
-    private var postponedUntil: Date? {
-        get { (Self.journal()["postponedUntil"] as? Double).map { Date(timeIntervalSince1970: $0) } }
-        set { save(["postponedUntil": newValue.map { $0.timeIntervalSince1970 } ?? NSNull()]) }
-    }
     /// `a` is a later release than `b` (major.minor.patch, numbers only; a test-build suffix doesn't count).
     static func newer(_ a: String, than b: String) -> Bool {
         func parts(_ v: String) -> [Int]? {
@@ -385,9 +362,8 @@ final class OSUpdates {
         v.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,24})?$"#, options: .regularExpression) != nil
     }
 
-    /// When Automatic may look: For testers any hour unless they said Not now; everyone else only at night.
-    private func mayCheck(_ now: Date, tester: Bool) -> Bool {
-        if tester { return (postponedUntil.map { now >= $0 } ?? true) }
+    /// When Automatic may look: only at night, on every channel (wizard-os#1672), unless they said Not tonight.
+    private func mayCheck(_ now: Date) -> Bool {
         return Self.atNight(now) && Self.atNight(now.addingTimeInterval(Self.headsUpLead + 60))
             && postponedNight != Self.nightKey(now)
     }
@@ -399,38 +375,38 @@ final class OSUpdates {
 
     private func autoTick() {
         let now = Date()
-        // For testers looks every 5 minutes. Everyone else only matters at night, but the channel is only known from
-        // the App Manager, so a box outside the night still asks every 30 minutes (nothing starts; it notices a
-        // switch to For testers).
-        let every = Self.qaAnyTime ? 60 : (tester ? Self.testerEvery : Self.atNight(now) ? Self.autoEveryAtNight : 30 * 60)
-        guard now.timeIntervalSince(lastAutoCheck) >= every else { return }
+        // Only the night matters, on every channel (wizard-os#1672): outside it nothing is asked.
+        guard Self.atNight(now) else { return }
+        guard now.timeIntervalSince(lastAutoCheck) >= Self.autoEveryAtNight else { return }
         lastAutoCheck = now
-        if tester, let until = postponedUntil, now < until { return }   // they said Not now
         vm.control("update-check", timeout: 120) { [weak self] data in
             guard let self, self.blocked == nil, self.headsUp == nil, let st = Self.object(data) else { return }
-            self.noteChannel(st)
-            let tester = self.tester
-            guard self.mayCheck(Date(), tester: tester) else { return }
-            if !tester, let why = Self.notNow() { self.skipLog("not now (\(why))"); return }
-            // Ask me never updates by itself: only an owner who chose Automatic gets an automatic update.
-            guard st["mode"] as? String == "auto", st["due"] as? Bool == true, let target = st["latest"] as? String,
+            guard self.mayCheck(Date()) else { return }
+            if let why = Self.notNow() { self.skipLog("not now (\(why))"); return }
+            // Ask me never updates by itself: only Automatic, or the night Ask me's owner said Tonight.
+            guard Self.allowed(st), st["due"] as? Bool == true, let target = st["latest"] as? String,
                   Self.isVersion(target) else {
                 if let skipped = st["skipped"] as? String { self.skipLog("Automatic skipped (\(skipped))") }
                 return
             }
             if let failed = Self.journal()["failedTarget"] as? String, failed == target { return }   // one try per release
-            if let why = tester ? (Self.appRecording ? "recording" : nil) : Self.notNow() { self.skipLog("not now (\(why))"); return }
+            if let why = Self.notNow() { self.skipLog("not now (\(why))"); return }
             self.lastSkipLog = nil
-            self.startHeadsUp(target, tester: tester)
+            self.startHeadsUp(target)
         }
+    }
+
+    /// Automatic, or Ask me with the owner's Tonight for this night (the App Manager's `tonight`, wizard-os#1672).
+    static func allowed(_ st: [String: Any]) -> Bool {
+        st["mode"] as? String == "auto" || st["tonight"] as? Bool == true
     }
 
     /// Every device shows "WizardOS updates in 5 minutes · Update now · Not tonight" (the App Manager's
     /// host_headsup); the Mac starts the update when the time is up and nobody said no.
-    private func startHeadsUp(_ target: String, tester: Bool) {
+    private func startHeadsUp(_ target: String) {
         let at = Date().addingTimeInterval(Self.headsUpLead)
-        headsUp = (target, at, Date(), tester)
-        log("WizardOS update: heads-up, Automatic installs \(target) at \(at)\(tester ? " (For testers)" : "")")
+        headsUp = (target, at, Date())
+        log("WizardOS update: heads-up, Automatic installs \(target) at \(at)")
         vm.control("update-headsup \(Int(at.timeIntervalSince1970)) \(target)") { _ in }
         // Check every 15 s from here, not only on the minute.
         for i in 1...Int(Self.headsUpLead / 15) + 2 {
@@ -450,10 +426,8 @@ final class OSUpdates {
     private func headsUpTick() {
         guard let h = headsUp else { return }
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
-        if h.tester ? Self.appRecording
-                    : ((!Self.qaAnyTime && idle < Date().timeIntervalSince(h.since)) || Self.appRecording || !Self.onACPower) {
+        if (!Self.qaAnyTime && idle < Date().timeIntervalSince(h.since)) || Self.appRecording || !Self.onACPower {
             // Someone came to the Mac (or it started recording, or left power): not now; maybe later tonight.
-            // For testers only a recording stops it: they answer the heads-up themselves (Not now).
             log("WizardOS update: heads-up cancelled (\(Self.appRecording ? "recording" : "the Mac is in use"))")
             clearHeadsUp(); lastAutoCheck = Date(); return
         }
@@ -461,7 +435,7 @@ final class OSUpdates {
         vm.control("update-check", timeout: 120) { [weak self] data in
             guard let self, let cur = self.headsUp, cur.target == h.target else { return }
             let st = Self.object(data) ?? [:]
-            guard self.blocked == nil, st["mode"] as? String == "auto", st["due"] as? Bool == true,
+            guard self.blocked == nil, Self.allowed(st), st["due"] as? Bool == true,
                   st["latest"] as? String == h.target else {
                 log("WizardOS update: heads-up ended without an update (\(st["skipped"] as? String ?? "no longer due"))")
                 self.clearHeadsUp(); return
