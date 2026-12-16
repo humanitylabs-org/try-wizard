@@ -278,7 +278,8 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
             socketDevice?.setSocketListener(openURLListener, forPort: WizardShared.hostOpenURLPort)
             bootStartedAt = Date(); readyAt = nil; lastError = nil
             state = .starting
-            log("starting WizardOS (cpus=\(config.cpuCount) mem=\(config.memorySize >> 20)MiB)")
+            log("starting WizardOS (cpus=\(config.cpuCount) mem=\(config.memorySize >> 20)MiB)"
+                + (WizardShared.vmResourcesOn ? " preset=\(vmSizing?.preset.rawValue ?? "shared")" : ""))
             machine.start { [weak self] result in
                 guard let self, self.vm === machine, self.state == .starting else { return }
                 if case .failure(let error) = result {
@@ -615,14 +616,19 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
 
         let c = VZVirtualMachineConfiguration()
         c.bootLoader = boot
-        let cores = ProcessInfo.processInfo.processorCount
-        c.cpuCount = max(VZVirtualMachineConfiguration.minimumAllowedCPUCount, min(4, max(2, cores / 2)))
-        // WizardOS 0.2 runs Docker, Runtipi and the default apps: give it the manifest's memory (6 GiB) on Macs with
-        // 16 GB or more, 4 GiB otherwise. Pages the guest never touches cost the Mac nothing.
-        let physical = ProcessInfo.processInfo.physicalMemory
-        let wantMiB = UInt64((manifest["memoryMiB"] as? Int) ?? 4096)
-        let want: UInt64 = physical >= (16 << 30) ? (wantMiB << 20) : (min(wantMiB, 4096) << 20)
-        c.memorySize = min(max(want, VZVirtualMachineConfiguration.minimumAllowedMemorySize), VZVirtualMachineConfiguration.maximumAllowedMemorySize)
+        // WizardOS 0.2 runs Docker, Runtipi and the default apps: by default (Shared Mac) give it min(4, max(2, cores/2))
+        // vCPUs and the manifest's memory (6 GiB) on Macs with 16 GB or more, 4 GiB otherwise. Pages the guest never
+        // touches cost the Mac nothing. With switch VMResources on, the owner's Settings › Wizard choice
+        // (vm-resources.json: Shared Mac, Dedicated Mac or Custom) is used instead, read again at every start, so a
+        // change lands with the next restart (try-wizard#434). A size Virtualization would refuse boots Shared Mac.
+        let hardware = Self.vmHardware(manifest)
+        let sizing = WizardVMResources.resolve(switchOn: WizardShared.vmResourcesOn,
+                                               choice: WizardVMResources.parse(try? Data(contentsOf: WizardShared.vmResourcesFile)),
+                                               hardware)
+        if let why = sizing.refused { log("vm resources: saved size refused (\(why)); starting with Shared Mac") }
+        vmSizing = sizing
+        c.cpuCount = sizing.size.cpus
+        c.memorySize = sizing.size.memory
 
         // .cached, not .automatic: with .automatic, Apple's virtio block device corrupts Linux ext4 guests (checksum
         // errors, read-only remount), most often under host memory pressure. UTM (#5919), Lima (#2026) and Lume (#1099)
@@ -672,6 +678,20 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
         return c
     }
 
+    /// This Mac and what Virtualization.framework accepts on it (try-wizard#434). Also written to host-status.json
+    /// `vmLimits`, so the window's Settings › Wizard shows the framework's real range.
+    static func vmHardware(_ manifest: [String: Any]) -> WizardVMResources.Hardware {
+        WizardVMResources.Hardware(cores: ProcessInfo.processInfo.processorCount,
+                                   physical: ProcessInfo.processInfo.physicalMemory,
+                                   manifestMiB: manifest["memoryMiB"] as? Int,
+                                   minCPUs: VZVirtualMachineConfiguration.minimumAllowedCPUCount,
+                                   maxCPUs: VZVirtualMachineConfiguration.maximumAllowedCPUCount,
+                                   minMemory: VZVirtualMachineConfiguration.minimumAllowedMemorySize,
+                                   maxMemory: VZVirtualMachineConfiguration.maximumAllowedMemorySize)
+    }
+    /// What the last start used (host-status.json `vm`, switch VMResources only).
+    private var vmSizing: (size: WizardVMResources.Size, preset: WizardVMResources.Preset, refused: String?)?
+
     private func stableMAC() -> VZMACAddress {
         let url = WizardShared.osDir.appendingPathComponent("mac-address")
         if let s = try? String(contentsOf: url, encoding: .utf8), let m = VZMACAddress(string: s.trimmingCharacters(in: .whitespacesAndNewlines)) {
@@ -689,6 +709,16 @@ final class VMController: NSObject, VZVirtualMachineDelegate, VZVirtioSocketList
         if let secs = bootSeconds { s["bootSeconds"] = secs }
         if let e = lastError { s["error"] = e }
         if let l = loopback { s["loopback"] = l }
+        if WizardShared.vmResourcesOn {
+            let hw = Self.vmHardware([:])
+            s["vmLimits"] = ["minCPUs": hw.minCPUs, "maxCPUs": hw.maxCPUs,
+                             "minMemoryMiB": hw.minMemory >> 20, "maxMemoryMiB": hw.maxMemory >> 20]
+            if let v = vmSizing {
+                var vm: [String: Any] = ["cpus": v.size.cpus, "memoryMiB": v.size.memoryMiB, "preset": v.preset.rawValue]
+                if let why = v.refused { vm["refused"] = why }
+                s["vm"] = vm
+            }
+        }
         if let d = try? JSONSerialization.data(withJSONObject: s, options: [.prettyPrinted, .sortedKeys]) {
             try? d.write(to: WizardShared.statusFile, options: .atomic)
         }

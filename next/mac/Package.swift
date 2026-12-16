@@ -58,7 +58,9 @@ let package = Package(
         .target(name: "WizardEarlySetup", path: "Shared", exclude: ["Shared.swift"], sources: ["EarlySetup.swift"]),
         .testTarget(name: "WizardEarlySetupTests", dependencies: ["WizardEarlySetup"], path: "Tests/EarlySetup"),
         .target(name: "WizardSignInWindow", path: "Shared", exclude: ["Shared.swift"], sources: ["SignInWindow.swift"]),
-        .testTarget(name: "WizardSignInWindowTests", dependencies: ["WizardSignInWindow"], path: "Tests/SignInWindow")
+        .testTarget(name: "WizardSignInWindowTests", dependencies: ["WizardSignInWindow"], path: "Tests/SignInWindow"),
+        .target(name: "WizardVMResources", path: "Shared", exclude: ["Shared.swift"], sources: ["VMResources.swift"]),
+        .testTarget(name: "WizardVMResourcesTests", dependencies: ["WizardVMResources"], path: "Tests/VMResources")
     ],
     swiftLanguageModes: [.v5]
 )
