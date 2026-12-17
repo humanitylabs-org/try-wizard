@@ -351,6 +351,9 @@ jobs:
           security create-keychain -p "$kcpw" "$kc"
           security set-keychain-settings -lut 3600 "$kc"
           security unlock-keychain -p "$kcpw" "$kc"
+          # Both Apple signing tools may use the keys without asking: an Installer key that only trusts codesign makes
+          # productsign wait for a keychain "allow access" dialog nobody can click on a runner (dry run 49971682270
+          # hung there 58 minutes until the job timed out).
           security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productsign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpw" "$kc" >/dev/null
           security list-keychains -d user -s "$kc" login.keychain-db
@@ -442,7 +445,10 @@ jobs:
             rm -rf "$c"; pkgutil --expand "$w/component.pkg" "$c"
             rm -f "$1"; pkgutil --flatten "$x" "$1"
             if [[ -n "$INST" ]]; then
-              productsign --sign "$INST" --keychain "$kc" --timestamp "$1" "$w/signed.pkg"; mv "$w/signed.pkg" "$1"
+              # A signing tool that waits on the keychain fails in 10 minutes with a clear error instead of the whole job.
+              perl -e 'alarm shift; exec @ARGV' 600 productsign --sign "$INST" --keychain "$kc" --timestamp "$1" "$w/signed.pkg" \
+                || { echo "::error::productsign did not finish (keychain access refused or timed out)"; exit 1; }
+              mv "$w/signed.pkg" "$1"
               notary "$1"; xcrun stapler staple "$1"; spctl -a -vv -t install "$1"
               echo "Install WizardOS package: signed ($INST), notarized and stapled" >> "$GITHUB_STEP_SUMMARY"
             else
