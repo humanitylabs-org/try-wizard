@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""try-wizard#412: the Mac's WizardOS update checks, covered on Linux.
+
+- next/guest/fresh-guest-scenarios/update_verdict.py (the update-now scenario's verdict) decides every case in
+  Tests/OSUpdateVerdict/cases.json as the Mac must; the Swift twin (Shared/OSUpdateVerdict.swift) is tested on the same
+  cases in Tests/OSUpdateVerdict.
+- Host/OSUpdates.swift uses that verdict: it waits for the detached installer before judging, and a broken release
+  still rolls back with its reason in host.log (`WizardOS update failed: <reason>`).
+- UPDATE-CHECKS.md lists every reason the Mac can roll back for, with where it is covered.
+"""
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+MAC = Path(__file__).resolve().parents[1]
+ROOT = MAC.parents[1]
+VERDICT = ROOT / "next/guest/fresh-guest-scenarios/update_verdict.py"
+CASES = json.loads((MAC / "Tests/OSUpdateVerdict/cases.json").read_text())
+SWIFT = (MAC / "Shared/OSUpdateVerdict.swift").read_text()
+HOST = (MAC / "Host/OSUpdates.swift").read_text()
+DOC = (MAC / "UPDATE-CHECKS.md").read_text()
+
+spec = importlib.util.spec_from_file_location("update_verdict", VERDICT)
+assert spec and spec.loader
+v = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(v)
+
+
+def test_cases():
+    assert len(CASES["cases"]) > 8
+    assert v.START_GRACE == CASES["start_grace"]
+    assert f"startGrace: TimeInterval = {CASES['start_grace'] // 60} * 60" in SWIFT
+    for c in CASES["cases"]:
+        done = v.finished(c["status"], c["target"], c["saw_installing"], c["since_start"])
+        assert done == c["finished"], c["name"]
+        if done:
+            assert v.install_problem(c["status"], c["target"]) == c.get("problem"), c["name"]
+
+
+def test_right_after_start_is_not_the_end():
+    # The real answer right after `wam updates --apply` (wizard-app-manager status(), reproduced on 17 Dec 2026):
+    # the old release, nothing installing. The old monitor judged it at once and rolled back.
+    st = {"installed": "0.3.763", "latest": "0.3.765", "installing": False, "failed": False, "interrupted": False,
+          "receipt": "pinned"}
+    assert not v.finished(st, "0.3.765", False, 0)
+    assert v.finished(st, "0.3.765", False, 180)
+    assert v.install_problem(st, "0.3.765") == "WizardOS reports 0.3.763 instead of 0.3.765."
+
+
+def test_cli_judge_and_finished():
+    with tempfile.TemporaryDirectory(dir="/tmp") as d:
+        f = Path(d) / "st.json"
+        f.write_text(json.dumps({"installed": "0.3.765", "installing": False, "receipt": "pinned"}))
+        ok = subprocess.run([sys.executable, str(VERDICT), "judge", str(f), "0.3.765", "200"], capture_output=True, text=True)
+        assert ok.returncode == 0 and ok.stdout.startswith("UPDATE_NOW_OK"), ok.stdout
+        bad = subprocess.run([sys.executable, str(VERDICT), "judge", str(f), "0.3.765", "000"], capture_output=True, text=True)
+        assert bad.returncode == 1 and "didn't answer" in bad.stdout, bad.stdout
+        f.write_text(json.dumps({"installed": "0.3.765", "installing": False, "receipt": "drift"}))
+        drift = subprocess.run([sys.executable, str(VERDICT), "judge", str(f), "0.3.765", "200"], capture_output=True, text=True)
+        assert drift.returncode == 1 and "read back as drift" in drift.stdout, drift.stdout
+        f.write_text(json.dumps({"installed": "0.3.763", "installing": False, "receipt": "pinned"}))
+        early = subprocess.run([sys.executable, str(VERDICT), "finished", str(f), "0.3.765", "0", "15"])
+        late = subprocess.run([sys.executable, str(VERDICT), "finished", str(f), "0.3.765", "0", "200"])
+        assert (early.returncode, late.returncode) == (1, 0)
+
+
+def test_host_uses_the_verdict_and_still_rolls_back_with_its_reason():
+    assert "WizardOSUpdateVerdict.finished(st, target:" in HOST
+    assert "sawInstalling = true" in HOST
+    assert "if let why = WizardOSUpdateVerdict.installProblem(st, target: target, osName: WizardOSName.text) {\n            restore(why); return" in HOST
+    assert 'log("WizardOS update failed: \\(reason)")' in HOST
+    assert "self.restore(WizardOSUpdateVerdict.windowProblem(installed: installed))" in HOST
+    build = (MAC / "build.sh").read_text()
+    assert "Shared/OSUpdateVerdict.swift Host/OSUpdates.swift" in build
+    assert 'sources: ["OSUpdateVerdict.swift"]' in (MAC / "Package.swift").read_text()
+
+
+def test_every_reason_is_listed_in_update_checks():
+    codes = set(re.findall(r'\("[^"]+", "([a-z]+)"\)', SWIFT.split("reasonCodes")[1].split("static func reasonCode")[0]))
+    assert len(codes) > 10, codes
+    for code in sorted(codes):
+        assert f"`{code}`" in DOC, f"UPDATE-CHECKS.md does not list the reason code {code}"
+    assert "update_verdict.py" in (ROOT / "next/guest/fresh-guest-scenarios/update-now.sh").read_text()
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+    print("test_os_update_verdict: ok")

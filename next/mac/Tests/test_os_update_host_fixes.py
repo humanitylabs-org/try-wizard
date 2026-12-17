@@ -99,14 +99,19 @@ class LiveBackup(unittest.TestCase):
 
 
 class NewerIsSuccess(unittest.TestCase):
+    # The verdict moved to Shared/OSUpdateVerdict.swift (try-wizard#412); its cases run in Tests/OSUpdateVerdict.
+    VERDICT = (Path(__file__).resolve().parents[1] / "Shared" / "OSUpdateVerdict.swift").read_text()
+
     def test_verify_accepts_newer(self):
         v = body("verify")
-        self.assertIn('Self.newer(installed ?? "", than: target ?? "")', v)
-        self.assertIn("!landed", v)
-        self.assertNotIn("installed != target {", v.replace("if landed && installed != target {", ""))
+        self.assertIn("WizardOSUpdateVerdict.installProblem(st, target: target", v)
+        landed = self.VERDICT[self.VERDICT.index("static func landed"):self.VERDICT.index("static func finished")]
+        self.assertIn('installed == target || newer(installed, than: target ?? "")', landed)
+        self.assertIn("!landed(st, target: target)", self.VERDICT)
 
     def test_newer_compares_numbers(self):
-        n = body("newer")
+        self.assertIn("WizardOSUpdateVerdict.newer(a, than: b)", body("newer"))
+        n = self.VERDICT[self.VERDICT.index("static func newer"):self.VERDICT.index("static func landed")]
         self.assertIn('split(separator: "-", maxSplits: 1)', n)   # 0.3.241-mac.1 is 0.3.241
         self.assertIn("n.count == 3", n)
         self.assertIn("return x[i] > y[i]", n)
