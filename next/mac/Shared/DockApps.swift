@@ -49,15 +49,28 @@ enum WizardDockAppsRule {
     }
 
     /// The one-app page for `appId` under the shell's home (`…/wizard-os-home/`); a page inside the app rides along as
-    /// `app-path` (wizard-ux core/single-app-session.js follows it only when it lies inside that app).
+    /// `app-path` (wizard-ux core/single-app-session.js follows it only when it lies inside that app). `app-window=mac`
+    /// says this is the Mac's own app window (try-wizard#416), so wizard-ux core/home-screen-policy.js keeps the one-app
+    /// page here instead of handing the app to the main Wizard (its rule for phone and web app icons, wizard-ux#2713).
+    static let appWindowItem = URLQueryItem(name: "app-window", value: "mac")
     static func sessionURL(home: URL, appId: String, path: String = "") -> URL? {
         guard validId(appId), var c = URLComponents(url: home, resolvingAgainstBaseURL: true) else { return nil }
         c.path = root(of: c.path)
         if c.path.isEmpty { c.path = "/" }
         var items = [URLQueryItem(name: "app-session", value: appId)]
         if !path.isEmpty, path.hasPrefix("/"), !path.hasPrefix("//") { items.append(URLQueryItem(name: "app-path", value: path)) }
+        items.append(appWindowItem)
         c.queryItems = items; c.fragment = nil
         return c.url
+    }
+
+    /// The app window's page handing its own app to the main Wizard (`…/wizard-os-home/?open=<its id>`): what a shell
+    /// older than its app-window=mac rule does. The window passes it on and closes, so it never stays behind empty.
+    static func handsOwnAppOff(_ url: URL, appId: String) -> Bool {
+        guard isShellPath(url.path),
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              !items.contains(where: { $0.name == "app-session" }) else { return false }
+        return items.first(where: { $0.name == "open" })?.value == appId
     }
 
     /// The name the shell sent, made safe as a file name (it is the name the Dock, Launchpad and Spotlight show).
@@ -160,6 +173,11 @@ enum WizardDockAppsRule {
         case external
     }
 
+    /// The shell's own pages (`/wizard-os-home`, `/wizard-os-home/…`, `/wizard-os-home-…`).
+    static func isShellPath(_ path: String) -> Bool {
+        path == "/wizard-os-home" || path.hasPrefix("/wizard-os-home/") || path.hasPrefix("/wizard-os-home-")
+    }
+
     /// The directory an app's registered address lives under (`/apps/notes/index.html` → `/apps/notes/`).
     static func root(of path: String) -> String {
         path.hasSuffix("/") ? path : String(path[..<(path.lastIndex(of: "/").map { path.index(after: $0) } ?? path.endIndex)])
@@ -179,7 +197,7 @@ enum WizardDockAppsRule {
         if rest.isEmpty { rest = "/" }
         if let q = c?.percentEncodedQuery { rest += "?" + q }
         if let f = c?.percentEncodedFragment { rest += "#" + f }
-        if path == "/wizard-os-home" || path.hasPrefix("/wizard-os-home/") || path.hasPrefix("/wizard-os-home-") {
+        if isShellPath(path) {
             let items = c?.queryItems ?? []
             if items.contains(where: { $0.name == "app-session" }) { return .stay }
             if let open = items.first(where: { $0.name == "open" })?.value, open != currentApp, appRoots[open] != nil {

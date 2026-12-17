@@ -591,6 +591,11 @@ private extension Data {
             if r == .stay { decisionHandler(.allow); return }
             decisionHandler(.cancel)
             follow(r, url)
+            // The page gave its own app to the main Wizard (a shell older than its app-window=mac rule): nothing is left to show
+            // here, so the window closes instead of staying behind empty (try-wizard#416).
+            if case .shell = r, WizardDockAppsRule.handsOwnAppOff(url, appId: appId) {
+                DispatchQueue.main.async { [weak self] in self?.window?.close() }
+            }
             return
         }
         switch r {

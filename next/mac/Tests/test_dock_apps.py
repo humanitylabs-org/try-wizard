@@ -158,6 +158,19 @@ class WiringTests(unittest.TestCase):
         self.assertIn('static func sessionURL(home: URL, appId: String', self.rule)
         self.assertIn('"app-session"', self.rule)
 
+    def test_app_window_keeps_its_one_app_page(self):
+        # try-wizard#416: the shell (wizard-ux home-screen-policy.js) hands an app-session page to the main Wizard unless
+        # the page says it is the Mac's own app window (app-window=mac, wizard-ux#2847).
+        session = block(self.rule, 'static func sessionURL(home: URL, appId: String', '\n    }')
+        self.assertIn('static let appWindowItem = URLQueryItem(name: "app-window", value: "mac")', self.rule)
+        self.assertIn('items.append(appWindowItem)', session)
+        self.assertIn('WizardDockAppsRule.sessionURL(home: home, appId: appId, path: path)', self.dock)
+        # A shell without that rule still hands off: the window passes the app on and closes instead of staying empty.
+        main_frame = block(self.dock, 'if action.targetFrame?.isMainFrame == true {', '        switch r {')
+        self.assertIn('if case .shell = r, WizardDockAppsRule.handsOwnAppOff(url, appId: appId) {', main_frame)
+        self.assertIn('self?.window?.close()', main_frame)
+        self.assertLess(main_frame.index('follow(r, url)'), main_frame.index('handsOwnAppOff'))
+
     def test_add_all_and_refresh_come_from_the_shell(self):
         self.assertIn('Add Apps to Dock…', self.main)
         self.assertIn("window.dispatchEvent(new Event('wos-native-resume'))", self.dock)
