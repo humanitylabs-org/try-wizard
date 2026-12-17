@@ -77,16 +77,7 @@ final class OSUpdates {
         vm.control("update-phase \(id) \(p) \(target) \(result) \(Self.reasonCode(reason))") { _ in }
     }
     /// A short code for the reason (the web words it); the full text stays in host.log.
-    static func reasonCode(_ r: String?) -> String {
-        guard let r = r?.lowercased() else { return "-" }
-        let map: [(String, String)] = [("installer said", "installer"), ("installer stopped", "interrupted"),
-            ("part of the update", "drift"), ("reports", "version"), ("window didn", "window"), ("still running after", "timeout"),
-            ("stopped during", "stopped"), ("stopped answering", "noanswer"), ("shut down cleanly", "shutdown"),
-            ("free space", "space"), ("couldn't copy", "copy"), ("already up to date", "current"),
-            ("already running", "running"), ("didn't answer", "noanswer"), ("didn't start", "notstarted"),
-            ("did not start", "notstarted"), ("quit", "quit")]
-        return map.first { r.contains($0.0) }?.1 ?? "other"
-    }
+    static func reasonCode(_ r: String?) -> String { WizardOSUpdateVerdict.reasonCode(r) }
 
     /// One line for the menu bar while an update runs.
     var statusText: String? {
@@ -335,17 +326,7 @@ final class OSUpdates {
     private var lastSkipLog: String?
 
     /// `a` is a later release than `b` (major.minor.patch, numbers only; a test-build suffix doesn't count).
-    static func newer(_ a: String, than b: String) -> Bool {
-        func parts(_ v: String) -> [Int]? {
-            let core = v.split(separator: "-", maxSplits: 1).first.map(String.init) ?? ""
-            let n = core.split(separator: ".").map { Int($0) }
-            guard n.count == 3, !n.contains(where: { $0 == nil }) else { return nil }
-            return n.map { $0 ?? 0 }
-        }
-        guard let x = parts(a), let y = parts(b) else { return false }
-        for i in 0..<3 where x[i] != y[i] { return x[i] > y[i] }
-        return false
-    }
+    static func newer(_ a: String, than b: String) -> Bool { WizardOSUpdateVerdict.newer(a, than: b) }
 
     /// An Update now the Host couldn't act on for this long (a Wizard.app upgrade open, WizardOS stopped) has
     /// expired: it is dropped instead of starting hours later, and the App Manager stops reporting it as pending
@@ -695,6 +676,8 @@ final class OSUpdates {
     private func monitor(started: Date) {
         var misses = 0
         var lastSeen = Date()
+        var sawInstalling = false
+        var lastInstalling = started
         func poll() {
             if Date().timeIntervalSince(started) > Self.installLimit {
                 restore("The update was still running after \(Int(Self.installLimit / 60)) minutes."); return
@@ -712,7 +695,13 @@ final class OSUpdates {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: poll); return
                 }
                 misses = 0; lastSeen = Date()
-                if st["installing"] as? Bool == true {
+                if st["installing"] as? Bool == true { sawInstalling = true; lastInstalling = Date() }
+                // The installer starts detached, and pauses as needs_owner mid-install: either way an answer can say
+                // "not installing" with the old release (try-wizard#412). That is the end only once the release
+                // landed, a seen run failed, or startGrace passed with no install running.
+                guard WizardOSUpdateVerdict.finished(st, target: Self.journal()["target"] as? String,
+                                                     sawInstalling: sawInstalling,
+                                                     quietFor: Date().timeIntervalSince(lastInstalling)) else {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: poll); return
                 }
                 self.verify(st)
@@ -729,24 +718,17 @@ final class OSUpdates {
         // `wam updates --apply` installs the channel's newest release: one cut during the stop/copy/boot lands
         // instead of `target`. That is a good update, not a reason to put the copy back (#696 review 4d).
         // The journal keeps `target` (every device matches the result to the update it watched by id or target).
-        let landed = installed != nil && (installed == target || Self.newer(installed ?? "", than: target ?? ""))
-        if landed && installed != target {
+        if WizardOSUpdateVerdict.landed(st, target: target), installed != target {
             log("WizardOS update: \(installed ?? "?") installed (newer than \(target ?? "?"), cut during the copy)")
         }
-        if st["failed"] as? Bool == true || st["interrupted"] as? Bool == true || !landed {
-            let why = (st["failure_reason"] as? String).map { "The installer said: \($0)" }
-                ?? (st["interrupted"] as? Bool == true ? "The installer stopped before it finished." : nil)
-                ?? "\(WizardOSName.text) reports \(installed ?? "no installed release") instead of \(target ?? "the new release")."
+        if let why = WizardOSUpdateVerdict.installProblem(st, target: target, osName: WizardOSName.text) {
             restore(why); return
         }
-        // On a Mac the install must be exactly the release: a "drift" read-back (e.g. an image that couldn't be pulled,
-        // so the old one kept running) is a half-applied update, not a success. Older App Managers send no receipt.
-        if let receipt = st["receipt"] as? String, receipt != "pinned" {
-            restore("Part of the update didn't install (the install read back as \(receipt)).")
-            return
+        if st["receipt"] as? String == "drift" {
+            log("WizardOS update: read back as drift (only informational checks differ, e.g. a store source commit)")
         }
         // The window must answer on the new release, not only the installer's read-back.
-        let deadline = Date().addingTimeInterval(5 * 60)
+        let deadline = Date().addingTimeInterval(WizardOSUpdateVerdict.windowWait)
         func probe() {
             var req = URLRequest(url: WizardShared.localUXHealthURL); req.timeoutInterval = 5
             req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -759,7 +741,7 @@ final class OSUpdates {
                                    "failedTarget": NSNull()])
                         self.finish(result: "ok", reason: nil)
                     } else if Date() > deadline {
-                        self.restore("Wizard \(installed ?? "") was installed, but the Wizard window didn't answer.")
+                        self.restore(WizardOSUpdateVerdict.windowProblem(installed: installed))
                     } else {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: probe)
                     }

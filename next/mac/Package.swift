@@ -62,7 +62,10 @@ let package = Package(
         .target(name: "WizardSignInWindow", path: "Shared", exclude: ["Shared.swift"], sources: ["SignInWindow.swift"]),
         .testTarget(name: "WizardSignInWindowTests", dependencies: ["WizardSignInWindow"], path: "Tests/SignInWindow"),
         .target(name: "WizardVMResources", path: "Shared", exclude: ["Shared.swift"], sources: ["VMResources.swift"]),
-        .testTarget(name: "WizardVMResourcesTests", dependencies: ["WizardVMResources"], path: "Tests/VMResources")
+        .testTarget(name: "WizardVMResourcesTests", dependencies: ["WizardVMResources"], path: "Tests/VMResources"),
+        .target(name: "WizardOSUpdateVerdict", path: "Shared", exclude: ["Shared.swift"], sources: ["OSUpdateVerdict.swift"]),
+        .testTarget(name: "WizardOSUpdateVerdictTests", dependencies: ["WizardOSUpdateVerdict"], path: "Tests/OSUpdateVerdict",
+                    exclude: ["cases.json"])
     ],
     swiftLanguageModes: [.v5]
 )
