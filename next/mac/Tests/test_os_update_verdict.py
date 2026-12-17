@@ -35,7 +35,7 @@ def test_cases():
     assert v.START_GRACE == CASES["start_grace"]
     assert f"startGrace: TimeInterval = {CASES['start_grace'] // 60} * 60" in SWIFT
     for c in CASES["cases"]:
-        done = v.finished(c["status"], c["target"], c["saw_installing"], c["since_start"])
+        done = v.finished(c["status"], c["target"], c["saw_installing"], c["quiet_for"])
         assert done == c["finished"], c["name"]
         if done:
             assert v.install_problem(c["status"], c["target"]) == c.get("problem"), c["name"]
@@ -49,6 +49,22 @@ def test_right_after_start_is_not_the_end():
     assert not v.finished(st, "0.3.765", False, 0)
     assert v.finished(st, "0.3.765", False, 180)
     assert v.install_problem(st, "0.3.765") == "WizardOS reports 0.3.763 instead of 0.3.765."
+    # Mid-install, the installer's needs_owner moment reads the same; the quiet clock restarts at each "installing".
+    assert not v.finished(st, "0.3.765", True, 15)
+    assert v.finished({**st, "failed": True}, "0.3.765", True, 15)
+    assert not v.finished({**st, "failed": True}, "0.3.765", False, 15)
+
+
+def test_drift_is_a_good_update_and_mismatch_is_not():
+    # The real read-back of a good 0.3.846 -> 0.3.848 update on a stock Runtipi guest (17 Dec 2026): every core check
+    # passed, only the store's source commits of shell and agent-service differed ("drift"). The Mac rolled it back.
+    good = {"installed": "0.3.848", "latest": "0.3.848", "installing": False, "failed": False, "interrupted": False,
+            "receipt": "drift"}
+    assert v.finished(good, "0.3.848", True, 0) and v.install_problem(good, "0.3.848") is None
+    for receipt in ("mismatch", "install-failed", "unpinned", "unavailable"):
+        assert v.install_problem({**good, "receipt": receipt}, "0.3.848"), receipt
+    assert 'static let goodReceipts: Set<String> = ["pinned", "drift"]' in SWIFT
+    assert v.GOOD_RECEIPTS == ("pinned", "drift")
 
 
 def test_cli_judge_and_finished():
@@ -61,7 +77,10 @@ def test_cli_judge_and_finished():
         assert bad.returncode == 1 and "didn't answer" in bad.stdout, bad.stdout
         f.write_text(json.dumps({"installed": "0.3.765", "installing": False, "receipt": "drift"}))
         drift = subprocess.run([sys.executable, str(VERDICT), "judge", str(f), "0.3.765", "200"], capture_output=True, text=True)
-        assert drift.returncode == 1 and "read back as drift" in drift.stdout, drift.stdout
+        assert drift.returncode == 0 and drift.stdout.startswith("UPDATE_NOW_OK"), drift.stdout
+        f.write_text(json.dumps({"installed": "0.3.765", "installing": False, "receipt": "unavailable"}))
+        half = subprocess.run([sys.executable, str(VERDICT), "judge", str(f), "0.3.765", "200"], capture_output=True, text=True)
+        assert half.returncode == 1 and "read back as unavailable" in half.stdout, half.stdout
         f.write_text(json.dumps({"installed": "0.3.763", "installing": False, "receipt": "pinned"}))
         early = subprocess.run([sys.executable, str(VERDICT), "finished", str(f), "0.3.765", "0", "15"])
         late = subprocess.run([sys.executable, str(VERDICT), "finished", str(f), "0.3.765", "0", "200"])
@@ -70,7 +89,8 @@ def test_cli_judge_and_finished():
 
 def test_host_uses_the_verdict_and_still_rolls_back_with_its_reason():
     assert "WizardOSUpdateVerdict.finished(st, target:" in HOST
-    assert "sawInstalling = true" in HOST
+    assert "sawInstalling = true; lastInstalling = Date()" in HOST
+    assert "quietFor: Date().timeIntervalSince(lastInstalling)" in HOST
     assert "if let why = WizardOSUpdateVerdict.installProblem(st, target: target, osName: WizardOSName.text) {\n            restore(why); return" in HOST
     assert 'log("WizardOS update failed: \\(reason)")' in HOST
     assert "self.restore(WizardOSUpdateVerdict.windowProblem(installed: installed))" in HOST

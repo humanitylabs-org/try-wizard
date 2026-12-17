@@ -19,8 +19,8 @@
    },
    "target": "0.3.765",
    "saw_installing": false,
-   "since_start": 5,
-   "finished": false
+   "finished": false,
+   "quiet_for": 5
   },
   {
    "name": "just started, quick path: last install's status still done (try-wizard#412)",
@@ -39,8 +39,8 @@
    },
    "target": "0.3.765",
    "saw_installing": false,
-   "since_start": 20,
-   "finished": false
+   "finished": false,
+   "quiet_for": 20
   },
   {
    "name": "installer running",
@@ -59,7 +59,47 @@
    },
    "target": "0.3.765",
    "saw_installing": true,
-   "since_start": 60,
+   "finished": false,
+   "quiet_for": 60
+  },
+  {
+   "name": "mid-install needs_owner moment (Tailscale not signed in): not installing, old release, no failure (try-wizard#412)",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.763",
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "quiet_for": 15,
+   "finished": false
+  },
+  {
+   "name": "just started on a retry: the earlier attempt's failure is still reported (try-wizard#412)",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.763",
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": true,
+    "failure_reason": "Installer failed (exit 1).",
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": false,
+   "quiet_for": 20,
    "finished": false
   },
   {
@@ -79,9 +119,9 @@
    },
    "target": "0.3.765",
    "saw_installing": true,
-   "since_start": 600,
    "finished": true,
-   "problem": null
+   "problem": null,
+   "quiet_for": 600
   },
   {
    "name": "good update seen at the first answer (fast quick update)",
@@ -100,9 +140,9 @@
    },
    "target": "0.3.765",
    "saw_installing": false,
-   "since_start": 15,
    "finished": true,
-   "problem": null
+   "problem": null,
+   "quiet_for": 15
   },
   {
    "name": "good update: a newer release cut during the copy landed",
@@ -121,9 +161,9 @@
    },
    "target": "0.3.765",
    "saw_installing": true,
-   "since_start": 600,
    "finished": true,
-   "problem": null
+   "problem": null,
+   "quiet_for": 600
   },
   {
    "name": "broken release: installer failed",
@@ -142,10 +182,10 @@
    },
    "target": "0.3.765",
    "saw_installing": true,
-   "since_start": 400,
    "finished": true,
    "problem": "The installer said: Installer failed (exit 1).",
-   "code": "installer"
+   "code": "installer",
+   "quiet_for": 400
   },
   {
    "name": "broken release: installer interrupted",
@@ -164,13 +204,13 @@
    },
    "target": "0.3.765",
    "saw_installing": true,
-   "since_start": 400,
    "finished": true,
    "problem": "The installer stopped before it finished.",
-   "code": "interrupted"
+   "code": "interrupted",
+   "quiet_for": 400
   },
   {
-   "name": "broken release: an image didn't install (drift read-back)",
+   "name": "good update: only informational checks differ (drift read-back; a real 0.3.846 -> 0.3.848 update on a stock Runtipi guest, try-wizard#412)",
    "status": {
     "mode": "ask",
     "channel": "latest",
@@ -186,10 +226,8 @@
    },
    "target": "0.3.765",
    "saw_installing": true,
-   "since_start": 900,
    "finished": true,
-   "problem": "Part of the update didn't install (the install read back as drift).",
-   "code": "drift"
+   "quiet_for": 900
   },
   {
    "name": "broken release: installer never ran, still the old release after the grace",
@@ -208,10 +246,10 @@
    },
    "target": "0.3.765",
    "saw_installing": false,
-   "since_start": 180,
    "finished": true,
    "problem": "WizardOS reports 0.3.763 instead of 0.3.765.",
-   "code": "version"
+   "code": "version",
+   "quiet_for": 180
   },
   {
    "name": "broken release: installer ended but the old release is still installed",
@@ -230,10 +268,10 @@
    },
    "target": "0.3.765",
    "saw_installing": true,
-   "since_start": 300,
    "finished": true,
    "problem": "WizardOS reports 0.3.763 instead of 0.3.765.",
-   "code": "version"
+   "code": "version",
+   "quiet_for": 300
   },
   {
    "name": "broken release: install failed before it read back (no installed release)",
@@ -252,10 +290,10 @@
    },
    "target": "0.3.765",
    "saw_installing": true,
-   "since_start": 300,
    "finished": true,
    "problem": "The installer said: install-failed",
-   "code": "installer"
+   "code": "installer",
+   "quiet_for": 300
   },
   {
    "name": "older App Manager: no receipt, target installed",
@@ -273,9 +311,53 @@
    },
    "target": "0.3.765",
    "saw_installing": true,
-   "since_start": 300,
    "finished": true,
-   "problem": null
+   "problem": null,
+   "quiet_for": 300
+  },
+  {
+   "name": "broken release: a core check failed (mismatch read-back, e.g. an image that isn't the release's)",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": null,
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": true,
+    "failure_reason": "mismatch",
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "quiet_for": 0,
+   "finished": true,
+   "problem": "The installer said: mismatch",
+   "code": "installer"
+  },
+  {
+   "name": "broken release: target reported installed but the read-back is not the release (unavailable)",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.765",
+    "latest": "0.3.765",
+    "update_available": false,
+    "installing": false,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "unavailable",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "quiet_for": 0,
+   "finished": true,
+   "problem": "Part of the update didn't install (the install read back as unavailable).",
+   "code": "drift"
   }
  ]
 }

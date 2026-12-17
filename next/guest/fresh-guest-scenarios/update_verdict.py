@@ -4,7 +4,8 @@
 Both are tested against the same update-status answers (next/mac/Tests/OSUpdateVerdict/cases.json:
 next/mac/Tests/test_os_update_verdict.py here, Tests/OSUpdateVerdict in Swift), so this reproduces what a Mac decides.
 
-    update_verdict.py finished <update-status.json> <target> <saw_installing 0|1> <seconds since start>   exit 0 = done
+    update_verdict.py finished <update-status.json> <target> <saw_installing 0|1> <quiet seconds>   exit 0 = done
+      (quiet seconds: since the last answer that said installing, or since the start before any did)
     update_verdict.py judge <update-status.json> <target> <window /wizard/health code>   UPDATE_NOW_OK / UPDATE_NOW_FAIL
 """
 from __future__ import annotations
@@ -12,7 +13,8 @@ from __future__ import annotations
 import json
 import sys
 
-START_GRACE = 180   # OSUpdateVerdict.startGrace: the detached installer's time to show itself running (try-wizard#412)
+START_GRACE = 180   # OSUpdateVerdict.startGrace: how long "not installing" must hold before it ends the wait (try-wizard#412)
+GOOD_RECEIPTS = ("pinned", "drift")   # OSUpdateVerdict.goodReceipts: drift = only informational checks differ
 
 
 def newer(a: str | None, b: str | None) -> bool:
@@ -28,10 +30,14 @@ def landed(st: dict, target: str | None) -> bool:
     return isinstance(inst, str) and (inst == target or newer(inst, target or ""))
 
 
-def finished(st: dict, target: str | None, saw_installing: bool, since_start: float) -> bool:
+def finished(st: dict, target: str | None, saw_installing: bool, quiet_for: float) -> bool:
     if st.get("installing") is True:
         return False
-    return saw_installing or landed(st, target) or since_start >= START_GRACE
+    if landed(st, target):
+        return True
+    if saw_installing and (st.get("failed") is True or st.get("interrupted") is True):
+        return True
+    return quiet_for >= START_GRACE
 
 
 def install_problem(st: dict, target: str | None, os_name: str = "WizardOS") -> str | None:
@@ -43,7 +49,7 @@ def install_problem(st: dict, target: str | None, os_name: str = "WizardOS") -> 
             return "The installer stopped before it finished."
         return f"{os_name} reports {inst or 'no installed release'} instead of {target or 'the new release'}."
     receipt = st.get("receipt")
-    if isinstance(receipt, str) and receipt != "pinned":
+    if isinstance(receipt, str) and receipt not in GOOD_RECEIPTS:
         return f"Part of the update didn't install (the install read back as {receipt})."
     return None
 

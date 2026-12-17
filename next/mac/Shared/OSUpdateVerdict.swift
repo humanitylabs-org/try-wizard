@@ -5,10 +5,13 @@ import Foundation
 /// same cases drive the fresh-guest update-now scenario's verdict (next/guest/fresh-guest-scenarios/update_verdict.py).
 /// Every reason here is written to host.log as `WizardOS update failed: <reason>` and listed in next/mac/UPDATE-CHECKS.md.
 enum WizardOSUpdateVerdict {
-    /// How long the installer has to show itself running after `wam updates --apply` said it started (try-wizard#412).
-    /// The installer runs detached: the full installer deletes install-status.json and gives its runner 10 s, and the
-    /// quick path marks itself running only after its plan, so the first answers can still say "not installing" with
-    /// the old release installed. Read as finished, that rolled back good updates ("reports 0.3.763 instead of 0.3.765").
+    /// How long "not installing" must hold, with the new release not installed and no failure reported, before it
+    /// counts as the end of the install (try-wizard#412). Counted from the start, then from the last answer that said
+    /// installing. The installer runs detached: the full installer deletes install-status.json and gives its runner
+    /// 10 s, and the quick path marks itself running only after its plan, so the first answers can still say "not
+    /// installing" with the old release installed. Mid-install, the installer's `needs_owner` moment (e.g. Tailscale
+    /// not signed in) also reads as "not installing". Read as finished, both rolled back good updates ("reports
+    /// 0.3.763 instead of 0.3.765").
     static let startGrace: TimeInterval = 3 * 60
     /// How long the window's /wizard/health has to answer 200 on the new release.
     static let windowWait: TimeInterval = 5 * 60
@@ -33,11 +36,20 @@ enum WizardOSUpdateVerdict {
     }
 
     /// Whether an answer ends the wait for the installer. `sawInstalling`: an earlier answer said `installing`.
-    /// Not installing counts only once the install was seen running, already landed, or `startGrace` has passed.
-    static func finished(_ st: [String: Any], target: String?, sawInstalling: Bool, sinceStart: TimeInterval) -> Bool {
+    /// `quietFor`: seconds since the last answer that said `installing` (since the start before any did).
+    /// Not installing ends it when the new release landed, when a seen install reports failed or interrupted (a failure
+    /// left from an earlier attempt doesn't count before the new run shows itself), or after `startGrace` of quiet.
+    static func finished(_ st: [String: Any], target: String?, sawInstalling: Bool, quietFor: TimeInterval) -> Bool {
         if st["installing"] as? Bool == true { return false }
-        return sawInstalling || landed(st, target: target) || sinceStart >= startGrace
+        if landed(st, target: target) { return true }
+        if sawInstalling, st["failed"] as? Bool == true || st["interrupted"] as? Bool == true { return true }
+        return quietFor >= startGrace
     }
+
+    /// Read-backs that are the release: "pinned" (exactly it) and "drift" (every core check passed; only informational
+    /// ones differ, e.g. a stock Runtipi store's source commit for an app whose image is the release's). The App Manager
+    /// counts both as installed (wam/updates.py installed()); "mismatch", "install-failed" and the rest are not.
+    static let goodReceipts: Set<String> = ["pinned", "drift"]
 
     /// Why a finished install is not the update (the Mac then puts the copy back), or nil when it is.
     static func installProblem(_ st: [String: Any], target: String?, osName: String = "WizardOS") -> String? {
@@ -47,9 +59,10 @@ enum WizardOSUpdateVerdict {
                 ?? (st["interrupted"] as? Bool == true ? "The installer stopped before it finished." : nil)
                 ?? "\(osName) reports \(installed ?? "no installed release") instead of \(target ?? "the new release")."
         }
-        // On a Mac the install must be exactly the release: a "drift" read-back (e.g. an image that couldn't be pulled,
-        // so the old one kept running) is a half-applied update, not a success. Older App Managers send no receipt.
-        if let receipt = st["receipt"] as? String, receipt != "pinned" {
+        // A core check that failed (an image or the App Manager not the release's) reads back as "mismatch" and is a
+        // half-applied update. "drift" is only informational checks (try-wizard#412: every 0.3.763 -> 0.3.765 style
+        // update read back drift on a stock Runtipi guest and was rolled back). Older App Managers send no receipt.
+        if let receipt = st["receipt"] as? String, !goodReceipts.contains(receipt) {
             return "Part of the update didn't install (the install read back as \(receipt))."
         }
         return nil

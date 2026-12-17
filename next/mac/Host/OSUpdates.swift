@@ -677,6 +677,7 @@ final class OSUpdates {
         var misses = 0
         var lastSeen = Date()
         var sawInstalling = false
+        var lastInstalling = started
         func poll() {
             if Date().timeIntervalSince(started) > Self.installLimit {
                 restore("The update was still running after \(Int(Self.installLimit / 60)) minutes."); return
@@ -694,12 +695,13 @@ final class OSUpdates {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: poll); return
                 }
                 misses = 0; lastSeen = Date()
-                if st["installing"] as? Bool == true { sawInstalling = true }
-                // The installer starts detached: right after the start the answer can still say "not installing" with
-                // the old release (try-wizard#412). That is not the end of the install until startGrace has passed.
+                if st["installing"] as? Bool == true { sawInstalling = true; lastInstalling = Date() }
+                // The installer starts detached, and pauses as needs_owner mid-install: either way an answer can say
+                // "not installing" with the old release (try-wizard#412). That is the end only once the release
+                // landed, a seen run failed, or startGrace passed with no install running.
                 guard WizardOSUpdateVerdict.finished(st, target: Self.journal()["target"] as? String,
                                                      sawInstalling: sawInstalling,
-                                                     sinceStart: Date().timeIntervalSince(started)) else {
+                                                     quietFor: Date().timeIntervalSince(lastInstalling)) else {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: poll); return
                 }
                 self.verify(st)
@@ -721,6 +723,9 @@ final class OSUpdates {
         }
         if let why = WizardOSUpdateVerdict.installProblem(st, target: target, osName: WizardOSName.text) {
             restore(why); return
+        }
+        if st["receipt"] as? String == "drift" {
+            log("WizardOS update: read back as drift (only informational checks differ, e.g. a store source commit)")
         }
         // The window must answer on the new release, not only the installer's read-back.
         let deadline = Date().addingTimeInterval(WizardOSUpdateVerdict.windowWait)

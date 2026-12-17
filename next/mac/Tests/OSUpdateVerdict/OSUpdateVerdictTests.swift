@@ -23,7 +23,7 @@ final class OSUpdateVerdictTests: XCTestCase {
             let st = try XCTUnwrap(c["status"] as? [String: Any], name)
             let target = c["target"] as? String
             let finished = WizardOSUpdateVerdict.finished(st, target: target, sawInstalling: c["saw_installing"] as? Bool ?? false,
-                                                          sinceStart: c["since_start"] as? Double ?? 0)
+                                                          quietFor: c["quiet_for"] as? Double ?? 0)
             XCTAssertEqual(finished, c["finished"] as? Bool, name)
             guard finished else { continue }
             let problem = WizardOSUpdateVerdict.installProblem(st, target: target)
@@ -38,13 +38,26 @@ final class OSUpdateVerdictTests: XCTestCase {
     func testRightAfterStartIsNotTheEndButABrokenStartStillRollsBack() {
         // try-wizard#412: the answer right after `update-now` still shows the old release and no install running.
         let old: [String: Any] = ["installed": "0.3.763", "installing": false, "failed": false, "receipt": "pinned"]
-        XCTAssertFalse(WizardOSUpdateVerdict.finished(old, target: "0.3.765", sawInstalling: false, sinceStart: 1))
-        XCTAssertFalse(WizardOSUpdateVerdict.finished(old, target: "0.3.765", sawInstalling: false, sinceStart: 179))
+        XCTAssertFalse(WizardOSUpdateVerdict.finished(old, target: "0.3.765", sawInstalling: false, quietFor: 1))
+        XCTAssertFalse(WizardOSUpdateVerdict.finished(old, target: "0.3.765", sawInstalling: false, quietFor: 179))
         // An installer that never shows up is judged after the grace, and rolls back with its reason.
-        XCTAssertTrue(WizardOSUpdateVerdict.finished(old, target: "0.3.765", sawInstalling: false, sinceStart: 180))
+        XCTAssertTrue(WizardOSUpdateVerdict.finished(old, target: "0.3.765", sawInstalling: false, quietFor: 180))
         XCTAssertEqual(WizardOSUpdateVerdict.installProblem(old, target: "0.3.765"), "WizardOS reports 0.3.763 instead of 0.3.765.")
-        // Once it was seen running, its end is judged at once.
-        XCTAssertTrue(WizardOSUpdateVerdict.finished(old, target: "0.3.765", sawInstalling: true, sinceStart: 30))
+        // Mid-install needs_owner reads the same: not the end until the grace of quiet; a seen run's failure is.
+        XCTAssertFalse(WizardOSUpdateVerdict.finished(old, target: "0.3.765", sawInstalling: true, quietFor: 30))
+        var failed = old; failed["failed"] = true
+        XCTAssertTrue(WizardOSUpdateVerdict.finished(failed, target: "0.3.765", sawInstalling: true, quietFor: 30))
+        XCTAssertFalse(WizardOSUpdateVerdict.finished(failed, target: "0.3.765", sawInstalling: false, quietFor: 30))
+    }
+
+    func testDriftIsAGoodUpdateButMismatchIsNot() {
+        // try-wizard#412: a good update on a stock Runtipi guest reads back as drift (only informational checks).
+        let good: [String: Any] = ["installed": "0.3.848", "installing": false, "failed": false, "receipt": "drift"]
+        XCTAssertNil(WizardOSUpdateVerdict.installProblem(good, target: "0.3.848"))
+        for receipt in ["mismatch", "install-failed", "unpinned", "unavailable"] {
+            var bad = good; bad["receipt"] = receipt
+            XCTAssertNotNil(WizardOSUpdateVerdict.installProblem(bad, target: "0.3.848"), receipt)
+        }
     }
 
     func testWindowReasonAndNewer() {
