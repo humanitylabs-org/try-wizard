@@ -461,7 +461,9 @@ jobs:
           [[ -f "$zip" && -f "$dmg" ]] || { echo "::error::staged zip or DMG missing"; ls -R stage; exit 1; }
           app=$(rezip "$zip" | tail -1)
           # DMG: the same contents as the build's DMG (build.sh), with the notarized app swapped in everywhere it sits:
-          # the hidden .WizardOS.app and the app inside the Install WizardOS package (try-wizard#250).
+          # the hidden .WizardOS.app and the app inside the Install WizardOS package (try-wizard#250). ditto copies the
+          # Finder window layout too (.DS_Store and .background, next/mac/tools/dmg-window.sh), and the volume keeps
+          # the name WizardOS, so the rebuilt DMG opens with the same designed window.
           osha=$(shasum -a 256 "$dmg" | cut -d' ' -f1); obytes=$(stat -f %z "$dmg")
           src=$(mktemp -d); mnt=$(mktemp -d)
           hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$dmg" >/dev/null
