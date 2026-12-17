@@ -1,4 +1,7 @@
 import XCTest
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 @testable import WizardEarlySetup
 
 /// try-wizard#341: Name your Wizard and Connect brain answered while WizardOS still installs, handed over when ready.
@@ -142,6 +145,47 @@ final class EarlySetupTests: XCTestCase {
         XCTAssertNil(s.brain)
     }
 
+    /// try-wizard#428: the Tailscale card's "I've done this" on the early page reaches WizardOS's setup, last.
+    func testTailscaleReadyIsAnsweredHereAndHandedOverLast() {
+        let s = make()
+        XCTAssertEqual(call(s, "GET", "/api/state").1["tailscaleReady"] as? Bool, false)
+        let r = call(s, "POST", "/api/tailscale-ready", [:])
+        XCTAssertEqual(r.0, 200)
+        XCTAssertEqual(r.1["tailscaleReady"] as? Bool, true)
+        XCTAssertEqual(r.1["preboot"] as? Bool, true)
+        XCTAssertEqual(call(s, "POST", "/api/tailscale-ready", [:]).0, 200, "tapping again is fine")
+        XCTAssertEqual(call(s, "GET", "/api/state").1["tailscaleReady"] as? Bool, true)
+
+        _ = call(s, "POST", "/api/name", ["name": "Merlin"])
+        _ = call(s, "POST", "/api/brain", ["kind": "apikey", "provider": "openrouter", "key": "sk-or-" + String(repeating: "x", count: 20)])
+        let supported: [String: Any] = ["brain": NSNull(), "done": false, "tailscaleReady": false]
+        let steps = s.applySteps(guestState: supported)
+        XCTAssertEqual(steps.map(\.path), ["/api/name", "/api/brain", "/api/tailscale-ready"], "after the brain, never before it")
+        XCTAssertEqual(steps.last?.isBrain, false)
+        XCTAssertEqual(steps.last?.contentType, "application/json")
+        XCTAssertEqual(String(decoding: steps.last!.body, as: UTF8.self), "{}")
+        // An older WizardOS setup (no `tailscaleReady` in its state, or no state) would answer 404: left out.
+        XCTAssertEqual(s.applySteps(guestState: ["brain": NSNull(), "done": false]).map(\.path), ["/api/name", "/api/brain"])
+        XCTAssertEqual(s.applySteps(guestState: ["brain": NSNull(), "tailscaleReady": NSNull()]).map(\.path), ["/api/name", "/api/brain"])
+        XCTAssertEqual(s.applySteps(guestState: nil).map(\.path), ["/api/name", "/api/brain"])
+        // A setup that already has a brain or is finished still gets nothing.
+        XCTAssertEqual(s.applySteps(guestState: ["brain": ["kind": "claude"], "tailscaleReady": false]), [])
+        XCTAssertEqual(s.applySteps(guestState: ["done": true, "brain": NSNull(), "tailscaleReady": false]), [])
+    }
+
+    func testTailscaleNotTappedIsNotHandedOver() {
+        let s = make()
+        _ = call(s, "POST", "/api/name", ["name": "Ada"])
+        _ = call(s, "POST", "/api/brain/private", ["key": String(repeating: "t", count: 30)])
+        XCTAssertEqual(s.applySteps(guestState: ["brain": NSNull(), "done": false, "tailscaleReady": false]).map(\.path),
+                       ["/api/name", "/api/brain/private"])
+        // Also with only a deferred ChatGPT (no brain step), the answer would still come last.
+        XCTAssertEqual(call(s, "POST", "/api/tailscale-ready", [:]).0, 200)
+        XCTAssertEqual(call(s, "POST", "/api/brain/chatgpt/later").0, 200)
+        XCTAssertEqual(s.applySteps(guestState: ["brain": NSNull(), "tailscaleReady": false]).map(\.path),
+                       ["/api/name", "/api/tailscale-ready"])
+    }
+
     func testClaudeAndTinfoilAndChatGPTHandOver() {
         let s = make()
         _ = call(s, "POST", "/api/name", ["name": "Ada"])
@@ -160,7 +204,7 @@ final class EarlySetupTests: XCTestCase {
 
         XCTAssertEqual(call(s, "POST", "/api/brain/chatgpt/later").0, 200)
         steps = s.applySteps(guestState: [:])
-        XCTAssertEqual(steps.map(\.path), ["/api/name"], "ChatGPT signs in inside WizardOS")
+        XCTAssertEqual(steps.map(\.path), ["/api/name"], "an older page's deferred ChatGPT signs in inside WizardOS")
         XCTAssertEqual(s.landing(URL(string: "http://127.0.0.1:48030/")!).query, "brain=chatgpt")
     }
 
@@ -176,6 +220,267 @@ final class EarlySetupTests: XCTestCase {
         XCTAssertEqual(told, 1)
         _ = call(s, "POST", "/api/brain/chatgpt/later", [:])
         XCTAssertEqual(told, 2)
+    }
+
+    // MARK: ChatGPT: Hermes's device login, run on the Mac during the install (James, 15 Dec 2026)
+
+    var openai: [(URL, Data, String)] = []
+    var openaiAnswers: [(Int, Data?)] = []
+    var later: [(TimeInterval, () -> Void)] = []
+    var clock = Date(timeIntervalSince1970: 1_000_000)
+
+    func makeCodex() -> WizardEarlySetup {
+        WizardEarlySetup(pageRoot: page, open: { [unowned self] in self.opened.append($0); return true },
+                         sha256: { _ in Data(repeating: 7, count: 32) },
+                         post: { _, _, done in done(0, nil) },
+                         openaiPost: { [unowned self] url, body, type, done in
+                             self.openai.append((url, body, type))
+                             let a = self.openaiAnswers.isEmpty ? (0, nil) : self.openaiAnswers.removeFirst()
+                             done(a.0, a.1)
+                         },
+                         after: { [unowned self] s, b in self.later.append((s, b)) },
+                         now: { [unowned self] in self.clock })
+    }
+    func tick() -> TimeInterval? {
+        guard !later.isEmpty else { return nil }
+        let (s, b) = later.removeFirst(); clock += s; b(); return s
+    }
+    static func j(_ v: Any) -> Data { try! JSONSerialization.data(withJSONObject: v) }
+    func poll(_ s: WizardEarlySetup, _ attempt: String) -> [String: Any] { call(s, "GET", "/api/brain/chatgpt?attempt=\(attempt)").1 }
+
+    func testChatGPTSignsInOnTheMacWithHermessDeviceLogin() {
+        let s = makeCodex()
+        var told = 0
+        s.onAnswered = { told += 1 }
+        _ = call(s, "POST", "/api/name", ["name": "Ada"])
+        XCTAssertEqual(call(s, "GET", "/api/state").1["chatgptEarly"] as? Bool, true, "the page signs in here, not later")
+        let attempt = String(repeating: "d", count: 32)
+        XCTAssertEqual(call(s, "POST", "/api/brain/chatgpt/start", ["attempt": "x"]).0, 400)
+        openaiAnswers = [(429, nil),
+                         (200, Self.j(["device_auth_id": "dev_123", "user_code": "ABCD-1234", "interval": "5"])),
+                         (403, nil), (0, nil),
+                         (200, Self.j(["authorization_code": "code_1", "code_verifier": "ver/+1", "code_challenge": "x"])),
+                         (200, Self.j(["access_token": "eyJaccess", "refresh_token": "rt_refresh", "id_token": "eyJid"]))]
+        let start = call(s, "POST", "/api/brain/chatgpt/start", ["attempt": attempt, "open": false])
+        XCTAssertEqual(start.0, 200); XCTAssertEqual(start.1["status"] as? String, "starting")
+        // 1. A user code from Hermes's client, retried after a 429 (2 s, like Hermes).
+        XCTAssertEqual(openai.count, 1)
+        XCTAssertEqual(openai[0].0.absoluteString, "https://auth.openai.com/api/accounts/deviceauth/usercode")
+        XCTAssertEqual(openai[0].2, "application/json")
+        XCTAssertEqual(try! JSONSerialization.jsonObject(with: openai[0].1) as! [String: String], ["client_id": "app_EMoamEEZ73f0CkXaXp7hrann"])
+        XCTAssertEqual(poll(s, attempt)["status"] as? String, "starting")
+        XCTAssertEqual(tick(), 2)
+        var view = poll(s, attempt)
+        XCTAssertEqual(view["status"] as? String, "waiting")
+        XCTAssertEqual(view["userCode"] as? String, "ABCD-1234")
+        XCTAssertEqual(view["url"] as? String, "https://auth.openai.com/codex/device")
+        XCTAssertTrue(opened.isEmpty, "open: false — the page opens the app's sign-in window with the code")
+        XCTAssertEqual(call(s, "POST", "/api/brain/chatgpt/start", ["attempt": String(repeating: "e", count: 32)]).0, 409)
+        // 3. Polled every interval: 403 = not yet, a dropped connection is retried.
+        XCTAssertEqual(tick(), 5); XCTAssertEqual(tick(), 5)
+        XCTAssertEqual(openai[2].0.absoluteString, "https://auth.openai.com/api/accounts/deviceauth/token")
+        XCTAssertEqual(try! JSONSerialization.jsonObject(with: openai[2].1) as! [String: String], ["device_auth_id": "dev_123", "user_code": "ABCD-1234"])
+        XCTAssertNil(s.brain)
+        // 4. Signed in: the code and verifier are swapped for tokens at OpenAI's token endpoint (a form, like Hermes).
+        XCTAssertEqual(tick(), 5)
+        XCTAssertEqual(openai.count, 6)
+        XCTAssertEqual(openai[5].0.absoluteString, "https://auth.openai.com/oauth/token")
+        XCTAssertEqual(openai[5].2, "application/x-www-form-urlencoded")
+        XCTAssertEqual(String(decoding: openai[5].1, as: UTF8.self),
+                       "grant_type=authorization_code&code=code_1&redirect_uri=https%3A%2F%2Fauth.openai.com%2Fdeviceauth%2Fcallback"
+                       + "&client_id=app_EMoamEEZ73f0CkXaXp7hrann&code_verifier=ver%2F%2B1")
+        XCTAssertEqual(s.brain, .chatgptSignedIn(access: "eyJaccess", refresh: "rt_refresh"))
+        XCTAssertFalse(s.answered, "the Mac waits until the page has seen the sign-in")
+        XCTAssertEqual(told, 0)
+        view = poll(s, attempt)
+        XCTAssertEqual(view["status"] as? String, "signed-in")
+        XCTAssertEqual((view["brain"] as? [String: Any])?["kind"] as? String, "chatgpt")
+        XCTAssertFalse(String(decoding: call(s, "GET", "/api/brain/chatgpt?attempt=\(attempt)").2, as: UTF8.self).contains("eyJ"),
+                       "no token goes back to the page")
+        while tick() != nil {}
+        XCTAssertTrue(s.answered); XCTAssertEqual(told, 1, "told once")
+        // The hand-over: the tokens go to WizardOS's setup, which saves them through hermes_brain.py `codextoken`.
+        let steps = s.applySteps(guestState: [:])
+        XCTAssertEqual(steps.map(\.path), ["/api/name", "/api/brain/chatgpt/token"])
+        XCTAssertTrue(steps[1].isBrain)
+        XCTAssertEqual(try! JSONSerialization.jsonObject(with: steps[1].body) as! [String: String],
+                       ["access_token": "eyJaccess", "refresh_token": "rt_refresh"])
+        let setup = URL(string: "http://127.0.0.1:48030/")!
+        XCTAssertEqual(s.landing(setup), setup, "signed in already: setup goes straight on to waking the Wizard")
+        XCTAssertEqual(s.landing(setup, refused: "no").query, "brain=chatgpt&setup_error=no")
+        s.forgetSecrets()
+        XCTAssertNil(s.brain)
+    }
+
+    func testAChatGPTSignInThatFailsOrIsCancelledSaysSo() {
+        let s = makeCodex()
+        let attempt = String(repeating: "f", count: 32)
+        XCTAssertEqual(call(s, "GET", "/api/brain/chatgpt?attempt=\(attempt)").0, 409)
+        openaiAnswers = [(0, nil)]
+        _ = call(s, "POST", "/api/brain/chatgpt/start", ["attempt": attempt])
+        var view = poll(s, attempt)
+        XCTAssertEqual(view["status"] as? String, "error")
+        XCTAssertTrue((view["error"] as? String ?? "").contains("couldn't be reached"))
+        // A new attempt after an error starts fresh; open: true opens the device page in the browser.
+        let again = String(repeating: "0", count: 32)
+        openaiAnswers = [(200, Self.j(["device_auth_id": "d", "user_code": "WXYZ-0000", "interval": 1])), (500, nil)]
+        _ = call(s, "POST", "/api/brain/chatgpt/start", ["attempt": again])
+        XCTAssertEqual(opened.map(\.absoluteString), ["https://auth.openai.com/codex/device"])
+        XCTAssertEqual(later.first?.0, 3, "Hermes polls at least every 3 s")
+        XCTAssertEqual(call(s, "POST", "/api/brain/chatgpt/open", ["attempt": again]).0, 200)
+        _ = tick()
+        view = poll(s, again)
+        XCTAssertEqual(view["status"] as? String, "error")
+        XCTAssertNil(s.brain)
+        // Cancel: the attempt is gone and a late answer changes nothing.
+        let third = String(repeating: "1", count: 32)
+        openaiAnswers = [(200, Self.j(["device_auth_id": "d", "user_code": "Q", "interval": "5"]))]
+        _ = call(s, "POST", "/api/brain/chatgpt/start", ["attempt": third])
+        XCTAssertEqual(call(s, "POST", "/api/brain/chatgpt/cancel", ["attempt": third]).0, 200)
+        XCTAssertEqual(call(s, "GET", "/api/brain/chatgpt?attempt=\(third)").0, 409)
+        openaiAnswers = [(200, Self.j(["authorization_code": "c", "code_verifier": "v"]))]
+        while tick() != nil {}
+        XCTAssertNil(s.brain)
+        // Choosing another brain drops a running sign-in.
+        let fourth = String(repeating: "2", count: 32)
+        openaiAnswers = [(200, Self.j(["device_auth_id": "d", "user_code": "Q", "interval": "5"]))]
+        _ = call(s, "POST", "/api/brain/chatgpt/start", ["attempt": fourth])
+        _ = call(s, "POST", "/api/brain/private", ["key": String(repeating: "t", count: 30)])
+        XCTAssertEqual(call(s, "GET", "/api/brain/chatgpt?attempt=\(fourth)").0, 409)
+    }
+
+    // MARK: ChatGPT in the browser (Miguel, 17 Dec 2026): OpenAI's login page, approve, done; the callback lands on the Mac
+
+    var listening: [UInt16] = []
+    var stops = 0
+    var deliver: ((String) -> Void)?
+    var portTaken = false
+    func makeBrowser() -> WizardEarlySetup {
+        var n: UInt8 = 0
+        return WizardEarlySetup(pageRoot: page, open: { [unowned self] in self.opened.append($0); return true },
+                                sha256: { Data(repeating: 7, count: 32) + $0.prefix(0) },
+                                random: { count in n &+= 1; return Data(repeating: n, count: count) },
+                                post: { _, _, done in done(0, nil) },
+                                openaiPost: { [unowned self] url, body, type, done in
+                                    self.openai.append((url, body, type))
+                                    let a = self.openaiAnswers.isEmpty ? (0, nil) : self.openaiAnswers.removeFirst()
+                                    done(a.0, a.1)
+                                },
+                                after: { [unowned self] s, b in self.later.append((s, b)) },
+                                now: { [unowned self] in self.clock },
+                                callback: { [unowned self] port, got in
+                                    if self.portTaken { return nil }
+                                    self.listening.append(port); self.deliver = got
+                                    return { [unowned self] in self.stops += 1 }
+                                })
+    }
+
+    func testChatGPTSignsInInTheBrowserWithACallbackOnTheMac() {
+        let s = makeBrowser()
+        var told = 0
+        s.onAnswered = { told += 1 }
+        _ = call(s, "POST", "/api/name", ["name": "Ada"])
+        XCTAssertEqual(call(s, "GET", "/api/state").1["chatgptBrowser"] as? Bool, true, "the page may ask for the browser sign-in")
+        let attempt = String(repeating: "a", count: 32)
+        let start = call(s, "POST", "/api/brain/chatgpt/start", ["attempt": attempt, "flow": "browser"])
+        XCTAssertEqual(start.1["status"] as? String, "waiting"); XCTAssertEqual(start.1["flow"] as? String, "browser")
+        XCTAssertEqual(listening, [1455], "OpenAI only redirects this client to localhost:1455")
+        XCTAssertTrue(openai.isEmpty, "no device code")
+        // OpenAI's authorize page opened in the browser, exactly the link Hermes builds (S256 of the verifier, state).
+        XCTAssertEqual(opened.count, 1)
+        let link = opened[0]
+        let verifier = WizardEarlySetup.base64url(Data(repeating: 1, count: 32)), state = WizardEarlySetup.base64url(Data(repeating: 2, count: 32))
+        XCTAssertEqual(link.absoluteString, "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann"
+                       + "&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid%20profile%20email%20offline_access"
+                       + "&code_challenge=\(WizardEarlySetup.base64url(Data(repeating: 7, count: 32)))&code_challenge_method=S256"
+                       + "&id_token_add_organizations=true&state=\(state)")
+        var view = poll(s, attempt)
+        XCTAssertEqual(view["status"] as? String, "waiting"); XCTAssertEqual(view["flow"] as? String, "browser")
+        XCTAssertEqual(view["url"] as? String, link.absoluteString); XCTAssertNil(view["userCode"])
+        XCTAssertEqual(call(s, "POST", "/api/brain/chatgpt/open", ["attempt": attempt]).0, 200)
+        XCTAssertEqual(opened.last, link, "Open again reopens OpenAI's page")
+        // A callback for another sign-in (wrong state) is ignored; this one's code is swapped like Hermes swaps it.
+        deliver?("/auth/callback?code=nope&state=other")
+        XCTAssertTrue(openai.isEmpty)
+        openaiAnswers = [(200, Self.j(["access_token": "eyJaccess", "refresh_token": "rt_refresh", "id_token": "eyJid"]))]
+        deliver?("/auth/callback?code=ac_123-x&scope=openid&state=\(state)")
+        XCTAssertEqual(openai.count, 1)
+        XCTAssertEqual(openai[0].0.absoluteString, "https://auth.openai.com/oauth/token")
+        XCTAssertEqual(openai[0].2, "application/x-www-form-urlencoded")
+        XCTAssertEqual(String(decoding: openai[0].1, as: UTF8.self),
+                       "grant_type=authorization_code&code=ac_123-x&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback"
+                       + "&client_id=app_EMoamEEZ73f0CkXaXp7hrann&code_verifier=\(verifier)")
+        XCTAssertEqual(stops, 1, "the listener closes once the code is in")
+        XCTAssertEqual(s.brain, .chatgptSignedIn(access: "eyJaccess", refresh: "rt_refresh"))
+        view = poll(s, attempt)
+        XCTAssertEqual(view["status"] as? String, "signed-in")
+        XCTAssertFalse(String(decoding: call(s, "GET", "/api/brain/chatgpt?attempt=\(attempt)").2, as: UTF8.self).contains("eyJ"))
+        while tick() != nil {}
+        XCTAssertEqual(told, 1)
+        // The same hand-over as the device login: WizardOS's setup saves the tokens through hermes_brain.py codextoken.
+        XCTAssertEqual(s.applySteps(guestState: [:]).map(\.path), ["/api/name", "/api/brain/chatgpt/token"])
+    }
+
+    func testABrowserSignInThatIsDeniedCancelledOrBlockedSaysSoOrFallsBack() {
+        let s = makeBrowser()
+        let attempt = String(repeating: "b", count: 32)
+        _ = call(s, "POST", "/api/brain/chatgpt/start", ["attempt": attempt, "flow": "browser", "open": false])
+        XCTAssertTrue(opened.isEmpty, "open: false leaves opening to the page")
+        let state = WizardEarlySetup.base64url(Data(repeating: 2, count: 32))
+        deliver?("/auth/callback?error=access_denied&state=\(state)")
+        XCTAssertEqual(poll(s, attempt)["status"] as? String, "error")
+        XCTAssertTrue((poll(s, attempt)["error"] as? String ?? "").contains("cancelled"))
+        XCTAssertEqual(stops, 1)
+        // Cancel closes the listener.
+        let again = String(repeating: "c", count: 32)
+        _ = call(s, "POST", "/api/brain/chatgpt/start", ["attempt": again, "flow": "browser"])
+        XCTAssertEqual(call(s, "POST", "/api/brain/chatgpt/cancel", ["attempt": again]).0, 200)
+        XCTAssertEqual(stops, 2)
+        // Timed out after 15 minutes like the device login.
+        let third = String(repeating: "e", count: 32)
+        _ = call(s, "POST", "/api/brain/chatgpt/start", ["attempt": third, "flow": "browser"])
+        while tick() != nil {}
+        XCTAssertEqual(poll(s, third)["status"] as? String, "error")
+        XCTAssertEqual(stops, 3)
+        // Port 1455 taken (a Codex CLI sign-in running): the device login, as Hermes falls back.
+        portTaken = true
+        let fourth = String(repeating: "f", count: 32)
+        openaiAnswers = [(200, Self.j(["device_auth_id": "d", "user_code": "WXYZ-0000", "interval": "5"]))]
+        let start = call(s, "POST", "/api/brain/chatgpt/start", ["attempt": fourth, "flow": "browser", "open": false])
+        XCTAssertEqual(start.1["status"] as? String, "starting")
+        XCTAssertEqual(openai.last?.0.absoluteString, "https://auth.openai.com/api/accounts/deviceauth/usercode")
+        XCTAssertEqual(poll(s, fourth)["userCode"] as? String, "WXYZ-0000")
+    }
+
+    func testTheCallbackListenerAnswersOnLoopback() throws {
+        // The real listener, on a free port: the callback target reaches `got` and the browser gets a page.
+        var got: [String] = []
+        let port: UInt16 = 41455
+        guard let stop = WizardEarlySetup.loopbackCallback(port: port, got: { got.append($0) }) else { throw XCTSkip("port busy") }
+        defer { stop() }
+        XCTAssertNil(WizardEarlySetup.loopbackCallback(port: port, got: { _ in }), "a second listener on the same port is refused")
+        let done = expectation(description: "callback page")
+        var status = 0, body = ""
+        URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(port)/auth/callback?code=abc&state=xyz")!) { d, r, _ in
+            status = (r as? HTTPURLResponse)?.statusCode ?? 0; body = String(decoding: d ?? Data(), as: UTF8.self); done.fulfill()
+        }.resume()
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(status, 200); XCTAssertTrue(body.contains("Signed in to ChatGPT"))
+        let deadline = Date().addingTimeInterval(3)
+        while got.isEmpty && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        XCTAssertEqual(got, ["/auth/callback?code=abc&state=xyz"])
+    }
+
+    func testAChatGPTSignInTimesOutAfterFifteenMinutes() {
+        let s = makeCodex()
+        let attempt = String(repeating: "3", count: 32)
+        openaiAnswers = [(200, Self.j(["device_auth_id": "d", "user_code": "Q", "interval": "5"]))]
+        _ = call(s, "POST", "/api/brain/chatgpt/start", ["attempt": attempt])
+        clock += 15 * 60 + 1
+        openaiAnswers = []
+        _ = tick()
+        XCTAssertEqual(poll(s, attempt)["status"] as? String, "error")
+        XCTAssertEqual(openai.count, 1, "no poll after the deadline")
     }
 
     // MARK: WizardOS's setup page, fetched at the release's pin (never built into the app)
@@ -234,6 +539,40 @@ final class EarlySetupTests: XCTestCase {
         // The page it gives is what the early window serves.
         page = got
         XCTAssertEqual(String(decoding: call(make(), "GET", "/").2, as: UTF8.self), "<h1>Name your Wizard</h1>")
+    }
+
+    /// Miguel's tester Mac, 16 Dec 2026: disk 0.3.844 from os-beta, stable 0.3.815. The page must be 0.3.844's (it has
+    /// ChatGPT's early sign-in), not stable's, and the shown release must be the disk's so first setup doesn't go back.
+    func testThePageFollowsTheDisksReleaseNotStable() {
+        let cache = cacheDir()
+        let feed = URL(string: "https://downloads.aiwizards.com/os-beta/latest.json")!
+        let diskPin = "5d742112bbf4582a33d3f43a6f9f15d522b2371c", stablePin = "b4917d508dca228eddd300db7f65fdbda6461467"
+        var asked: [String] = []
+        let get: (URL, @escaping (Data?) -> Void) -> Void = { url, done in
+            asked.append(url.absoluteString)
+            if url == feed { done(try! JSONSerialization.data(withJSONObject: ["version": "0.6.36", "wizardosRelease": "0.3.844"])) }
+            else if url.lastPathComponent == "stable" { done(Data("0.3.815".utf8)) }
+            else if url.lastPathComponent == "0.3.844.json" { done(Self.manifest(commit: diskPin)) }
+            else if url.lastPathComponent == "0.3.815.json" { done(Self.manifest(commit: stablePin)) }
+            else { done(Data("archive".utf8)) }
+        }
+        let untar: (URL, URL) -> Bool = { _, into in
+            try? FileManager.default.createDirectory(at: into.appendingPathComponent("static"), withIntermediateDirectories: true)
+            return (try? Data("page".utf8).write(to: into.appendingPathComponent("static/index.html"))) != nil
+        }
+        var got: URL?
+        WizardSetupPageSource.fetch(cache: cache, feed: feed, get: get, untar: untar) { got = $0 }
+        XCTAssertEqual(got?.path, cache.appendingPathComponent("\(diskPin)/static").path, "the disk's release pins the page")
+        XCTAssertFalse(asked.contains { $0.hasSuffix("/stable") || $0.hasSuffix("0.3.815.json") }, "stable is never read")
+        XCTAssertEqual(WizardSetupPageSource.shownRelease(cache), "0.3.844")
+        // A feed without wizardosRelease (or unreachable) falls back to stable, as before.
+        asked = []; got = nil
+        let old: (URL, @escaping (Data?) -> Void) -> Void = { url, done in
+            if url == feed { done(Data("{\"version\":\"0.6.1\"}".utf8)) } else { get(url, done) }
+        }
+        WizardSetupPageSource.fetch(cache: cacheDir(), feed: feed, get: old, untar: untar) { got = $0 }
+        XCTAssertTrue(got?.path.contains(stablePin) == true)
+        XCTAssertNil(WizardSetupPageSource.diskRelease(Data("{\"wizardosRelease\":\"../x\"}".utf8)))
     }
 
     func testOfflineOrABadArchiveKeepsTheBar() {

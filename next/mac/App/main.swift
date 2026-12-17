@@ -34,7 +34,18 @@ enum Store {
     static var osFeedURL: URL {
         // Public download feed on Cloudflare R2 (downloads.aiwizards.com); parts are cached at Cloudflare's edge.
         // QA and testers can point a build elsewhere with `defaults write org.humanitylabs.wizard.mvp osFeedURL <url>`.
-        URL(string: d.string(forKey: "osFeedURL") ?? Store.downloadsBase + "os/latest.json")!
+        // A fresh install is seeded with the tester feed (Shared/InstallChannel.swift, the one switch), like mac.sh.
+        URL(string: WizardInstallChannel.feed(override: d.string(forKey: WizardInstallChannel.feedKey)))!
+    }
+    /// A fresh install (DMG or curl) follows the same disk feed and WizardOS channel as `curl … | bash`: writes
+    /// osFeedURL + testersChannel unless either is already set (mac.sh, `stable`, QA) or a Wizard already exists here.
+    static func seedInstallChannel() {
+        let fresh = !WizardShared.osInstalled && backends.isEmpty
+        let seed = WizardInstallChannel.seed(fresh: fresh, hasFeed: d.object(forKey: WizardInstallChannel.feedKey) != nil,
+                                             hasTesters: d.object(forKey: WizardInstallChannel.testersKey) != nil)
+        guard !seed.isEmpty else { return }
+        for (k, v) in seed { d.set(v, forKey: k) }
+        NSLog("Wizard: fresh install; using \(WizardInstallChannel.testersFeed) and the For testers channel")
     }
     static let downloadsBase = "https://downloads.aiwizards.com/"
     static var downloadsPage: URL { URL(string: downloadsBase + "index.html")!
@@ -1814,7 +1825,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     /// While the owner is still answering on the page the app carries, the hand-over waits for the brain, so setup
     /// never asks again and a Claude sign-in in progress is not lost (try-wizard#341).
     func openSetupAfterInstall() {
-        if let early = earlySetup, showingEarlySetup, early.brain == nil {
+        if let early = earlySetup, showingEarlySetup, !early.answered {
             NSLog("Wizard: WizardOS is ready; waiting for the owner to finish Name and Connect brain")
             early.applying = "\(WizardOSName.text) is ready"
             pushEarlyInstall()
@@ -2523,6 +2534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let statusActions = WizardStatusActions()
     var backup: WizardBackupController?
     var resetMenuItem: NSMenuItem?
+    var uninstallMenuItem: NSMenuItem?
     var bindingsTimer: Timer?
     var quitDeadline: TimeInterval = 0
     var quitTimer: Timer?
@@ -2541,6 +2553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if WizardBundleRelaunch.renameAndRelaunchIfNeeded() { return }
         if WizardBundleRelaunch.installAndRelaunchIfNeeded() { return }   // try-wizard#250: install into ~/Applications
         WizardHangRecorder.start()   // try-wizard#241: a stalled launch names its step in logs/app-hang.log
+        Store.seedInstallChannel()   // a DMG install gets the same tester feed + channel as the curl (InstallChannel.swift)
         NSApp.appearance = NSAppearance(named: .darkAqua)
         UserDefaults.standard.removeObject(forKey: "PWAIcon")   // try-wizard#86: the PWA icon is the bundle icon now; the old switch is gone
         UserDefaults.standard.removeObject(forKey: "PrivateFirstSetup")   // try-wizard#134: the old private-first switch is gone
@@ -2676,36 +2689,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @MainActor func runReset(trash: Bool) {
-        if let why = resetRefusal() { WizardReset.tell("\(WizardOSName.text) can't be reset right now", why, window: controller.window); return }
+    @MainActor func runReset(trash: Bool, uninstall: Bool = false) {
+        let name = WizardOSName.text
+        let verb = uninstall ? "uninstalled" : "reset"
+        if let why = resetRefusal() { WizardReset.tell("\(name) can't be \(verb) right now", why, window: controller.window); return }
         WizardReset.active = true
-        controller.showOverlay("Resetting \(WizardOSName.text)", "Stopping \(WizardOSName.text) on this Mac…", spinning: true)
+        let title = uninstall ? "Uninstalling \(name)" : "Resetting \(name)"
+        controller.showOverlay(title, "Stopping \(name) on this Mac…", spinning: true)
         stopHostForReset { [weak self] refusal in
             guard let self else { return }
             if let refusal {
                 WizardReset.active = false
                 self.controller.begin()
-                WizardReset.tell("\(WizardOSName.text) wasn't reset", refusal + "\n\nNothing was erased.", window: self.controller.window)
+                WizardReset.tell("\(name) wasn't \(verb)", refusal + "\n\nNothing was erased.", window: self.controller.window)
                 return
             }
             // An older build may have registered the Host as a login item: make sure it can't start again.
             let login = SMAppService.loginItem(identifier: WizardShared.hostBundleID)
             if login.status == .enabled || login.status == .requiresApproval { try? login.unregister() }
-            self.controller.showOverlay("Resetting \(WizardOSName.text)", "Erasing this Mac's \(WizardOSName.text) data…", spinning: true)
-            let plan = WizardReset.currentPlan()
+            if uninstall { WizardDockApps.shared.removeAllFromDock() }
+            self.controller.showOverlay(title, "Erasing this Mac's \(name) data…", spinning: true)
+            let plan = uninstall ? WizardReset.currentUninstallPlan() : WizardReset.currentPlan()
             // Let WebKit drop its own website data first, so nothing is written back while the app quits.
             WKWebsiteDataStore.default().removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {
                 guard WizardReset.launchEraser(plan, waitFor: [getpid()]) else {
                     WizardReset.active = false
                     self.controller.begin()
-                    WizardReset.tell("\(WizardOSName.text) wasn't reset", "The eraser couldn't start. Nothing was erased.", window: self.controller.window)
+                    WizardReset.tell("\(name) wasn't \(verb)", "The eraser couldn't start. Nothing was erased.", window: self.controller.window)
                     return
                 }
-                if trash { WizardReset.trashApp(Bundle.main.bundleURL) }
+                if uninstall { WizardReset.trashForUninstall(running: Bundle.main.bundleURL) }
+                else if trash { WizardReset.trashApp(Bundle.main.bundleURL) }
                 CapsLockRemap.removeBeforeQuit()
-                NSLog("Wizard: reset; quitting so the eraser can finish")
+                NSLog("Wizard: \(verb); quitting so the eraser can finish")
                 exit(0)
             }
+        }
+    }
+
+    // MARK: Uninstall WizardOS… (Miguel, 17 Dec 2026): the in-app twin of `curl … | bash -s uninstall`
+
+    @MainActor @objc func uninstallWizardOS(_ sender: Any?) {
+        guard !WizardReset.active, WizardReset.current == nil, WizardReset.uninstallAlert == nil else { return }
+        showMainWindow()
+        if let why = resetRefusal() { WizardReset.tell("\(WizardOSName.text) can't be uninstalled right now", why, window: controller.window); return }
+        WizardReset.confirmUninstall(window: controller.window, localWizard: WizardShared.osInstalled) { [weak self] yes in
+            guard yes, let self else { return }
+            self.runReset(trash: true, uninstall: true)
         }
     }
 
@@ -2964,12 +2994,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.backup = backup
         }
         appMenu.addItem(withTitle: "Check for Updates…", action: #selector(WizardUpdater.checkForUpdates(_:)), keyEquivalent: "").target = WizardUpdater.shared
+        // try-wizard#434: Settings › Wizard (how much of this Mac WizardOS gets), only with switch VMResources on.
+        WizardVMResourcesSettings.shared.restart = { [weak self] in self?.restartLocal() }
+        WizardVMResourcesSettings.addMenuItem(to: appMenu)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Wizard", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Wizard", action: #selector(requestGuardedQuit(_:)), keyEquivalent: "q").target = self
         // try-wizard#249: last, below Quit's group, no shortcut. On for everyone (the ResetAction switch is gone).
         resetMenuItem = WizardReset.addMenuItem(to: appMenu, target: self, action: #selector(resetWizardOS(_:)))
+        // Dragging the app to the Trash leaves its data and Wizard Host behind (macOS has no hook for it).
+        uninstallMenuItem = WizardReset.addUninstallMenuItem(to: appMenu, target: self, action: #selector(uninstallWizardOS(_:)))
         appItem.submenu = appMenu
 
         let fileItem = NSMenuItem(); main.addItem(fileItem)
@@ -3114,11 +3149,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             (WizardReset.current?.accessoryView as? NSButton)?.state = .on
         case "reset-click":
             WizardReset.current?.buttons.first(where: { $0.title == arg })?.performClick(nil)
+        case "uninstall-open": uninstallWizardOS(nil)
+        case "uninstall-click":
+            WizardReset.uninstallAlert?.buttons.first(where: { $0.title == arg })?.performClick(nil)
         case "reset-state":
             let a = WizardReset.current
             let s: [String: Any] = ["open": a != nil, "title": a?.messageText ?? "", "text": a?.informativeText ?? "",
                                     "buttons": a?.buttons.map { ["title": $0.title, "enabled": $0.isEnabled, "destructive": $0.hasDestructiveAction, "key": $0.keyEquivalent] } ?? [],
                                     "menuItem": resetMenuItem.map { ["title": $0.title, "hidden": $0.isHidden, "key": $0.keyEquivalent] } ?? [:],
+                                    "uninstallItem": uninstallMenuItem.map { ["title": $0.title, "key": $0.keyEquivalent] } ?? [:],
+                                    "uninstallOpen": WizardReset.uninstallAlert != nil,
                                     "active": WizardReset.active]
             if let d = try? JSONSerialization.data(withJSONObject: s, options: [.prettyPrinted, .sortedKeys]) { try? d.write(to: URL(fileURLWithPath: "/tmp/wizard-mvp-qa-reset.json")) }
         case "update-quit": NSApp.terminate(nil)

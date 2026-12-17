@@ -3,7 +3,8 @@
 # (the one argument, update-headsup's, must match a fixed pattern).
 #   poweroff | ping
 #   update-check  would Automatic install the channel's release now? (wam updates --apply-if-auto --check; JSON,
-#                 `due: true` when it would). Only ever true on Automatic: Ask me never updates by itself.
+#                 `due: true` when it would). Only on Automatic, or Ask me the night its owner said Tonight
+#                 (`tonight: true`, wizard-os#1672): Ask me never updates by itself otherwise.
 #   update-auto   install it, under the same rules (wam updates --apply-if-auto); sent only after the disk copy
 #   update-now    install the channel's release now (wam updates --apply): the owner's confirmed Update now
 #   update-to <version>  install exactly that release (wizard-update-to): a fresh Mac's first setup, which ends on the
@@ -14,7 +15,7 @@
 #   update-inbox  what the owner said from any device: {"request": Update now, "postponed": Not tonight}; a request
 #                 with "when_idle" waits until update-status has nothing in waiting_for (Update when they finish)
 #   update-request-clear | update-postpone-clear   the Mac took it
-#   update-headsup <epoch> <version>   Automatic installs <version> at <epoch>; every device shows it with Not tonight (For testers: Not now)
+#   update-headsup <epoch> <version>   Automatic installs <version> at <epoch>; every device shows it with Not tonight
 #   update-headsup-clear
 #   testers-channel  a tester install (mac.sh beta): follow the For testers channel unless the owner already chose a
 #                 channel (wam updates --channel latest), then answer with update-status (its `channel`)

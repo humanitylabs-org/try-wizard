@@ -84,6 +84,14 @@ enum WizardShared {
         return base.appendingPathComponent("Wizard MVP", isDirectory: true)
     }
     static var osDir: URL { supportDir.appendingPathComponent("os", isDirectory: true) }
+    /// Switch `VMResources` (try-wizard#434, off by default), read from the App's defaults in both App and Host:
+    /// `defaults write org.humanitylabs.wizard.mvp VMResources -bool YES`. Off: the Host's sizes never change.
+    static var vmResourcesOn: Bool {
+        let defaults = Bundle.main.bundleIdentifier == appBundleID ? UserDefaults.standard : UserDefaults(suiteName: appBundleID)
+        return defaults?.bool(forKey: "VMResources") ?? false
+    }
+    /// The owner's VM size (Shared/VMResources.swift), read by the Host at every VM start.
+    static var vmResourcesFile: URL { supportDir.appendingPathComponent("vm-resources.json") }
     static var logsDir: URL { supportDir.appendingPathComponent("logs", isDirectory: true) }
     static var statusFile: URL { supportDir.appendingPathComponent("host-status.json") }
 

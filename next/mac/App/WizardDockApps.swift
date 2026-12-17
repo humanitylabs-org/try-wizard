@@ -287,6 +287,20 @@ import WebKit
         apps.remove(at: i)
         saveDock(apps)
     }
+    /// Uninstall WizardOS…: takes every Wizard app launcher and WizardOS itself out of the Dock, so no "?" icons stay
+    /// behind once the bundles are in the Trash. The Dock restarts now (the app quits right after).
+    func removeAllFromDock() {
+        var apps = dockApps()
+        let before = apps.count
+        for bundle in Array(launchers().values) + [Bundle.main.bundleURL] {
+            while let i = Rule.dockIndex(of: bundle, in: apps) { apps.remove(at: i) }
+        }
+        guard apps.count != before else { return }
+        CFPreferencesSetAppValue(dockKey, apps as CFArray, dockDomain)
+        CFPreferencesAppSynchronize(dockDomain)
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/killall"); p.arguments = ["Dock"]
+        try? p.run()
+    }
     private func replaceInDock(_ old: URL, with new: URL) {
         var apps = dockApps()
         guard let i = Rule.dockIndex(of: old, in: apps) else { return }

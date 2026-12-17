@@ -58,6 +58,9 @@ class Box:
         self.containers = {a: dict(env) for a, env in apps_env.items() if a not in stopped}
         for app_id, env in apps_env.items():
             write_env(self.live(app_id), env)
+            recipe = self.root / 'apps' / cli.STORE / app_id / 'docker-compose.yml'
+            recipe.parent.mkdir(parents=True, exist_ok=True)
+            recipe.write_text('    environment:\n' + ''.join(f'      {k}: ${{{k}:-}}\n' for k in env if k != 'APP_PORT'))
 
     def live(self, app_id):
         return self.root / 'app-data' / cli.STORE / app_id / 'app.env'
@@ -92,6 +95,10 @@ class Box:
         write_env(self.user(app_id), {**user, 'WIZARD_OWNER_LOGINS': self.owner})
         return True
 
+    def write_user_env(self, root, app_id, values):
+        write_env(self.user(app_id), {**self.env(self.user(app_id)), **values})
+        return self.user(app_id)
+
     def recreate_apps(self, c, rt, ids):
         for app_id in ids:
             if app_id not in self.containers:
@@ -103,7 +110,7 @@ class Box:
     def run(self, **gone):
         config = types.SimpleNamespace(runtipi_root=self.root, runtipi=lambda: 'rt')
         rules = {'keep_trusted_hosts': self.keep_trusted_hosts, 'backfill_owner_login': self.backfill_owner_login,
-                 'recreate_apps': self.recreate_apps}
+                 'recreate_apps': self.recreate_apps, 'write_user_env': self.write_user_env}
         for name in gone:
             rules.pop(name)
         with patch.dict(sys.modules, MODS), patch.object(cli, 'Config', return_value=config, create=True), \
@@ -125,23 +132,28 @@ class TrustAfterSignIn(unittest.TestCase):
             box = Box(td, {'wizard-calendar': CALENDAR, 'files': dict(CALENDAR, APP_PORT='8794'), 'hermes-agent': HERMES})
             self.assertEqual(box.run(), ['files', 'wizard-calendar'])
             live = box.containers['wizard-calendar']
-            self.assertEqual(live['WIZARD_TRUSTED_HOSTS'].split(','), [f'{HOST}:8796', HOST])
-            self.assertEqual(live['WIZARD_TRUSTED_ORIGINS'], f'https://{HOST}:8796')
+            self.assertEqual(live['WIZARD_TRUSTED_HOSTS'].split(','), [f'{HOST}:8796', HOST, '127.0.0.1:8805'])
+            self.assertEqual(live['WIZARD_TRUSTED_ORIGINS'], f'https://{HOST}:8796,http://127.0.0.1:8805')
             self.assertEqual(live['WIZARD_OWNER_LOGINS'], 'miguel@example.com')
             # The second run (the restart rewrote apps.json, or the next boot) changes nothing and restarts nothing.
             self.assertEqual(box.run(), [])
             self.assertEqual(box.restarted, ['files', 'wizard-calendar'])
 
-    def test_before_the_sign_in_nothing_is_written_or_restarted(self):
+    def test_before_the_sign_in_only_the_apps_own_loopback_address_is_added(self):
         with tempfile.TemporaryDirectory() as td, patch('sys.stdout'):
             box = Box(td, {'wizard-calendar': CALENDAR, 'hermes-agent': HERMES}, signed_in=False)
+            self.assertEqual(box.run(), ['wizard-calendar'])
+            self.assertEqual(read_env(box.user('wizard-calendar')),
+                             {'WIZARD_TRUSTED_HOSTS': '127.0.0.1:8805', 'WIZARD_TRUSTED_ORIGINS': 'http://127.0.0.1:8805'})
+            self.assertFalse(box.user('hermes-agent').exists())   # no host allow-list in its recipe
             self.assertEqual(box.run(), [])
-            self.assertFalse(box.user('wizard-calendar').exists())
-            self.assertEqual(box.restarted, [])
+            self.assertEqual(box.restarted, ['wizard-calendar'])
 
     def test_an_app_that_already_trusts_the_name_is_left_running(self):
         with tempfile.TemporaryDirectory() as td, patch('sys.stdout'):
-            installed_after = dict(CALENDAR, WIZARD_OWNER_LOGINS='miguel@example.com', **SIGNED_IN)
+            installed_after = dict(CALENDAR, WIZARD_OWNER_LOGINS='miguel@example.com',
+                                   WIZARD_TRUSTED_HOSTS=f'{HOST}:8796,{HOST},127.0.0.1:8805',
+                                   WIZARD_TRUSTED_ORIGINS=f'https://{HOST}:8796,http://127.0.0.1:8805')
             box = Box(td, {'wizard-calendar': installed_after})
             write_env(box.user('wizard-calendar'), installed_after)
             self.assertEqual(box.run(), [])
@@ -193,6 +205,62 @@ class TrustAfterSignIn(unittest.TestCase):
             box = Box(td, {'wizard-calendar': CALENDAR})
             self.assertEqual(box.run(keep_trusted_hosts=True), [])
             self.assertEqual(box.restarted, [])
+
+
+# An app the agent built (wam builder recipe) and previewed on a Mac before the Tailscale sign-in (try-wizard#409).
+BUILT = {'APP_PORT': '8805', 'WIZARD_TRUSTED_HOSTS': '', 'WIZARD_TRUSTED_ORIGINS': ''}
+
+
+class TrustOwnAddressBeforeSignIn(unittest.TestCase):
+    """Before the sign-in the Mac window reaches an app as `Host: 127.0.0.1:<port>` (wizard-local-routes
+    app_location). An app that was never told to trust that answered `{"error": "Unknown host."}`."""
+
+    def test_an_agent_built_app_trusts_its_own_loopback_address_and_is_restarted_once(self):
+        with tempfile.TemporaryDirectory() as td, patch('sys.stdout'):
+            box = Box(td, {'galactic-calculator': BUILT}, signed_in=False)
+            self.assertEqual(box.run(), ['galactic-calculator'])
+            live = box.containers['galactic-calculator']
+            self.assertEqual(live['WIZARD_TRUSTED_HOSTS'], '127.0.0.1:8805')
+            self.assertEqual(live['WIZARD_TRUSTED_ORIGINS'], 'http://127.0.0.1:8805')
+            # The second run (the restart rewrote apps.json, or the next boot) changes nothing and restarts nothing.
+            before = box.user('galactic-calculator').read_text()
+            self.assertEqual(box.run(), [])
+            self.assertEqual(box.user('galactic-calculator').read_text(), before)
+            self.assertEqual(box.restarted, ['galactic-calculator'])
+
+    def test_an_owner_set_list_is_kept_and_extended(self):
+        with tempfile.TemporaryDirectory() as td, patch('sys.stdout'):
+            box = Box(td, {'galactic-calculator': BUILT}, signed_in=False)
+            write_env(box.user('galactic-calculator'), {'WIZARD_TRUSTED_HOSTS': 'calc.example.org',
+                                                        'WIZARD_TRUSTED_ORIGINS': 'https://calc.example.org'})
+            box.run()
+            env = read_env(box.user('galactic-calculator'))
+            self.assertEqual(env['WIZARD_TRUSTED_HOSTS'], 'calc.example.org,127.0.0.1:8805')
+            self.assertEqual(env['WIZARD_TRUSTED_ORIGINS'], 'https://calc.example.org,http://127.0.0.1:8805')
+
+    def test_after_the_sign_in_the_tailnet_name_comes_first_and_the_loopback_address_stays(self):
+        with tempfile.TemporaryDirectory() as td, patch('sys.stdout'):
+            box = Box(td, {'galactic-calculator': BUILT}, signed_in=False)
+            box.run()
+            box.signed_in = True
+            self.assertEqual(box.run(), ['galactic-calculator'])
+            live = box.containers['galactic-calculator']
+            self.assertEqual(live['WIZARD_TRUSTED_HOSTS'].split(','), [f'{HOST}:8796', HOST, '127.0.0.1:8805'])
+            self.assertEqual(live['WIZARD_TRUSTED_ORIGINS'].split(','), [f'https://{HOST}:8796', 'http://127.0.0.1:8805'])
+            self.assertEqual(box.run(), [])
+
+    def test_an_app_without_a_port_or_a_host_list_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as td, patch('sys.stdout'):
+            box = Box(td, {'no-port': {'WIZARD_TRUSTED_HOSTS': ''}, 'hermes-agent': HERMES}, signed_in=False)
+            self.assertEqual(box.run(), [])
+            self.assertFalse(box.user('no-port').exists())
+            self.assertFalse(box.user('hermes-agent').exists())
+
+    def test_an_app_manager_without_write_user_env_still_runs_the_other_rules(self):
+        with tempfile.TemporaryDirectory() as td, patch('sys.stdout'):
+            box = Box(td, {'wizard-calendar': CALENDAR})
+            self.assertEqual(box.run(write_user_env=True), ['wizard-calendar'])
+            self.assertNotIn('127.0.0.1:8805', box.containers['wizard-calendar']['WIZARD_TRUSTED_HOSTS'])
 
 
 class UnitsUpdateAndImage(unittest.TestCase):

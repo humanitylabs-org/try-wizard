@@ -20,6 +20,8 @@ PIN = re.compile(r'^[\w.-]+/[\w.-]+@[0-9a-f]{40}(\s+#.*)?$')
 THALES_RUNNER = '''${{ inputs.on_thales && fromJSON('["self-hosted","macOS","ARM64","thales"]') || 'macos-15' }}'''
 SKIP_UPGRADE_CLAUSE = "(inputs.skip_upgrade_test && needs.upgrade-test.result == 'skipped')"
 SKIP_LAUNCH_CLAUSE = "(inputs.on_thales && needs.launch-test.result == 'skipped')"
+SKIP_FRESH_MAC_CLAUSE = ("(needs.fresh-mac-gate.result == 'skipped' "
+                         "&& (inputs.skip_fresh_mac || needs.build.outputs.mode != 'release'))")
 
 
 def sprint_input(name):
@@ -140,14 +142,17 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_publish_waits_for_the_upgrade_test(self):
         """try-wizard#129: nothing reaches the live feed before upgrade-test passed."""
         publish = jobs()['publish']
-        self.assertIn('needs: [build, sign, upgrade-test, launch-test]', publish)
+        self.assertIn('needs: [build, sign, upgrade-test, launch-test, fresh-mac-gate]', publish)
         condition = publish.split('if: >-', 1)[1].split('runs-on:', 1)[0]
         self.assertIn("needs.upgrade-test.result == 'success'", condition)
         # A skipped upgrade test lets publish run only with the sprint-mode skip_upgrade_test tick (off by default),
         # and a skipped launch test only with on_thales; no other way around either.
         self.assertIn(SKIP_UPGRADE_CLAUSE, condition)
         self.assertIn(SKIP_LAUNCH_CLAUSE, condition)
-        self.assertNotIn("'skipped'", condition.replace(SKIP_UPGRADE_CLAUSE, '').replace(SKIP_LAUNCH_CLAUSE, ''))
+        # try-wizard#425: the Fresh Mac gate is skipped only off real releases or by a person's skip_fresh_mac.
+        self.assertIn(SKIP_FRESH_MAC_CLAUSE, condition)
+        self.assertNotIn("'skipped'", condition.replace(SKIP_UPGRADE_CLAUSE, '').replace(SKIP_LAUNCH_CLAUSE, '')
+                         .replace(SKIP_FRESH_MAC_CLAUSE, ''))
         self.assertIn('default: false', sprint_input('skip_upgrade_test'))
         self.assertIn('default: false', sprint_input('on_thales'))
         self.assertIn("needs.sign.result == 'success'", condition)
@@ -175,6 +180,9 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('repkg "$pkg" "$app"', n)
         self.assertIn('pkgutil --flatten', n)
         self.assertIn('productsign --sign "$INST"', n)
+        # Dry run 49971682270: productsign hung 58 minutes on a keychain dialog because the key trusted only codesign.
+        self.assertIn('-T /usr/bin/codesign -T /usr/bin/productsign', n)
+        self.assertIn("perl -e 'alarm shift; exec @ARGV' 600 productsign", n)
         # The Developer ID key stays on GitHub-hosted runners, sprint mode included.
         self.assertIn('runs-on: macos-15', n)
         self.assertNotIn('on_thales', n.split('steps:', 1)[0])

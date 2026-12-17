@@ -13,6 +13,8 @@ let package = Package(
         .testTarget(name: "WizardBundleNameTests", dependencies: ["WizardBundleName"], path: "Tests/BundleName"),
         .target(name: "WizardBringFromMac", path: "Shared", exclude: ["Shared.swift"], sources: ["BringFromMac.swift"]),
         .testTarget(name: "WizardBringFromMacTests", dependencies: ["WizardBringFromMac"], path: "Tests/BringFromMac"),
+        .target(name: "WizardMediaHelper", path: "Shared", exclude: ["Shared.swift"], sources: ["MediaHelper.swift"]),
+        .testTarget(name: "WizardMediaHelperTests", dependencies: ["WizardMediaHelper"], path: "Tests/MediaHelper"),
         .target(name: "WizardHostHandover", path: "Shared", exclude: ["Shared.swift"], sources: ["HostHandover.swift"]),
         .testTarget(name: "WizardHostHandoverTests", dependencies: ["WizardHostHandover"], path: "Tests/HostHandover"),
         .target(name: "WizardAppLocation", path: "Shared", exclude: ["Shared.swift"], sources: ["AppLocation.swift"]),
@@ -49,6 +51,8 @@ let package = Package(
         .testTarget(name: "WizardInstallLocationTests", dependencies: ["WizardInstallLocation"], path: "Tests/InstallLocation"),
         .target(name: "WizardResetPlan", path: "Shared", exclude: ["Shared.swift"], sources: ["ResetPlan.swift"]),
         .testTarget(name: "WizardResetPlanTests", dependencies: ["WizardResetPlan"], path: "Tests/ResetPlan"),
+        .target(name: "WizardInstallChannel", path: "Shared", exclude: ["Shared.swift"], sources: ["InstallChannel.swift"]),
+        .testTarget(name: "WizardInstallChannelTests", dependencies: ["WizardInstallChannel"], path: "Tests/InstallChannel"),
         .target(name: "WizardLocalVoiceBar", path: "Shared", exclude: ["Shared.swift"], sources: ["LocalVoiceBar.swift"]),
         .testTarget(name: "WizardLocalVoiceBarTests", dependencies: ["WizardLocalVoiceBar"], path: "Tests/LocalVoiceBar"),
         .target(name: "WizardFirstInstallProgress", path: "Shared", exclude: ["Shared.swift"], sources: ["FirstInstallProgress.swift"]),
@@ -56,7 +60,9 @@ let package = Package(
         .target(name: "WizardEarlySetup", path: "Shared", exclude: ["Shared.swift"], sources: ["EarlySetup.swift"]),
         .testTarget(name: "WizardEarlySetupTests", dependencies: ["WizardEarlySetup"], path: "Tests/EarlySetup"),
         .target(name: "WizardSignInWindow", path: "Shared", exclude: ["Shared.swift"], sources: ["SignInWindow.swift"]),
-        .testTarget(name: "WizardSignInWindowTests", dependencies: ["WizardSignInWindow"], path: "Tests/SignInWindow")
+        .testTarget(name: "WizardSignInWindowTests", dependencies: ["WizardSignInWindow"], path: "Tests/SignInWindow"),
+        .target(name: "WizardVMResources", path: "Shared", exclude: ["Shared.swift"], sources: ["VMResources.swift"]),
+        .testTarget(name: "WizardVMResourcesTests", dependencies: ["WizardVMResources"], path: "Tests/VMResources")
     ],
     swiftLanguageModes: [.v5]
 )

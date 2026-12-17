@@ -62,7 +62,7 @@ extension WizardEarlySetup {
     /// Answers on the main queue.
     static func forThisInstall(done: @escaping (WizardEarlySetup?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            WizardSetupPageSource.fetch(cache: pageCache) { root in
+            WizardSetupPageSource.fetch(cache: pageCache, feed: Store.osFeedURL) { root in
                 DispatchQueue.main.async {
                     guard let root else { NSLog("Wizard: WizardOS's setup page couldn't be fetched; showing the install bar"); done(nil); return }
                     NSLog("Wizard: showing WizardOS's setup page from %@ while WizardOS installs", root.deletingLastPathComponent().lastPathComponent)

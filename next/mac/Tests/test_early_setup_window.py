@@ -71,9 +71,9 @@ class EarlySetupWindow(unittest.TestCase):
 
     def test_wizardos_ready_first_waits_for_the_owners_brain(self):
         after = body(MAIN, "    func openSetupAfterInstall()")
-        self.assertIn("if let early = earlySetup, showingEarlySetup, early.brain == nil {", after)
+        self.assertIn("if let early = earlySetup, showingEarlySetup, !early.answered {", after)
         self.assertIn("early.onAnswered = {", after)
-        self.assertLess(after.index("early.brain == nil"), after.index("early.handOver("))
+        self.assertLess(after.index("!early.answered"), after.index("early.handOver("))
 
     def test_the_page_stays_up_through_the_fresh_install_guest_update(self):
         self.assertIn("controller.web.isHidden = frozen && !controller.showingEarlySetup", MAIN)
@@ -83,7 +83,7 @@ class EarlySetupWindow(unittest.TestCase):
         self.assertIn('pin["repo"] as? String == repo', SHARED)
         self.assertIn('components["wizard-setup"]', SHARED)
         self.assertIn("https://codeload.github.com/", SHARED)
-        self.assertIn("WizardSetupPageSource.fetch(cache: pageCache)", PAGE)
+        self.assertIn("WizardSetupPageSource.fetch(cache: pageCache, feed: Store.osFeedURL)", PAGE)
         # No copy of the page in the app: nothing reads it from the bundle, and the build carries no setup page.
         self.assertNotIn("bundledPage", SHARED + PAGE + MAIN)
         self.assertNotIn("Bundle.main.resourceURL", PAGE)

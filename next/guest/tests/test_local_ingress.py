@@ -16,7 +16,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
   if self.path.endswith('/own-redirect'):   # an app on its own loopback address redirects to that address
    self.send_response(302);self.send_header('Location',f"http://{self.headers['Host']}/signed-in");self.end_headers();return
   self.send_response(200);self.end_headers()
-  self.wfile.write(json.dumps({'port':self.server.server_port,'path':self.path,'login':self.headers.get('Tailscale-User-Login',''),'fwd':self.headers.get('X-Forwarded-For',''),'origin':self.headers.get('Origin',''),'host':self.headers.get_all('Host',[])}).encode())
+  self.wfile.write(json.dumps({'port':self.server.server_port,'path':self.path,'login':self.headers.get('Tailscale-User-Login',''),'logins':self.headers.get_all('Tailscale-User-Login',[]),'fwd':self.headers.get('X-Forwarded-For',''),'origin':self.headers.get('Origin',''),'host':self.headers.get_all('Host',[])}).encode())
  def log_message(self,*args):pass
 def serve():
  s=http.server.ThreadingHTTPServer(('127.0.0.1',0),Upstream);threading.Thread(target=s.serve_forever,daemon=True).start();return s

@@ -29,6 +29,10 @@ name: Mac release
 #              process macOS still holds at _dyld_start after 20s fails as "stuck in dyld". A hang saves `sample` + `log
 #              show` as mac-launch-test-evidence-<os> and publish never runs. next/mac/tools/launch-smoke.sh. "Run workflow" with dmg_url tests an already
 #              published DMG instead (no build, nothing signed or published; any branch).
+#  fresh-mac-gate (try-wizard#425) ubuntu-latest, actions: write, no secrets. A real release, alongside sign and the
+#              tests: once the Fresh Mac check (fresh-mac.yml) has ever passed, it runs that check on the release PR's
+#              build and publish waits for a PASS; until then it only says the check is not armed yet.
+#              next/mac/tools/fresh-mac-gate.py. Run workflow with skip_fresh_mac releases without it (a person).
 #  4. tag      a real release tags the released commit v<version> and writes a GitHub release with the links.
 #
 # How a release starts: a PR that raises next/mac/release/version.json (version and build; the build must be higher
@@ -60,6 +64,10 @@ on:
         default: false
       skip_upgrade_test:
         description: 'Sprint mode (Miguel): skip the upgrade test; fresh-install launch tests still gate publish'
+        type: boolean
+        default: false
+      skip_fresh_mac:
+        description: 'Publish without waiting for the Fresh Mac check (a person releasing by hand, try-wizard#425)'
         type: boolean
         default: false
       dmg_url:
@@ -343,7 +351,10 @@ jobs:
           security create-keychain -p "$kcpw" "$kc"
           security set-keychain-settings -lut 3600 "$kc"
           security unlock-keychain -p "$kcpw" "$kc"
-          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          # Both Apple signing tools may use the keys without asking: an Installer key that only trusts codesign makes
+          # productsign wait for a keychain "allow access" dialog nobody can click on a runner (dry run 49971682270
+          # hung there 58 minutes until the job timed out).
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productsign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpw" "$kc" >/dev/null
           security list-keychains -d user -s "$kc" login.keychain-db
           rm -f "$RUNNER_TEMP/cert.p12"
@@ -434,7 +445,10 @@ jobs:
             rm -rf "$c"; pkgutil --expand "$w/component.pkg" "$c"
             rm -f "$1"; pkgutil --flatten "$x" "$1"
             if [[ -n "$INST" ]]; then
-              productsign --sign "$INST" --keychain "$kc" --timestamp "$1" "$w/signed.pkg"; mv "$w/signed.pkg" "$1"
+              # A signing tool that waits on the keychain fails in 10 minutes with a clear error instead of the whole job.
+              perl -e 'alarm shift; exec @ARGV' 600 productsign --sign "$INST" --keychain "$kc" --timestamp "$1" "$w/signed.pkg" \
+                || { echo "::error::productsign did not finish (keychain access refused or timed out)"; exit 1; }
+              mv "$w/signed.pkg" "$1"
               notary "$1"; xcrun stapler staple "$1"; spctl -a -vv -t install "$1"
               echo "Install WizardOS package: signed ($INST), notarized and stapled" >> "$GITHUB_STEP_SUMMARY"
             else
@@ -447,7 +461,9 @@ jobs:
           [[ -f "$zip" && -f "$dmg" ]] || { echo "::error::staged zip or DMG missing"; ls -R stage; exit 1; }
           app=$(rezip "$zip" | tail -1)
           # DMG: the same contents as the build's DMG (build.sh), with the notarized app swapped in everywhere it sits:
-          # the hidden .WizardOS.app and the app inside the Install WizardOS package (try-wizard#250).
+          # the hidden .WizardOS.app and the app inside the Install WizardOS package (try-wizard#250). ditto copies the
+          # Finder window layout too (.DS_Store and .background, next/mac/tools/dmg-window.sh), and the volume keeps
+          # the name WizardOS, so the rebuilt DMG opens with the same designed window.
           osha=$(shasum -a 256 "$dmg" | cut -d' ' -f1); obytes=$(stat -f %z "$dmg")
           src=$(mktemp -d); mnt=$(mktemp -d)
           hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$dmg" >/dev/null
@@ -742,9 +758,32 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  fresh-mac-gate:
+    # try-wizard#425 (James, 15 Dec 2026: "Brand new install that connects Claude needs to work"): once the Fresh Mac
+    # check has ever passed, a real release waits for it on the release PR's build (a fresh Mac on Thales, up to a reply
+    # in the first chat) and a run that does not pass blocks publish. Until it has passed once it stays advisory and
+    # this job says so (next/mac/tools/fresh-mac-gate.py arms itself). Runs alongside sign and the tests.
+    name: Fresh Mac check gate (try-wizard#425)
+    needs: build
+    if: needs.build.outputs.mode == 'release' && !inputs.skip_fresh_mac
+    runs-on: ubuntu-latest
+    timeout-minutes: 160
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Wait for the Fresh Mac check on this release's build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 next/mac/tools/fresh-mac-gate.py "$GITHUB_SHA"
+
   publish:
     name: Publish to downloads.aiwizards.com (mac-publish)
-    needs: [build, sign, upgrade-test, launch-test]
+    needs: [build, sign, upgrade-test, launch-test, fresh-mac-gate]
     # Publish runs only after upgrade-test passed (try-wizard#129): a candidate whose updater is broken never goes out.
     # And only after launch-test passed (try-wizard#241): a candidate that hangs or won't open on a fresh Mac never goes
     # out either, so the release train (promote.yml) never sees it.
@@ -753,6 +792,7 @@ jobs:
       && needs.sign.outputs.signed == 'true'
       && (needs.upgrade-test.result == 'success' || (inputs.skip_upgrade_test && needs.upgrade-test.result == 'skipped'))
       && (needs.launch-test.result == 'success' || (inputs.on_thales && needs.launch-test.result == 'skipped'))
+      && (needs.fresh-mac-gate.result == 'success' || (needs.fresh-mac-gate.result == 'skipped' && (inputs.skip_fresh_mac || needs.build.outputs.mode != 'release')))
     runs-on: ubuntu-latest
     environment: mac-publish
     timeout-minutes: 30
