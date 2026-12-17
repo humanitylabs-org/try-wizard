@@ -142,7 +142,7 @@ class Wiring(unittest.TestCase):
         self.assertLess(reset_host, self.host.index('item.menu = menu'))
 
     def test_cancel_is_the_default_in_both_steps_and_erase_is_red(self):
-        self.assertEqual(self.flow.count('let cancel = a.addButton(withTitle: "Cancel")\n        cancel.keyEquivalent = "\\r"'), 2)
+        self.assertEqual(self.flow.count('let cancel = a.addButton(withTitle: "Cancel")\n        cancel.keyEquivalent = "\\r"'), 3)   # Reset's two steps + Uninstall's one
         self.assertIn('let go = a.addButton(withTitle: "Continue…")\n        go.hasDestructiveAction = true\n        go.keyEquivalent = ""', self.flow)
         self.assertIn('let go = a.addButton(withTitle: "Erase and reset")\n        go.hasDestructiveAction = true\n        go.keyEquivalent = ""\n        go.isEnabled = false', self.flow)
         self.assertIn('done(r == .alertSecondButtonReturn && WizardResetPlan.confirms(typed) ? .erase(trash: trash) : .cancel)', self.flow)
@@ -154,7 +154,7 @@ class Wiring(unittest.TestCase):
     def test_app_reset_stops_the_host_cleanly_and_blocks_its_relaunch(self):
         ensure = self.app[self.app.index('static func ensureRunning()'):]
         self.assertTrue(ensure.split('\n', 3)[2].strip().startswith('guard !WizardReset.active else'), ensure[:300])
-        run = self.app[self.app.index('@MainActor func runReset(trash: Bool)'):self.app.index('@MainActor func stopHostForReset')]
+        run = self.app[self.app.index('@MainActor func runReset(trash: Bool, uninstall: Bool = false)'):self.app.index('@MainActor func stopHostForReset')]
         self.assertLess(run.index('WizardReset.active = true'), run.index('stopHostForReset'))
         self.assertLess(run.index('WizardReset.launchEraser(plan, waitFor: [getpid()])'), run.index('exit(0)'))
         self.assertLess(run.index('launchEraser'), run.index('WizardReset.trashApp(Bundle.main.bundleURL)'))

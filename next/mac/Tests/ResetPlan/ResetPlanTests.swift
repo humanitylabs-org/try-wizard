@@ -119,4 +119,49 @@ final class ResetPlanTests: XCTestCase {
         XCTAssertFalse(remote.contains("its whole disk"))
         XCTAssertTrue(remote.contains("such as ~/Wizard"))
     }
+
+    // MARK: Uninstall WizardOS… removes exactly what `curl -fsSL https://aiwizards.com/mac | bash -s uninstall` does
+
+    func testUninstallAlsoErasesTheOldWizardDataFolder() {
+        let plan = WizardResetPlan.uninstallPlan(facts(files: home.appendingPathComponent("Wizard")))
+        XCTAssertEqual(paths(plan.delete), paths(WizardResetPlan.plan(facts(files: home.appendingPathComponent("Wizard"))).delete)
+                       + ["/Users/ana/Library/Application Support/Wizard"])
+        XCTAssertEqual(plan.keep, [])
+    }
+
+    func testUninstallNeverErasesTheFilesFolder() {
+        // ~/Wizard (the files folder) and ~/Library/Application Support/Wizard (old data) are different folders,
+        // but a files folder chosen inside the old data folder keeps it.
+        let legacy = home.appendingPathComponent("Library/Application Support/Wizard", isDirectory: true)
+        let plan = WizardResetPlan.uninstallPlan(facts(files: legacy.appendingPathComponent("Files")))
+        XCTAssertFalse(paths(plan.delete).contains(legacy.path))
+        XCTAssertEqual(plan.keep.last?.reason, "holds your files folder")
+    }
+
+    func testUninstallTrashesEveryCopyMacShRemoves() {
+        let running = URL(fileURLWithPath: "/Users/ana/Applications/WizardOS.app", isDirectory: true)
+        XCTAssertEqual(paths(WizardResetPlan.uninstallTrash(home: home, running: running)), [
+            "/Users/ana/Applications/WizardOS.app",
+            "/Users/ana/Applications/Wizard MVP.app",
+            "/Applications/WizardOS.app",
+            "/Applications/Wizard MVP.app",
+            "/Users/ana/Applications/Wizard Apps",
+        ])
+        // A copy run from elsewhere goes too, first; a mounted DMG or the Trash never.
+        let other = URL(fileURLWithPath: "/Users/ana/Desktop/WizardOS.app", isDirectory: true)
+        XCTAssertEqual(WizardResetPlan.uninstallTrash(home: home, running: other).first?.path, other.path)
+        XCTAssertEqual(WizardResetPlan.uninstallTrash(home: home, running: URL(fileURLWithPath: "/Volumes/WizardOS/.WizardOS.app")).count, 5)
+        for u in WizardResetPlan.uninstallTrash(home: home, running: running) {
+            XCTAssertTrue(u.pathExtension == "app" || u.lastPathComponent == "Wizard Apps", u.path)
+        }
+    }
+
+    func testTheUninstallWarningSaysWhatGoesAndWhatStays() {
+        let w = WizardResetPlan.uninstallWarning(localWizard: true, filesFolder: "~/Wizard")
+        XCTAssertTrue(w.contains("the WizardOS app and its Dock app icons (moved to the Trash)"))
+        XCTAssertTrue(w.contains("its whole disk, with its chats, apps and memory"))
+        XCTAssertTrue(w.contains("your files folder (~/Wizard)"))
+        XCTAssertTrue(w.contains("your backups, and the backup key saved in Keychain"))
+        XCTAssertFalse(WizardResetPlan.uninstallWarning(localWizard: false, filesFolder: nil).contains("its whole disk"))
+    }
 }

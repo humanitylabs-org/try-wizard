@@ -61,17 +61,8 @@ enum WizardResetPlan {
         var delete: [URL] = []
         var keep: [Kept] = []
         let library = f.home.appendingPathComponent("Library", isDirectory: true)
-        let documents = f.home.appendingPathComponent("Documents", isDirectory: true)
 
-        /// Never delete a path that is, holds or lies inside the files folder or ~/Documents, or lies outside ~/Library.
-        func refuse(_ url: URL) -> String? {
-            if let files = f.filesFolder, isInside(url, files) || isInside(files, url) { return "holds your files folder" }
-            if isInside(url, documents) || isInside(documents, url) { return "is in Documents" }
-            guard isInside(url, library), components(url).count >= components(library).count + 2 else {
-                return "is outside your Library folder"
-            }
-            return nil
-        }
+        func refuse(_ url: URL) -> String? { refusal(url, f) }
 
         let support = f.supportDir.standardizedFileURL
         if let files = f.filesFolder, isInside(files, support), components(files).count > components(support).count {
@@ -95,6 +86,75 @@ enum WizardResetPlan {
             }
         }
         return Plan(delete: delete, keep: keep)
+    }
+
+    /// Never delete a path that is, holds or lies inside the files folder or ~/Documents, or lies outside ~/Library.
+    static func refusal(_ url: URL, _ f: Facts) -> String? {
+        let library = f.home.appendingPathComponent("Library", isDirectory: true)
+        let documents = f.home.appendingPathComponent("Documents", isDirectory: true)
+        if let files = f.filesFolder, isInside(url, files) || isInside(files, url) { return "holds your files folder" }
+        if isInside(url, documents) || isInside(documents, url) { return "is in Documents" }
+        guard isInside(url, library), components(url).count >= components(library).count + 2 else {
+            return "is outside your Library folder"
+        }
+        return nil
+    }
+
+    // MARK: Uninstall WizardOS… (Miguel, 17 Dec 2026)
+    //
+    // macOS has no hook when an app is dragged to the Trash, so the app offers Uninstall WizardOS…. It removes exactly
+    // what `curl -fsSL https://aiwizards.com/mac | bash -s uninstall` (aiwizards.com public/mac.sh) removes:
+    //   ~/Library/Application Support/Wizard MVP and …/Wizard, ~/Library/{Caches,WebKit,HTTPStorages}/<id>*,
+    //   ~/Library/Saved Application State/<id>.savedState, both defaults domains,
+    //   ~/Applications/WizardOS.app, ~/Applications/Wizard MVP.app, /Applications/WizardOS.app, /Applications/Wizard MVP.app
+    // plus the Add to Dock launchers (~/Applications/Wizard Apps), which only open WizardOS. The ~/Library part goes
+    // through the same eraser and safety rules as Reset; the apps go to the Trash (Finder's Put Back still works).
+
+    /// The old Wizard app's data folder (mac.sh erases it too).
+    static let legacySupportName = "Wizard"
+    /// App bundles and folders mac.sh uninstall removes outside ~/Library, as names in ~/Applications and /Applications.
+    static let appNames = ["WizardOS.app", "Wizard MVP.app"]
+    static let dockLaunchersFolder = "Wizard Apps"
+
+    /// Reset's plan plus the legacy data folder, under the same refusal rules.
+    static func uninstallPlan(_ f: Facts) -> Plan {
+        var p = plan(f)
+        let legacy = f.home.appendingPathComponent("Library/Application Support", isDirectory: true)
+            .appendingPathComponent(legacySupportName, isDirectory: true)
+        if legacy.standardizedFileURL != f.supportDir.standardizedFileURL {
+            if let why = refusal(legacy, f) { p.keep.append(Kept(path: legacy, reason: why)) } else { p.delete.append(legacy) }
+        }
+        return p
+    }
+
+    /// What Uninstall moves to the Trash: the running copy first, then every copy mac.sh removes, then the Dock
+    /// launchers. Only `.app` bundles and the launchers folder, never anything else; duplicates dropped.
+    static func uninstallTrash(home: URL, running: URL, systemApplications: URL = URL(fileURLWithPath: "/Applications", isDirectory: true)) -> [URL] {
+        let userApps = home.appendingPathComponent("Applications", isDirectory: true)
+        var out: [URL] = []
+        var seen = Set<String>()
+        func add(_ u: URL) {
+            let k = u.standardizedFileURL.path
+            guard !seen.contains(k) else { return }
+            seen.insert(k); out.append(u.standardizedFileURL)
+        }
+        if running.pathExtension == "app", !running.path.contains("/.Trash/"), !running.path.hasPrefix("/Volumes/") { add(running) }
+        for dir in [userApps, systemApplications] { for n in appNames { add(dir.appendingPathComponent(n, isDirectory: true)) } }
+        add(userApps.appendingPathComponent(dockLaunchersFolder, isDirectory: true))
+        return out
+    }
+
+    /// The one confirmation's text: what goes, what stays.
+    static func uninstallWarning(localWizard: Bool, filesFolder: String?, name: String = "WizardOS") -> String {
+        var gone = ["• the \(name) app and its Dock app icons (moved to the Trash)",
+                    "• this Mac's \(name) data, settings, sign-ins and caches"]
+        if localWizard { gone.append("• the Wizard on this Mac: its whole disk, with its chats, apps and memory") }
+        let kept = ["• any Wizard on another computer or server you connect to",
+                    "• your files folder\(filesFolder.map { " (\($0))" } ?? ", such as ~/Wizard")",
+                    "• your backups, and the backup key saved in Keychain",
+                    "• anything in your Documents folder"]
+        return "Removed:\n" + gone.joined(separator: "\n") + "\n\nNot touched:\n" + kept.joined(separator: "\n")
+            + "\n\n\(name) stops, quits and is gone. This can't be undone."
     }
 
     /// What is running that a reset must not cut short. nil = reset may go ahead.
