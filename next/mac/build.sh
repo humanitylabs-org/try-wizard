@@ -25,7 +25,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$HOST/Contents/MacOS" 
 mkdir -p "$APP/Contents/Frameworks"
 ditto "$SPARKLE_DIR/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 "${SWIFTC[@]}" Shared/Shared.swift Shared/LoopbackOwner.swift Shared/DiskIdentity.swift Shared/Brand.swift Shared/UpdateContract.swift Shared/StandardAdmission.swift Shared/LeaseRetry.swift Shared/GuestPatchCommand.swift Shared/HostTermination.swift Shared/ResetPlan.swift Shared/ResetFlow.swift Shared/VMResources.swift Shared/BringFromMac.swift Shared/MediaHelper.swift Shared/OSUpdateVerdict.swift Host/OSUpdates.swift Host/main.swift -framework Virtualization -framework AppKit -framework IOKit -o "$HOST/Contents/MacOS/Wizard Host"
-"${SWIFTC[@]}" Shared/Shared.swift Shared/LoopbackOwner.swift Shared/DiskIdentity.swift Shared/Brand.swift Shared/UpdateContract.swift Shared/ShellToken.swift Shared/OSDownload.swift Shared/AppUpdateStatus.swift Shared/ReadyUpdate.swift Shared/BackupContract.swift Shared/DownloadDestinations.swift Shared/FrontDoorHandoff.swift Shared/RollbackRetirement.swift Shared/DragRegions.swift Shared/BundledGuestUpdate.swift Shared/FreshGuestCode.swift Shared/GuestUpdateNotice.swift Shared/LaunchSafety.swift Shared/ResetPlan.swift Shared/ResetFlow.swift Shared/InstallLocation.swift Shared/LocalVoiceBar.swift Shared/FirstInstallProgress.swift Shared/EarlySetup.swift Shared/VMResources.swift Shared/SignInWindow.swift Shared/BundleName.swift Shared/DockApps.swift Shared/NowPlaying.swift Shared/AppLocation.swift Shared/HostHandover.swift App/WizardBackup.swift App/WizardEarlySetupPage.swift App/WizardSignIn.swift App/WizardKeys.swift App/WizardVMResources.swift App/MeetingCapture.swift App/MeetingUI.swift App/WizardGuestActivation.swift App/WizardRollbackCleanup.swift App/WizardDockApps.swift App/WizardUpdater.swift App/WizardNowPlaying.swift App/main.swift -F "$SPARKLE_DIR" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks -framework Security -framework UniformTypeIdentifiers -framework CryptoKit -framework WebKit -framework AppKit -framework ServiceManagement -framework Carbon -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework ScreenCaptureKit -framework ApplicationServices -framework CoreLocation -framework MediaPlayer -o "$APP/Contents/MacOS/Wizard"
+"${SWIFTC[@]}" Shared/Shared.swift Shared/LoopbackOwner.swift Shared/DiskIdentity.swift Shared/Brand.swift Shared/UpdateContract.swift Shared/ShellToken.swift Shared/OSDownload.swift Shared/AppUpdateStatus.swift Shared/ReadyUpdate.swift Shared/BackupContract.swift Shared/DownloadDestinations.swift Shared/FrontDoorHandoff.swift Shared/RollbackRetirement.swift Shared/DragRegions.swift Shared/BundledGuestUpdate.swift Shared/FreshGuestCode.swift Shared/GuestUpdateNotice.swift Shared/LaunchSafety.swift Shared/ResetPlan.swift Shared/ResetFlow.swift Shared/InstallChannel.swift Shared/InstallLocation.swift Shared/LocalVoiceBar.swift Shared/FirstInstallProgress.swift Shared/EarlySetup.swift Shared/VMResources.swift Shared/SignInWindow.swift Shared/BundleName.swift Shared/DockApps.swift Shared/NowPlaying.swift Shared/AppLocation.swift Shared/HostHandover.swift App/WizardBackup.swift App/WizardEarlySetupPage.swift App/WizardSignIn.swift App/WizardKeys.swift App/WizardVMResources.swift App/MeetingCapture.swift App/MeetingUI.swift App/WizardGuestActivation.swift App/WizardRollbackCleanup.swift App/WizardDockApps.swift App/WizardUpdater.swift App/WizardNowPlaying.swift App/main.swift -F "$SPARKLE_DIR" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks -framework Security -framework UniformTypeIdentifiers -framework CryptoKit -framework WebKit -framework AppKit -framework ServiceManagement -framework Carbon -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework ScreenCaptureKit -framework ApplicationServices -framework CoreLocation -framework MediaPlayer -o "$APP/Contents/MacOS/Wizard"
 # Stop here rather than ship an app that macOS 14 kills at launch (a required symbol it doesn't have).
 python3 check-launch-symbols.py "$APP/Contents/MacOS/Wizard" "$HOST/Contents/MacOS/Wizard Host"
 
@@ -167,16 +167,9 @@ PY
     "$PKGS/WizardOS-app.pkg"
   sed "s/@VERSION@/$VER/g" "$SRC/install/distribution.xml" > "$OUT/obj/distribution.xml"
   productbuild --distribution "$OUT/obj/distribution.xml" --package-path "$PKGS" "$STAGE/Install WizardOS.pkg"
+  # Signed and notarized since 0.8.84: no Gatekeeper step to explain any more, one line is enough.
   cat > "$STAGE/How to install WizardOS.txt" <<'TXT'
-To install WizardOS, double-click Install WizardOS in this window, then Continue and Install.
-
-The first time, macOS may say it can't check "Install WizardOS": open System Settings > Privacy & Security, choose
-Open Anyway, then confirm. No admin password is needed.
-
-It installs WizardOS for you only, into the Applications folder in your home folder (~/Applications), and opens it.
-Next time, open WizardOS from there (or from the Dock).
-Please don't copy WizardOS into the main Applications folder: on some Macs (macOS 26 and 27) an app that is not yet
-notarized by Apple never opens from there.
+To install WizardOS, double-click Install WizardOS in this window: it installs into ~/Applications (no password) and opens it.
 TXT
   rm -f "$OUT/Wizard-$VER.dmg"
   # hdiutil create fails intermittently on busy machines (seen on GitHub-hosted macos-15); retry before giving up.
