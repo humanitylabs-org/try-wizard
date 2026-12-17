@@ -180,6 +180,9 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('repkg "$pkg" "$app"', n)
         self.assertIn('pkgutil --flatten', n)
         self.assertIn('productsign --sign "$INST"', n)
+        # Dry run 49971682270: productsign hung 58 minutes on a keychain dialog because the key trusted only codesign.
+        self.assertIn('-T /usr/bin/codesign -T /usr/bin/productsign', n)
+        self.assertIn("perl -e 'alarm shift; exec @ARGV' 600 productsign", n)
         # The Developer ID key stays on GitHub-hosted runners, sprint mode included.
         self.assertIn('runs-on: macos-15', n)
         self.assertNotIn('on_thales', n.split('steps:', 1)[0])
