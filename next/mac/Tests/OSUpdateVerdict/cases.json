@@ -1,0 +1,363 @@
+{
+ "_about": "update-status answers (wizard-app-manager wam/updates.py status(), the fields the Mac reads) and what the Mac must decide. Shared by Tests/OSUpdateVerdict (Swift, Shared/OSUpdateVerdict.swift) and test_os_update_verdict.py (next/guest/fresh-guest-scenarios/update_verdict.py). try-wizard#412.",
+ "start_grace": 180,
+ "cases": [
+  {
+   "name": "just started, full installer: status file removed, runner not up yet (try-wizard#412)",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.763",
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": false,
+   "finished": false,
+   "quiet_for": 5
+  },
+  {
+   "name": "just started, quick path: last install's status still done (try-wizard#412)",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.763",
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "pinned",
+    "quick": true
+   },
+   "target": "0.3.765",
+   "saw_installing": false,
+   "finished": false,
+   "quiet_for": 20
+  },
+  {
+   "name": "installer running",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.763",
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": true,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "finished": false,
+   "quiet_for": 60
+  },
+  {
+   "name": "mid-install needs_owner moment (Tailscale not signed in): not installing, old release, no failure (try-wizard#412)",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.763",
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "quiet_for": 15,
+   "finished": false
+  },
+  {
+   "name": "just started on a retry: the earlier attempt's failure is still reported (try-wizard#412)",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.763",
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": true,
+    "failure_reason": "Installer failed (exit 1).",
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": false,
+   "quiet_for": 20,
+   "finished": false
+  },
+  {
+   "name": "good update: installed and pinned",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.765",
+    "latest": "0.3.765",
+    "update_available": false,
+    "installing": false,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "finished": true,
+   "problem": null,
+   "quiet_for": 600
+  },
+  {
+   "name": "good update seen at the first answer (fast quick update)",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.765",
+    "latest": "0.3.765",
+    "update_available": false,
+    "installing": false,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": false,
+   "finished": true,
+   "problem": null,
+   "quiet_for": 15
+  },
+  {
+   "name": "good update: a newer release cut during the copy landed",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.766",
+    "latest": "0.3.766",
+    "update_available": false,
+    "installing": false,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "finished": true,
+   "problem": null,
+   "quiet_for": 600
+  },
+  {
+   "name": "broken release: installer failed",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.763",
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": true,
+    "failure_reason": "Installer failed (exit 1).",
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "finished": true,
+   "problem": "The installer said: Installer failed (exit 1).",
+   "code": "installer",
+   "quiet_for": 400
+  },
+  {
+   "name": "broken release: installer interrupted",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.763",
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": true,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "finished": true,
+   "problem": "The installer stopped before it finished.",
+   "code": "interrupted",
+   "quiet_for": 400
+  },
+  {
+   "name": "good update: only informational checks differ (drift read-back; a real 0.3.846 -> 0.3.848 update on a stock Runtipi guest, try-wizard#412)",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.765",
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "drift",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "finished": true,
+   "quiet_for": 900
+  },
+  {
+   "name": "broken release: installer never ran, still the old release after the grace",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.763",
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": false,
+   "finished": true,
+   "problem": "WizardOS reports 0.3.763 instead of 0.3.765.",
+   "code": "version",
+   "quiet_for": 180
+  },
+  {
+   "name": "broken release: installer ended but the old release is still installed",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.763",
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "finished": true,
+   "problem": "WizardOS reports 0.3.763 instead of 0.3.765.",
+   "code": "version",
+   "quiet_for": 300
+  },
+  {
+   "name": "broken release: install failed before it read back (no installed release)",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": null,
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": true,
+    "failure_reason": "install-failed",
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "finished": true,
+   "problem": "The installer said: install-failed",
+   "code": "installer",
+   "quiet_for": 300
+  },
+  {
+   "name": "older App Manager: no receipt, target installed",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.765",
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "finished": true,
+   "problem": null,
+   "quiet_for": 300
+  },
+  {
+   "name": "broken release: a core check failed (mismatch read-back, e.g. an image that isn't the release's)",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": null,
+    "latest": "0.3.765",
+    "update_available": true,
+    "installing": false,
+    "interrupted": false,
+    "failed": true,
+    "failure_reason": "mismatch",
+    "receipt": "pinned",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "quiet_for": 0,
+   "finished": true,
+   "problem": "The installer said: mismatch",
+   "code": "installer"
+  },
+  {
+   "name": "broken release: target reported installed but the read-back is not the release (unavailable)",
+   "status": {
+    "mode": "ask",
+    "channel": "latest",
+    "installed": "0.3.765",
+    "latest": "0.3.765",
+    "update_available": false,
+    "installing": false,
+    "interrupted": false,
+    "failed": false,
+    "failure_reason": null,
+    "receipt": "unavailable",
+    "quick": false
+   },
+   "target": "0.3.765",
+   "saw_installing": true,
+   "quiet_for": 0,
+   "finished": true,
+   "problem": "Part of the update didn't install (the install read back as unavailable).",
+   "code": "drift"
+  }
+ ]
+}

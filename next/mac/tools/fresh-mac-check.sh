@@ -485,12 +485,15 @@ else
 fi
 
 # ---- install-app ----
-installed_ids() { curl -s -m 30 "$U/wizard-os-home/store-data/wizard/v1/installed-apps" | tee "$EV/installed-apps.json" | python3 -c "
-import json,sys
-d=json.load(sys.stdin)
-items=d if isinstance(d,list) else (d.get('apps') or d.get('items') or d.get('installed') or d.get('data') or [])
-print(' '.join(str(a.get('id') or a.get('app_id') or a.get('appId') or '') if isinstance(a,dict) else str(a) for a in items))" 2>/dev/null; }
-shows_installed() { IDS=$(installed_ids); [[ " $IDS " == *"$1"* ]]; }
+# The window's list is {"shell": [...], "wam": [...], ...} (fresh-mac-installed.py); an answer in no shape it reads is
+# "shape" (TEST-FAULT below), never "nothing installed" (try-wizard#419: the old reader missed "shell"/"wam").
+installed_ids() { curl -s -m 30 "$U/wizard-os-home/store-data/wizard/v1/installed-apps" | tee "$EV/installed-apps.json" \
+  | python3 "$HERE/tools/fresh-mac-installed.py" 2>/dev/null; }
+shows_installed() { IDS=$(installed_ids); [[ " $IDS " == *" $1 "* ]]; }
+not_installed() {   # not_installed <step> <detail>: FAIL, or TEST-FAULT when the window's list was unreadable
+  if [ "$IDS" = shape ]; then result "$1" TEST-FAULT "the window's installed-apps answered in a shape this test does not read (see installed-apps.json)"
+  else result "$1" FAIL "$2"; fi
+}
 t=$(now); IE=""
 for try in 1 2; do   # Get, and once more if it did not take
   as_wizard "/home/wizard/.local/bin/wam install $STORE_APP; echo install_exit=\$?" >> "$EV/install-app.log" 2>&1
@@ -500,11 +503,11 @@ done
 if [ "$IE" = 0 ] && fmw_until 180 5 shows_installed "$STORE_APP"; then
   result install-app PASS "$STORE_APP installed in $(since "$t")s and shows as installed in the window"
 else
-  result install-app FAIL "wam install $STORE_APP exit ${IE:-none}; installed in the window: ${IDS:-nothing}"
+  not_installed install-app "wam install $STORE_APP exit ${IE:-none}; installed in the window: ${IDS:-nothing}"
 fi
 
 # ---- messenger ----
 fmw_until 300 10 shows_installed messenger && result messenger PASS "Messenger is installed on the fresh Wizard" \
-  || result messenger FAIL "Messenger is not installed on the fresh Wizard after 5 min (installed: ${IDS:-nothing})"
+  || not_installed messenger "Messenger is not installed on the fresh Wizard after 5 min (installed: ${IDS:-nothing})"
 snap 8-end
 finish
