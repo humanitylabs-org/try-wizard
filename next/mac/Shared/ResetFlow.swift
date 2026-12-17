@@ -14,7 +14,11 @@ enum WizardReset {
     enum Choice { case cancel, backUp, erase(trash: Bool) }
 
     /// The plan for this Mac right now: resolved paths, the folders as they are.
-    static func currentPlan() -> WizardResetPlan.Plan {
+    static func currentPlan() -> WizardResetPlan.Plan { WizardResetPlan.plan(currentFacts()) }
+    /// Uninstall WizardOS…: Reset's plan plus the old Wizard data folder (the aiwizards.com/mac uninstall list).
+    static func currentUninstallPlan() -> WizardResetPlan.Plan { WizardResetPlan.uninstallPlan(currentFacts()) }
+
+    static func currentFacts() -> WizardResetPlan.Facts {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
         let support = WizardShared.supportDir.resolvingSymlinksInPath()
@@ -28,7 +32,7 @@ enum WizardReset {
             filesFolder: WizardShared.filesFolder?.resolvingSymlinksInPath(),
             supportEntries: (try? fm.contentsOfDirectory(atPath: support.path)) ?? [],
             libraryEntries: entries)
-        return WizardResetPlan.plan(facts)
+        return facts
     }
 
     /// Starts the detached eraser; it waits for `pids` to exit first. False = it couldn't start (nothing erased).
@@ -52,6 +56,49 @@ enum WizardReset {
         do { try FileManager.default.trashItem(at: app, resultingItemURL: nil); return true }
         catch { NSLog("Wizard reset: couldn't move \(app.path) to the Trash: \(error)"); return false }
     }
+
+    /// Uninstall: moves every copy of the app the aiwizards.com/mac uninstall removes (and the Dock launchers) to
+    /// the Trash. Returns what stayed (couldn't be moved, e.g. a copy in /Applications this user can't change).
+    @discardableResult
+    static func trashForUninstall(running: URL) -> [URL] {
+        let fm = FileManager.default
+        var left: [URL] = []
+        for url in WizardResetPlan.uninstallTrash(home: fm.homeDirectoryForCurrentUser, running: running)
+        where fm.fileExists(atPath: url.path) {
+            do { try fm.trashItem(at: url, resultingItemURL: nil) }
+            catch { NSLog("Wizard uninstall: couldn't move \(url.path) to the Trash: \(error)"); left.append(url) }
+        }
+        return left
+    }
+
+    /// Uninstall WizardOS…, right under Reset WizardOS… (both last in the menu, no shortcut).
+    @MainActor static func addUninstallMenuItem(to menu: NSMenu, target: AnyObject, action: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: "Uninstall \(WizardOSName.text)…", action: action, keyEquivalent: "")
+        item.target = target
+        menu.addItem(item)
+        return item
+    }
+
+    /// The one clear confirmation: what goes, what stays. Cancel is the default (Return and Esc never uninstall).
+    @MainActor static func confirmUninstall(window: NSWindow?, localWizard: Bool, done: @escaping (Bool) -> Void) {
+        let name = WizardOSName.text
+        let a = NSAlert()
+        a.alertStyle = .critical
+        a.messageText = "Uninstall \(name) from this Mac?"
+        a.informativeText = WizardResetPlan.uninstallWarning(
+            localWizard: localWizard, filesFolder: WizardShared.activeSharedFolder.map { ($0.path as NSString).abbreviatingWithTildeInPath })
+        let cancel = a.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\r"
+        let go = a.addButton(withTitle: "Uninstall")
+        go.hasDestructiveAction = true
+        go.keyEquivalent = ""
+        uninstallAlert = a
+        let finish = { (r: NSApplication.ModalResponse) in uninstallAlert = nil; done(r == .alertSecondButtonReturn) }
+        if let window { a.beginSheetModal(for: window) { finish($0) } }
+        else { NSApp.activate(ignoringOtherApps: true); finish(a.runModal()) }
+    }
+    /// The Uninstall alert on screen now (QA hooks).
+    @MainActor static var uninstallAlert: NSAlert?
 
     @MainActor static func tell(_ title: String, _ text: String, window: NSWindow?) {
         let a = NSAlert(); a.messageText = title; a.informativeText = text; a.addButton(withTitle: "OK")
