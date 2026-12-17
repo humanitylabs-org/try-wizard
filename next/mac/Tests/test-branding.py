@@ -86,6 +86,7 @@ class BrandTests(unittest.TestCase):
             ('Shared/Shared.swift', '"Wizard MVP"'): 1,        # Application Support data folder: never moved
             ('Shared/Shared.swift', '"wizard mvp"'): 1,        # recognises the old automatic Documents share
             ('Shared/BundleName.swift', '"Wizard MVP.app"'): 1,  # recognises the old .app name to rename it
+            ('Shared/ResetPlan.swift', '"Wizard MVP.app"'): 1,   # Uninstall WizardOS removes the old .app too
         }
         seen = {}
         bad = []
