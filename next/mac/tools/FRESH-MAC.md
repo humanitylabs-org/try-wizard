@@ -39,7 +39,9 @@ messenger). Guest-side scenarios for the same flow are `next/guest/fresh-guest-s
 - **Brain and first chat like an owner** (try-wizard#425, `next/mac/tools/fresh-mac-first-chat.py`, tested on Linux by
   `tests/test-fresh-mac-first-chat.py`). Brain: a test Claude account's `claude setup-token` (starts `sk-ant-oat`) in
   the repository secret `WIZARD_QA_ANTHROPIC_KEY` connects through setup's Claude sign-in hand-over
-  (`/api/brain/claude/token`, what the Mac sends after the owner signs in to Claude); an API key there (or
+  (`/api/brain/claude/token`, what the Mac sends after the owner signs in to Claude). The secret may hold one sign-in
+  per line, one per Claude account: each run asks each for its usage and uses the one with most left, so a used-up,
+  cancelled or signed-out account is skipped (all refused: brain is BLOCKED and says so). An API key there (or
   `WIZARD_QA_OPENROUTER_KEY`) uses "Use an API key". Chat: Start chatting, then one message into that first chat the
   way Wizard UX sends it (an Agent Service run, from inside the guest with the shell token). It passes only when the
   run completes with a real reply; a run that ends failed ("Needs retry") is a FAIL naming the run's error. No
