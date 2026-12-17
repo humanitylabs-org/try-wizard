@@ -379,10 +379,11 @@ fi
 
 # ---- brain ----
 # Claude connects the way an owner connects it (try-wizard#425): a Claude subscription sign-in (`claude setup-token` on
-# a test Claude account, in the secret WIZARD_QA_ANTHROPIC_KEY) goes through setup's Claude sign-in
-# hand-over, the path the Mac app takes after the owner signs in; an API key still goes through "Use an API key".
+# a test Claude account, in the secret WIZARD_QA_ANTHROPIC_KEY; several, one per line, and the one with most usage left
+# is used) goes through setup's Claude sign-in hand-over, the path the Mac app takes after the owner signs in; an API key still goes through "Use an API key".
 FIRST_CHAT="$HERE/tools/fresh-mac-first-chat.py"
-if BREQ=$(python3 "$FIRST_CHAT" brain-request); then
+BREQ=$(python3 "$FIRST_CHAT" brain-request 2>"$EV/brain-request.err"); BREQ_RC=$?
+if [ $BREQ_RC = 0 ]; then
   t=$(now)
   BPATH=$(printf '%s' "$BREQ" | python3 -c 'import json,sys;print(json.load(sys.stdin)["path"])')
   BHOW=$(printf '%s' "$BREQ" | python3 -c 'import json,sys;print(json.load(sys.stdin)["how"])')
@@ -399,6 +400,8 @@ if BREQ=$(python3 "$FIRST_CHAT" brain-request); then
   done
   [ -n "$RP" ] && result brain PASS "brain '$BL' ($BHOW) answered the wake-up check in $(since "$t")s: $RP" \
                || { result brain FAIL "brain '$BL' ($BHOW): no wake-up reply after $(since "$t")s ${VE:+($VE)}"; snap 5-brain-failure; }
+elif [ $BREQ_RC = 3 ]; then
+  result brain BLOCKED "$(head -c 300 "$EV/brain-request.err"): sign in again with \`claude setup-token\` on an account with usage left and add it as a line in the repository secret WIZARD_QA_ANTHROPIC_KEY"
 else
   result brain BLOCKED "no brain key on this runner: put a test Claude account's \`claude setup-token\` (or an API key) in the repository secret WIZARD_QA_ANTHROPIC_KEY (or WIZARD_QA_OPENROUTER_KEY), so setup's brain step could not be tried"
 fi
@@ -457,7 +460,7 @@ if grep -q '"step": "brain", "verdict": "PASS"' "$RES"; then
   fi
   qa reload; sleep 8; snap 7-wizard-ux
 elif grep -q '"step": "brain", "verdict": "BLOCKED"' "$RES"; then
-  result chat BLOCKED "not tried: no brain key on this runner"
+  result chat BLOCKED "not tried: no usable brain key on this runner"
 else
   result chat FAIL "not tried: setup cannot finish without a working brain"
 fi

@@ -24,8 +24,46 @@ CHECK = ROOT / 'next/mac/tools/fresh-mac-check.sh'
 OAT = 'sk-ant-oat01-' + 'x' * 20
 
 
+class FakeUsage:
+    """Anthropic's messages API as the rotation asks it: per token, a status code and how much is used."""
+
+    def __init__(self, answers):
+        self.answers, self.asked = answers, []
+        svc = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                tok = self.headers['Authorization'].split(' ', 1)[1]
+                svc.asked.append(tok)
+                code, used = svc.answers.get(tok, (401, None))
+                self.send_response(code)
+                if used is not None:
+                    self.send_header('anthropic-ratelimit-unified-7d-utilization', str(used))
+                    self.send_header('anthropic-ratelimit-unified-status', 'allowed' if used < 1 else 'rejected')
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+        self.httpd = http.server.HTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f'http://127.0.0.1:{self.httpd.server_port}/v1/messages'
+
+    def close(self):
+        self.httpd.shutdown()
+
+
 def brain(**env):
     clean = {k: v for k, v in os.environ.items() if not k.startswith('WIZARD_QA_')}
+    if 'WIZARD_QA_ANTHROPIC_PROBE_URL' not in env and 'oat' in env.get('WIZARD_QA_ANTHROPIC_KEY', ''):
+        fake = FakeUsage({t: (200, 0.1) for t in env['WIZARD_QA_ANTHROPIC_KEY'].split()})
+        try:
+            return brain(WIZARD_QA_ANTHROPIC_PROBE_URL=fake.url, **env)
+        finally:
+            fake.close()
     r = subprocess.run(['python3', str(HELPER), 'brain-request'], env={**clean, **env}, capture_output=True, text=True)
     return r.returncode, (json.loads(r.stdout) if r.stdout.strip() else None)
 
@@ -43,12 +81,45 @@ class BrainRequest(unittest.TestCase):
         rc, req = brain(WIZARD_QA_OPENROUTER_KEY='sk-or-key')
         self.assertEqual(req['body']['provider'], 'openrouter')
 
+    def test_several_sign_ins_use_the_one_with_most_usage_left(self):
+        a, b, c, d = (OAT + n for n in 'abcd')
+        fake = FakeUsage({a: (200, 0.9), b: (429, 1.0), c: (200, 0.2), d: (401, None)})
+        try:
+            rc, req = brain(WIZARD_QA_ANTHROPIC_KEY=f'{a}\n{b}\n{c}\n{d}\n', WIZARD_QA_ANTHROPIC_PROBE_URL=fake.url)
+        finally:
+            fake.close()
+        self.assertEqual((rc, req['body']), (0, {'token': c}))
+        self.assertIn('of 4', req['how'])
+        self.assertEqual(sorted(fake.asked), sorted([a, b, c, d]))
+
+    def test_a_used_up_or_cancelled_account_is_skipped(self):
+        a, b = OAT + 'a', OAT + 'b'
+        fake = FakeUsage({a: (429, 1.0), b: (200, 0.95)})
+        try:
+            rc, req = brain(WIZARD_QA_ANTHROPIC_KEY=f'{a}\n{b}', WIZARD_QA_ANTHROPIC_PROBE_URL=fake.url)
+        finally:
+            fake.close()
+        self.assertEqual((rc, req['body']), (0, {'token': b}))
+
+    def test_every_sign_in_refused_is_exit_3(self):
+        a, b = OAT + 'a', OAT + 'b'
+        fake = FakeUsage({a: (429, 1.0), b: (401, None)})
+        try:
+            self.assertEqual(brain(WIZARD_QA_ANTHROPIC_KEY=f'{a} {b}', WIZARD_QA_ANTHROPIC_PROBE_URL=fake.url), (3, None))
+        finally:
+            fake.close()
+
+    def test_unreachable_usage_still_tries_a_sign_in(self):
+        rc, req = brain(WIZARD_QA_ANTHROPIC_KEY=OAT, WIZARD_QA_ANTHROPIC_PROBE_URL='http://127.0.0.1:9/v1/messages')
+        self.assertEqual((rc, req['body']), (0, {'token': OAT}))
+
     def test_no_credential_is_exit_1(self):
         self.assertEqual(brain(), (1, None))
 
     def test_the_check_script_uses_it_and_keeps_secrets_off_argv(self):
         src = CHECK.read_text()
-        self.assertIn('BREQ=$(python3 "$FIRST_CHAT" brain-request)', src)
+        self.assertIn('BREQ=$(python3 "$FIRST_CHAT" brain-request 2>"$EV/brain-request.err")', src)
+        self.assertIn('elif [ $BREQ_RC = 3 ]', src)
         self.assertIn('fmw_post 600 "$BPATH" "$BODY"', src)
         self.assertNotIn('"key":a or os.environ', src)
         self.assertIn('claude setup-token', src[src.index('result brain BLOCKED'):][:300])

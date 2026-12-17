@@ -7,6 +7,10 @@
       the repository secret WIZARD_QA_ANTHROPIC_KEY goes through setup's own Claude sign-in hand-over
       (POST /api/brain/claude/token: what the Mac app sends after the owner signs in to Claude); an Anthropic or
       OpenRouter API key goes through "Use an API key" (POST /api/brain). Exit 1 when there is none.
+      The secret may hold several Claude sign-ins, one per line (one per Claude account, Miguel 17 Dec 2026): each is
+      asked once for its usage (a 1-token message; the answer's rate-limit headers) and the one with the most left is
+      used, so a used-up, cancelled or signed-out account is skipped and the rest keep working. Exit 3 when every
+      sign-in is refused (used up or signed out); a sign-in that cannot be asked (no network) is still tried.
 
   fresh-mac-first-chat.py send <session id> [seconds]
       In the guest (qa-guest.sh, as root). Sends one message into the owner's first chat the way Wizard UX does (the
@@ -36,15 +40,62 @@ NOT_A_REPLY = re.compile(r"Provider said:|\b(?:HTTP\s*)?40[13]\b|invalid[ _-]?(?
                          r"^\s*(?:error|api call failed)\b", re.IGNORECASE)
 
 
+PROBE_URL = os.environ.get("WIZARD_QA_ANTHROPIC_PROBE_URL", "https://api.anthropic.com/v1/messages")
+
+
+def sign_in_headroom(token):
+    """How much of one Claude sign-in's usage is left, 0..1; 0 when refused (used up, cancelled or signed out);
+    None when it could not be asked (it is still tried, after the ones known to have room)."""
+    body = json.dumps({"model": "claude-haiku-4-5", "max_tokens": 1,
+                       "system": "You are Claude Code, Anthropic's official CLI for Claude.",
+                       "messages": [{"role": "user", "content": "hi"}]}).encode()
+    req = urllib.request.Request(PROBE_URL, data=body, method="POST", headers={
+        "Authorization": "Bearer " + token, "anthropic-version": "2023-06-01",
+        "anthropic-beta": "oauth-2025-04-20", "content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            h = r.headers
+    except urllib.error.HTTPError as e:
+        return 0.0 if e.code in (401, 403, 429) else None
+    except Exception:
+        return None
+    used = []
+    for k in ("5h", "7d"):
+        try:
+            used.append(float(h.get(f"anthropic-ratelimit-unified-{k}-utilization")))
+        except (TypeError, ValueError):
+            pass
+    if (h.get("anthropic-ratelimit-unified-status") or "allowed") not in ("allowed", "allowed_warning"):
+        return 0.0
+    return max(0.0, 1.0 - max(used)) if used else 1.0
+
+
+def pick_claude_sign_in(tokens):
+    """The sign-in with the most usage left; None when every one is refused."""
+    rated = [(sign_in_headroom(t), i, t) for i, t in enumerate(tokens)]
+    known = sorted((h, -i, t) for h, i, t in rated if h)
+    if known:
+        return known[-1][2], len(tokens)
+    unknown = [t for h, i, t in rated if h is None]
+    return (unknown[0] if unknown else None), len(tokens)
+
+
 def brain_request():
     claude = ""
     anthropic = os.environ.get("WIZARD_QA_ANTHROPIC_KEY", "").strip()
     openrouter = os.environ.get("WIZARD_QA_OPENROUTER_KEY", "").strip()
-    if anthropic.startswith("sk-ant-oat"):
-        claude, anthropic = anthropic, ""
+    keys = re.split(r"[\s,]+", anthropic) if anthropic else []
+    oats = [k for k in keys if k.startswith("sk-ant-oat")]
+    if oats:
+        claude, n = pick_claude_sign_in(oats)
+        anthropic = ""
+        if not claude:
+            print(f"all {n} Claude sign-ins were refused (used up, cancelled or signed out)", file=sys.stderr)
+            return 3
     if claude:
         out = {"path": "/api/brain/claude/token", "body": {"token": claude},
-               "how": "Claude sign-in (the Mac's hand-over after the owner signs in to Claude)"}
+               "how": "Claude sign-in (the Mac's hand-over after the owner signs in to Claude)"
+                      + (f", the one with most usage left of {n}" if n > 1 else "")}
     elif anthropic or openrouter:
         out = {"path": "/api/brain",
                "body": {"kind": "apikey", "provider": "anthropic" if anthropic else "openrouter",
