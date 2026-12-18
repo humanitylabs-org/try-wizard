@@ -55,7 +55,7 @@ elif tool == "hdiutil":
             if m == str(mnt):
                 d = pathlib.Path(img + ".d"); shutil.rmtree(d); copy(mnt, d)
         for c in list(mnt.iterdir()):
-            shutil.rmtree(c) if c.is_dir() else c.unlink()
+            c.unlink() if c.is_symlink() or not c.is_dir() else shutil.rmtree(c)
 elif tool == "SetFile":
     assert args[:2] == ["-a", "C"], args
     pathlib.Path(args[2], ".custom-icon-flag").write_text("C")
