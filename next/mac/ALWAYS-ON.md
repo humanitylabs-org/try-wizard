@@ -24,8 +24,11 @@ WizardOS is up.
    that 90 s stop.
 3. **FileVault, asked once** when it is on:
    - *Keep FileVault On*: WizardOS comes back by itself after restarts for macOS updates (macOS unlocks the disk and
-     logs back in for its own updates). After a power cut, or a restart the owner starts, the Mac waits at the
-     FileVault screen for the password.
+     logs back in for its own updates) and after **Restart This Mac…** in the Run 24/7 section: macOS's authenticated
+     restart (`fdesetup authrestart`), which unlocks FileVault once for that restart and logs the owner back in, so the
+     agent starts the Host. The owner types his password in the app's secure field; it goes only to the stdin of
+     `sudo` (`-S -k`) and fdesetup's input plist (never a command line, a log or a file), and WizardOS stops cleanly
+     first. After a power cut, or a restart from the Apple menu, the Mac waits at the FileVault screen for the password.
    - *Turn It Off in System Settings…*: opens Privacy & Security › FileVault. The owner turns it off himself (macOS
      asks for his password), then turns on automatic login in Users & Groups. WizardOS never turns FileVault off and
      never handles the password.
@@ -38,7 +41,9 @@ WizardOS is up.
 One admin prompt puts the saved `pmset` values back (check with `pmset -g`), the agent is unregistered (its Host stops
 WizardOS cleanly; the app starts the Host again the usual way) and `always-on.json` is removed. FileVault and automatic
 login are the owner's own settings: if he changed them for Run 24/7 the app reminds him where to change them back.
-Reset and Uninstall remove the agent before they stop the Host.
+Reset and Uninstall remove the agent before they stop the Host, and put the saved `pmset` values back (one admin prompt)
+before they erase the folder that holds them; a reset that doesn't go ahead registers the agent again. If Run 24/7 is
+still on when its switch is turned off, the section stays in Settings so it can be turned off.
 
 ## Why an agent and automatic login, not a root LaunchDaemon
 
@@ -53,7 +58,7 @@ Reset and Uninstall remove the agent before they stop the Host.
 ## Done when (real Apple-silicon Mac mini)
 
 - Restart with nobody at the Mac: WizardOS is back and the phone reconnects within 2 minutes (FileVault off and
-  automatic login on; with FileVault kept on, after the password at the FileVault screen).
+  automatic login on: any restart; FileVault kept on: Restart This Mac…, the authenticated restart).
 - Power pulled and plugged back in: back with no keyboard or screen (FileVault off), or after the password (kept on).
 - A macOS update that restarts the Mac: back by itself either way.
 - Turning it off: `pmset -g` shows the sleep and autorestart values from before.

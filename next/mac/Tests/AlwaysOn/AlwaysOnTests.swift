@@ -133,4 +133,25 @@ final class AlwaysOnTests: XCTestCase {
         XCTAssertTrue(A.fileVaultQuestion.contains("anyone who takes this Mac could read its disk"))
         XCTAssertGreaterThan(A.exitTimeOut, 90, "launchd must wait longer than the Host's clean 90 s stop")
     }
+
+    func testAuthenticatedRestartInputIsThePasswordLineThenThePlist() throws {
+        let data = try XCTUnwrap(A.authRestartInput(user: "owner", password: "p<&>\"'w"))
+        let text = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(text.hasPrefix("p<&>\"'w\n<?xml"), "sudo reads the first line, fdesetup the plist after it")
+        let plistData = data.suffix(from: data.firstIndex(of: UInt8(ascii: "\n"))! + 1)
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(plistData), format: nil) as? [String: String])
+        XCTAssertEqual(plist, ["Username": "owner", "Password": "p<&>\"'w"], "escaped, read back exactly")
+        XCTAssertNil(A.authRestartInput(user: "owner", password: ""))
+        XCTAssertNil(A.authRestartInput(user: "", password: "x"))
+        XCTAssertNil(A.authRestartInput(user: "owner", password: "a\nb"), "a second line would reach fdesetup")
+        XCTAssertEqual(A.authRestartArguments.prefix(2), ["-S", "-k"], "always read the password, never a cached ticket")
+        XCTAssertTrue(A.authRestartArguments.contains("-inputplist"))
+    }
+
+    func testAuthenticatedRestartRefusalsInPlainWords() {
+        XCTAssertEqual(A.authRestartRefusal("Sorry, try again.\nsudo: 1 incorrect password attempt"), "That password didn't work. Nothing was restarted.")
+        XCTAssertTrue(A.authRestartRefusal("owner is not in the sudoers file.").contains("isn't an administrator"))
+        XCTAssertEqual(A.authRestartRefusal(" Error: something \n"), "macOS said: Error: something")
+        XCTAssertTrue(A.status(facts(fileVault: true, autoLogin: nil, choice: .keep)).missing[0].contains("Restart This Mac"))
+    }
 }

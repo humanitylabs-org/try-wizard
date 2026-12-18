@@ -143,7 +143,7 @@ enum WizardAlwaysOn {
             fileVaultWaits = true
             add(f.choice == .off
                 ? "FileVault is still on: after a restart or power cut this Mac waits for your password before WizardOS can start. Turn it off in System Settings › Privacy & Security › FileVault."
-                : "You kept FileVault on, so after a power cut (or a restart you start yourself) this Mac waits for your password at the Mac before WizardOS can start. Restarts for macOS updates come back by themselves.",
+                : "You kept FileVault on, so after a power cut or a restart from the Apple menu this Mac waits for your password at the Mac before WizardOS can start. Restarts for macOS updates, and Restart This Mac… here, come back by themselves.",
                 .fileVault)
         } else if f.fileVaultOn == false, f.autoLoginUser != f.me {
             add("Automatic login is off, so after a restart this Mac waits at the login window. Turn on “Automatically log in as \(f.me)” in System Settings › Users & Groups.", .usersAndGroups)
@@ -165,6 +165,37 @@ enum WizardAlwaysOn {
         if t.contains("filevault is off") { return false }
         return nil
     }
+
+    // MARK: A planned restart with FileVault on (macOS's authenticated restart)
+
+    /// `sudo -S -k`: the password always comes from stdin (never a cached sudo ticket, so the first line is always read);
+    /// fdesetup then reads Username/Password from the plist after it and restarts at once, unlocking FileVault once.
+    static let authRestartArguments = ["-S", "-k", "-p", "", "/usr/bin/fdesetup", "authrestart", "-delayminutes", "0", "-inputplist"]
+
+    /// What goes to sudo's stdin: the password line, then fdesetup's plist. nil = nothing to send.
+    static func authRestartInput(user: String, password: String) -> Data? {
+        guard !user.isEmpty, !password.isEmpty, !password.contains("\n"), !password.contains("\r"),
+              let plist = try? PropertyListSerialization.data(fromPropertyList: ["Username": user, "Password": password],
+                                                               format: .xml, options: 0) else { return nil }
+        return Data((password + "\n").utf8) + plist
+    }
+
+    /// sudo's or fdesetup's refusal, in the owner's words.
+    static func authRestartRefusal(_ stderr: String) -> String {
+        let t = stderr.lowercased()
+        if t.contains("incorrect password") || t.contains("sorry, try again") || t.contains("password attempt") {
+            return "That password didn't work. Nothing was restarted."
+        }
+        if t.contains("not in the sudoers") { return "This Mac account isn't an administrator, so it can't restart this way." }
+        if t.contains("authrestart") && t.contains("not supported") { return "This Mac doesn't support restarting without the FileVault screen." }
+        return "macOS said: " + stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static let restartTitle = "Restart this Mac without the FileVault screen?"
+    static let restartText = """
+    Your password unlocks FileVault once, for this restart only (macOS forgets it as the Mac starts, and WizardOS never \
+    saves it), so the Mac starts and logs you back in by itself and WizardOS comes back. WizardOS stops cleanly first.
+    """
 
     // MARK: Words the owner reads
 

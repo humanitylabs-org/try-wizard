@@ -17,6 +17,7 @@ final class WizardAlwaysOnSettings: NSObject {
     private let missing = NSTextField(wrappingLabelWithString: "")
     private let fixButton = NSButton(title: "", target: nil, action: nil)
     private let choiceButton = NSButton(title: "FileVault choice…", target: nil, action: nil)
+    private let restartButton = NSButton(title: "Restart This Mac…", target: nil, action: nil)
     private var fix: A.Fix?
     private var busy = false
 
@@ -49,7 +50,9 @@ final class WizardAlwaysOnSettings: NSObject {
         missing.font = .systemFont(ofSize: 11)
         fixButton.target = self; fixButton.action = #selector(fixIt(_:))
         choiceButton.target = self; choiceButton.action = #selector(changeChoice(_:))
-        let buttons = NSStackView(views: [fixButton, choiceButton])
+        restartButton.target = self; restartButton.action = #selector(restartMac(_:))
+        restartButton.isHidden = true
+        let buttons = NSStackView(views: [fixButton, restartButton, choiceButton])
         buttons.orientation = .horizontal
         let stack = NSStackView(views: [heading, intro, toggle, status, missing, buttons])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 8
@@ -69,14 +72,14 @@ final class WizardAlwaysOnSettings: NSObject {
         choiceButton.isHidden = !on
         guard on else {
             status.stringValue = "Off. This Mac sleeps and starts up the way macOS normally does."
-            missing.isHidden = true; fixButton.isHidden = true
+            missing.isHidden = true; fixButton.isHidden = true; restartButton.isHidden = true
             return
         }
         status.stringValue = "Checking…"
         let agent = Self.agentState(Self.agent.status)
         Task.detached(priority: .userInitiated) {
             let facts = Self.readFacts(agent: agent, choice: saved?.fileVault)
-            await MainActor.run { self.show(WizardAlwaysOn.status(facts)) }
+            await MainActor.run { self.show(WizardAlwaysOn.status(facts), fileVaultOn: facts.fileVaultOn == true) }
         }
     }
 
@@ -90,7 +93,7 @@ final class WizardAlwaysOnSettings: NSObject {
                                     me: NSUserName(), choice: choice)
     }
 
-    private func show(_ s: WizardAlwaysOn.Status) {
+    private func show(_ s: WizardAlwaysOn.Status, fileVaultOn: Bool) {
         guard Self.saved?.on == true else { refresh(); return }
         status.stringValue = s.headline
         missing.stringValue = s.missing.map { "• " + $0 }.joined(separator: "\n")
@@ -104,6 +107,8 @@ final class WizardAlwaysOnSettings: NSObject {
         case nil: fixButton.title = ""
         }
         fixButton.isHidden = s.fix == nil || (s.fix == .fileVault && Self.saved?.fileVault == .keep)
+        // FileVault on: a restart the owner plans comes back by itself through macOS's authenticated restart.
+        restartButton.isHidden = !fileVaultOn
         NSLog("Wizard: Run 24/7 status: \(s.headline) \(s.missing.joined(separator: " | "))")
     }
 
@@ -217,6 +222,12 @@ final class WizardAlwaysOnSettings: NSObject {
         }
     }
 
+    /// A Reset that didn't go ahead after it removed the agent: Run 24/7 is still on, so register it again.
+    static func restoreAgentIfOn() {
+        guard saved?.on == true, agent.status != .enabled else { return }
+        do { try agent.register() } catch { NSLog("Wizard: Run 24/7 agent register failed: \(error)") }
+    }
+
     /// Reset and Uninstall erase the folder that holds the values from before: put them back first. go = carry on.
     /// When the admin prompt is cancelled or fails, the owner sees the one command that does it and chooses.
     static func restoreBeforeErase(window: NSWindow?, _ then: @escaping (Bool) -> Void) {
@@ -238,6 +249,43 @@ final class WizardAlwaysOnSettings: NSObject {
                 then(alert.runModal() == .alertFirstButtonReturn)
             }
         }
+    }
+
+    // MARK: A planned restart with FileVault on
+
+    @objc private func restartMac(_ sender: Any?) {
+        let alert = NSAlert()
+        alert.messageText = A.restartTitle
+        alert.informativeText = A.restartText
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.placeholderString = "Password for \(NSUserName())"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Restart")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        let go = alert.runModal() == .alertFirstButtonReturn
+        let input = A.authRestartInput(user: NSUserName(), password: field.stringValue)
+        field.stringValue = ""
+        guard go, let input else { return }
+        status.stringValue = "Stopping WizardOS cleanly, then restarting this Mac…"
+        restartButton.isEnabled = false
+        HostControl.send("stop")
+        Task { @MainActor in
+            // WizardOS powers off cleanly first (the Host's own stop budget is 90 s).
+            for _ in 0..<100 where Self.wizardRunning() { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+            let refusal = await Task.detached(priority: .userInitiated) { Self.authRestart(input) }.value
+            guard let refusal else { NSLog("Wizard: Run 24/7: authenticated restart started"); return }
+            HostControl.send("start")
+            self.restartButton.isEnabled = true
+            self.refresh()
+            WizardReset.tell("This Mac didn't restart", refusal, window: self.view?.window)
+        }
+    }
+
+    nonisolated static func wizardRunning() -> Bool {
+        let state = WizardUpdate.json(WizardShared.statusFile)["state"] as? String
+        return HostControl.isRunning && ["starting", "running", "stopping"].contains(state ?? "")
     }
 
     // MARK: FileVault, asked once
@@ -308,12 +356,7 @@ final class WizardAlwaysOnSettings: NSObject {
     // MARK: System calls
 
     nonisolated static func run(_ tool: String, _ args: [String]) -> String {
-        let p = Process(); p.executableURL = URL(fileURLWithPath: tool); p.arguments = args
-        let out = Pipe(); p.standardOutput = out; p.standardError = out
-        do { try p.run() } catch { return "" }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return String(decoding: data, as: UTF8.self)
+        WizardBoundedProcess.run(tool, args, timeout: 10).output
     }
 
     /// Runs one fixed command as an administrator (macOS asks for the password). nil = done, "cancelled", or why not.
@@ -334,11 +377,23 @@ final class WizardAlwaysOnSettings: NSObject {
     /// With Run 24/7 on, Wizard Host is started through launchd (so launchd restarts it after a crash). false = the
     /// caller starts it the usual way.
     nonisolated static func kickstartHost() -> Bool {
-        let out = Process(); out.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        out.arguments = ["kickstart", "gui/\(getuid())/\(WizardAlwaysOn.agentLabel)"]
-        out.standardOutput = Pipe(); out.standardError = Pipe()
-        do { try out.run() } catch { return false }
-        out.waitUntilExit()
-        return out.terminationStatus == 0
+        WizardBoundedProcess.run("/bin/launchctl", ["kickstart", "gui/\(getuid())/\(WizardAlwaysOn.agentLabel)"], timeout: 5).status == 0
+    }
+
+    /// The authenticated restart: sudo reads the owner's password from the first line, fdesetup the plist after it.
+    /// Nothing goes on a command line or to disk. nil = restarting; else why not.
+    nonisolated static func authRestart(_ input: Data) -> String? {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo"); p.arguments = WizardAlwaysOn.authRestartArguments
+        let stdin = Pipe(), err = Pipe()
+        p.standardInput = stdin; p.standardError = err; p.standardOutput = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
+        do { try p.run() } catch { return error.localizedDescription }
+        stdin.fileHandleForWriting.write(input)
+        try? stdin.fileHandleForWriting.close()
+        if exited.wait(timeout: .now() + 60) == .timedOut { p.terminate(); return "macOS didn't answer." }
+        if p.terminationStatus == 0 { return nil }
+        let text = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        return WizardAlwaysOn.authRestartRefusal(text)
     }
 }

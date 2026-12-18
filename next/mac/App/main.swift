@@ -2700,14 +2700,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @MainActor func runReset(trash: Bool, uninstall: Bool = false) {
-        // try-wizard#453: Run 24/7's saved sleep and power-failure settings live in the folder this erases: put them
-        // back first (one admin prompt; nothing happens when Run 24/7 was never turned on).
-        WizardAlwaysOnSettings.restoreBeforeErase(window: controller.window) { [weak self] go in
-            if go { self?.runResetNow(trash: trash, uninstall: uninstall) }
-        }
-    }
-
-    @MainActor private func runResetNow(trash: Bool, uninstall: Bool) {
         let name = WizardOSName.text
         let verb = uninstall ? "uninstalled" : "reset"
         if let why = resetRefusal() { WizardReset.tell("\(name) can't be \(verb) right now", why, window: controller.window); return }
@@ -2720,6 +2712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             if let refusal {
                 WizardReset.active = false
+                WizardAlwaysOnSettings.restoreAgentIfOn()
                 self.controller.begin()
                 WizardReset.tell("\(name) wasn't \(verb)", refusal + "\n\nNothing was erased.", window: self.controller.window)
                 return
@@ -2727,22 +2720,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // An older build may have registered the Host as a login item: make sure it can't start again.
             let login = SMAppService.loginItem(identifier: WizardShared.hostBundleID)
             if login.status == .enabled || login.status == .requiresApproval { try? login.unregister() }
-            if uninstall { WizardDockApps.shared.removeAllFromDock() }
-            self.controller.showOverlay(title, "Erasing this Mac's \(name) data…", spinning: true)
-            let plan = uninstall ? WizardReset.currentUninstallPlan() : WizardReset.currentPlan()
-            // Let WebKit drop its own website data first, so nothing is written back while the app quits.
-            WKWebsiteDataStore.default().removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {
-                guard WizardReset.launchEraser(plan, waitFor: [getpid()]) else {
+            // try-wizard#453: Run 24/7's saved sleep and power-failure settings live in the folder this erases: put
+            // them back first (one admin prompt; nothing happens when Run 24/7 was never turned on).
+            WizardAlwaysOnSettings.restoreBeforeErase(window: self.controller.window) { go in
+                guard go else {
                     WizardReset.active = false
+                    WizardAlwaysOnSettings.restoreAgentIfOn()
                     self.controller.begin()
-                    WizardReset.tell("\(name) wasn't \(verb)", "The eraser couldn't start. Nothing was erased.", window: self.controller.window)
+                    WizardReset.tell("\(name) wasn't \(verb)", "Nothing was erased.", window: self.controller.window)
                     return
                 }
-                if uninstall { WizardReset.trashForUninstall(running: Bundle.main.bundleURL) }
-                else if trash { WizardReset.trashApp(Bundle.main.bundleURL) }
-                CapsLockRemap.removeBeforeQuit()
-                NSLog("Wizard: \(verb); quitting so the eraser can finish")
-                exit(0)
+                if uninstall { WizardDockApps.shared.removeAllFromDock() }
+                self.controller.showOverlay(title, "Erasing this Mac's \(name) data…", spinning: true)
+                let plan = uninstall ? WizardReset.currentUninstallPlan() : WizardReset.currentPlan()
+                // Let WebKit drop its own website data first, so nothing is written back while the app quits.
+                WKWebsiteDataStore.default().removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {
+                    guard WizardReset.launchEraser(plan, waitFor: [getpid()]) else {
+                        WizardReset.active = false
+                        self.controller.begin()
+                        WizardReset.tell("\(name) wasn't \(verb)", "The eraser couldn't start. Nothing was erased.", window: self.controller.window)
+                        return
+                    }
+                    if uninstall { WizardReset.trashForUninstall(running: Bundle.main.bundleURL) }
+                    else if trash { WizardReset.trashApp(Bundle.main.bundleURL) }
+                    CapsLockRemap.removeBeforeQuit()
+                    NSLog("Wizard: \(verb); quitting so the eraser can finish")
+                    exit(0)
+                }
             }
         }
     }

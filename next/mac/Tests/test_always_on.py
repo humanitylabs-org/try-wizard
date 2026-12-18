@@ -80,7 +80,8 @@ class AlwaysOnWiring(unittest.TestCase):
         # The Host's SIGTERM handling exists only when launchd's agent started it.
         self.assertIn('if CommandLine.arguments.contains("--always-on") { stopCleanlyOnSIGTERM() }', self.host)
         # Nothing registers the agent or runs pmset outside the owner's turn-on.
-        self.assertEqual(self.ui.count('.register()'), 1)
+        self.assertEqual(self.ui.count('.register()'), 2)
+        self.assertIn('guard saved?.on == true, agent.status != .enabled else { return }', self.ui)  # restoreAgentIfOn
         self.assertNotIn('.register()', self.app)
         self.assertNotIn('pmset', self.app)
         self.assertNotIn('pmset', self.host)
@@ -113,16 +114,34 @@ class AlwaysOnWiring(unittest.TestCase):
 
     def test_reset_and_uninstall_put_power_back_and_remove_the_agent_before_stopping_the_host(self):
         reset = self.app[self.app.index('    @MainActor func runReset('):]
-        # The saved values live in the folder the reset erases: restore first, erase only after.
-        self.assertLess(reset.index('WizardAlwaysOnSettings.restoreBeforeErase('), reset.index('self?.runResetNow('))
-        self.assertLess(reset.index('self?.runResetNow('), reset.index('@MainActor private func runResetNow('))
+        reset = reset[:reset.index('    // MARK: Uninstall')]
+        # Refusals come first; the saved values live in the folder the reset erases: restore once the Host has
+        # stopped, erase only after.
+        self.assertLess(reset.index('resetRefusal()'), reset.index('WizardAlwaysOnSettings.removeAgent()'))
         self.assertLess(reset.index('WizardAlwaysOnSettings.removeAgent()'), reset.index('stopHostForReset {'))
+        self.assertLess(reset.index('stopHostForReset {'), reset.index('WizardAlwaysOnSettings.restoreBeforeErase('))
+        self.assertLess(reset.index('WizardAlwaysOnSettings.restoreBeforeErase('), reset.index('WizardReset.launchEraser('))
+        # A reset that doesn't go ahead puts the agent back (Run 24/7 is still on).
+        self.assertEqual(reset.count('WizardAlwaysOnSettings.restoreAgentIfOn()'), 2)
         restore = self.ui[self.ui.index('    static func restoreBeforeErase('):]
         self.assertIn('guard let saved = Self.saved, saved.on else { then(true); return }', restore)
         self.assertIn('WizardAlwaysOn.restoreCommand(saved)', restore)
         remove = self.ui[self.ui.index('    static func removeAgent()'):]
         self.assertIn('guard a.status == .enabled || a.status == .requiresApproval else { return }', remove)
         self.assertIn('guard WizardShared.osInstalled, !WizardReset.active else { return }', remove)
+
+    def test_planned_restart_with_filevault_on_uses_the_authenticated_restart(self):
+        self.assertIn('static let authRestartArguments = ["-S", "-k", "-p", "", "/usr/bin/fdesetup", "authrestart", "-delayminutes", "0", "-inputplist"]', self.rules)
+        restart = self.ui[self.ui.index('    @objc private func restartMac('):self.ui.index('    nonisolated static func wizardRunning()')]
+        # The password goes only through stdin, the field is cleared, and WizardOS stops cleanly first.
+        self.assertIn('NSSecureTextField', restart)
+        self.assertIn('field.stringValue = ""', restart)
+        self.assertLess(restart.index('HostControl.send("stop")'), restart.index('Self.authRestart(input)'))
+        auth = self.ui[self.ui.index('    nonisolated static func authRestart('):]
+        self.assertIn('p.standardInput = stdin', auth)
+        self.assertIn('WizardAlwaysOn.authRestartArguments', auth)
+        self.assertNotIn('NSLog', auth[:auth.index('\n    }\n')], 'never log what goes to stdin')
+        self.assertIn('restartButton.isHidden = !fileVaultOn', self.ui)
 
     def test_the_approach_is_documented(self):
         doc = (MAC / 'ALWAYS-ON.md').read_text()
