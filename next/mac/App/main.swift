@@ -1011,6 +1011,16 @@ enum WizardBundleRelaunch {
         }
     }
 
+    /// The original path of a translocated bundle (Security's SecTranslocateCreateOriginalPathForURL, macOS 10.12+;
+    /// looked up at run time because it is not in the public headers). Nil when not translocated or unknown.
+    static func translocationOriginal(_ url: URL) -> URL? {
+        guard url.path.contains("/AppTranslocation/"),
+              let h = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW),
+              let sym = dlsym(h, "SecTranslocateCreateOriginalPathForURL") else { return nil }
+        typealias Original = @convention(c) (CFURL, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFURL>?
+        return unsafeBitCast(sym, to: Original.self)(url as CFURL, nil)?.takeRetainedValue() as URL?
+    }
+
     /// try-wizard#250: opened from the DMG (or the translocated copy of a download), WizardOS installs itself into
     /// ~/Applications and reopens from there, because some Macs never start an ad-hoc app in /Applications. True when
     /// the app is about to reopen from ~/Applications: the caller must not start anything.
@@ -1018,6 +1028,17 @@ enum WizardBundleRelaunch {
         let bundle = Bundle.main.bundleURL
         let me = getpid()
         let home = FileManager.default.homeDirectoryForCurrentUser
+        // Drag to Applications: a quarantined /Applications copy Gatekeeper translocated (not a person's Finder drag)
+        // is reopened where it lives, approved, so one copy stays in /Applications (and retires ~/Applications).
+        if let original = WizardInstallLocation.translocatedFromApplications(
+                bundle: bundle, original: translocationOriginal(bundle),
+                systemApplications: URL(fileURLWithPath: "/Applications", isDirectory: true)),
+           !NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.appBundleID).contains(where: { $0.processIdentifier != me }),
+           WizardBoundedProcess.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", original.path], timeout: 30).status == 0,
+           reopen(original, after: me) {
+            NSLog("Wizard: translocated copy of \(original.path); approved it and reopening from there")
+            exit(0)
+        }
         let target = WizardInstallLocation.target(home: home)
         let facts = WizardInstallLocation.Facts(
             bundle: bundle, home: home,

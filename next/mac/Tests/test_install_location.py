@@ -49,6 +49,9 @@ class InstallLocationWiring(unittest.TestCase):
                        '"com.apple.quarantine"', 'trashItem', 'reopen(dest, after: me)', 'reopen(installed, after: me)'):
             self.assertIn(needed, body)
         self.assertNotIn('removeItem', body, 'the app never deletes a copy itself; an older one goes to the Trash')
+        # A translocated copy whose original is in /Applications is approved and reopened there (one copy, there).
+        self.assertLess(body.index('translocatedFromApplications('), body.index('WizardInstallLocation.decide(facts)'))
+        self.assertIn('"SecTranslocateCreateOriginalPathForURL"', self.app)
 
     def test_first_launch_from_applications_retires_the_home_copy(self):
         """A Mac installed before 0.8.87 has WizardOS in ~/Applications. Dragging the new one to /Applications must

@@ -187,4 +187,18 @@ final class InstallLocationTests: XCTestCase {
         // decide() never moves a copy that already lives in /Applications into ~/Applications.
         XCTAssertEqual(WizardInstallLocation.decide(facts("/Applications/WizardOS.app", installed: 397)), .stay)
     }
+
+    func testTranslocatedApplicationsCopyReopensWhereItLives() {
+        let apps = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let tl = URL(fileURLWithPath: "/private/var/folders/x/T/AppTranslocation/ABC/d/WizardOS.app")
+        XCTAssertEqual(WizardInstallLocation.translocatedFromApplications(bundle: tl,
+            original: URL(fileURLWithPath: "/Applications/WizardOS.app"), systemApplications: apps),
+            URL(fileURLWithPath: "/Applications/WizardOS.app"))
+        // From Downloads or the DMG: the ~/Applications self-install handles it, as before.
+        XCTAssertNil(WizardInstallLocation.translocatedFromApplications(bundle: tl,
+            original: URL(fileURLWithPath: "/Users/me/Downloads/WizardOS.app"), systemApplications: apps))
+        XCTAssertNil(WizardInstallLocation.translocatedFromApplications(bundle: tl, original: nil, systemApplications: apps))
+        XCTAssertNil(WizardInstallLocation.translocatedFromApplications(bundle: URL(fileURLWithPath: "/Applications/WizardOS.app"),
+            original: URL(fileURLWithPath: "/Applications/WizardOS.app"), systemApplications: apps))
+    }
 }

@@ -164,6 +164,16 @@ enum WizardInstallLocation {
         return .retire(others.keys.sorted { $0.path < $1.path })
     }
 
+    /// Gatekeeper may run a quarantined copy in /Applications from a translocated, read-only path (it does when the
+    /// copy was not made by a person's Finder drag, e.g. a script). That copy belongs in /Applications: return it so
+    /// the app clears its quarantine and reopens it there, instead of installing a second copy into ~/Applications.
+    static func translocatedFromApplications(bundle: URL, original: URL?, systemApplications: URL) -> URL? {
+        guard bundle.standardizedFileURL.path.contains("/AppTranslocation/"), let original,
+              runsFromSystemApplications(original, systemApplications: systemApplications),
+              original.lastPathComponent == fileName else { return nil }
+        return original
+    }
+
     /// True when `path` (a running process's bundle) lives inside one of `copies`, e.g. its Wizard Host.
     static func runsFrom(_ path: URL?, _ copies: [URL]) -> Bool {
         guard let p = path?.standardizedFileURL.path else { return false }
