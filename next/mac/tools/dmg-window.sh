@@ -44,8 +44,10 @@ if ! tiffutil -cathidpicheck "$assets/background.png" "$assets/background@2x.png
   bgname=background.png; cp "$assets/background.png" "$stage/.background/$bgname"
 fi
 
-custom_icon() { # $1 mounted volume: show its .VolumeIcon.icns as the disk's icon
-  [[ -f "$1/.VolumeIcon.icns" ]] || return 0
+custom_icon() { # $1 mounted volume, $2 icon file: put it in as .VolumeIcon.icns and show it as the disk's icon
+  # Copied into the mounted image, not left to `hdiutil create -srcfolder`: 0.8.87's DMG lost it in the final image
+  # although Finder had seen it on the arranged one.
+  [[ -f "$1/.VolumeIcon.icns" ]] || { [[ -n "${2:-}" && -f "$2" ]] && cp "$2" "$1/.VolumeIcon.icns"; } || return 0
   SetFile -a C "$1" 2>/dev/null || xattr -wx com.apple.FinderInfo "$CUSTOM_ICON_FINDERINFO" "$1" \
     || warn "could not set the volume's custom icon flag"
 }
@@ -119,7 +121,7 @@ if [[ ${DMG_WINDOW:-1} != 0 ]]; then
   mkdir -p "$mnt"
   if hdiutil attach -readwrite -noverify -noautoopen -mountpoint "$mnt" "$rw" >/dev/null; then
     mounted=1
-    custom_icon "$mnt"
+    custom_icon "$mnt" "$stage/.VolumeIcon.icns"
     for attempt in 1 2 3; do
       if layout "$mnt"; then
         for _ in $(seq 1 20); do [[ -s "$mnt/.DS_Store" ]] && break; sleep 0.5; done
@@ -154,7 +156,8 @@ fi
 # same steps as make_dmg). So this build's DMG already proves the window survives that rebuild: .DS_Store finds its
 # background by volume name and path, and the volume name stays WizardOS.
 make_dmg() { # $1 root folder, $2 out.dmg: UDRW image, custom-icon flag on the volume, then UDZO
-  local root=$1 dest=$2 tmp="$work/final-rw.dmg" m="$work/final-mnt" attempt
+  local root=$1 dest=$2 tmp="$work/final-rw.dmg" m="$work/final-mnt" attempt icon="$work/volume-icon.icns"
+  [[ -f "$stage/.VolumeIcon.icns" ]] && cp "$stage/.VolumeIcon.icns" "$icon" || icon=""
   for attempt in 1 2 3; do
     hdiutil create -quiet -volname "$VOLNAME" -srcfolder "$root" -fs HFS+ -format UDRW -ov "$tmp" && break
     (( attempt < 3 )) || { echo "hdiutil create failed $attempt times" >&2; exit 1; }
@@ -162,7 +165,8 @@ make_dmg() { # $1 root folder, $2 out.dmg: UDRW image, custom-icon flag on the v
   done
   mkdir -p "$m"
   if hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$m" "$tmp" >/dev/null; then
-    custom_icon "$m"; sync
+    custom_icon "$m" "$icon"; sync
+    [[ -z "$icon" || -f "$m/.VolumeIcon.icns" ]] || warn "the DMG has no .VolumeIcon.icns (generic disk icon)"
     hdiutil detach "$m" -quiet || hdiutil detach "$m" -force -quiet
   else
     warn "could not mount the final image to set its disk icon"

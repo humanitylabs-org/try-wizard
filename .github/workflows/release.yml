@@ -434,12 +434,14 @@ jobs:
             (( attempt < 3 )) || { echo "::error::hdiutil create failed $attempt times"; exit 1; }
             rm -f "$rw"; sleep 15
           done
-          if [[ -f "$src/root/.VolumeIcon.icns" ]]; then
-            hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$mnt" "$rw" >/dev/null
-            SetFile -a C "$mnt" 2>/dev/null \
-              || xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$mnt"
-            sync; hdiutil detach "$mnt" >/dev/null || hdiutil detach "$mnt" -force >/dev/null
-          fi
+          # The disk icon: the app's own icon, copied into the mounted image (0.8.87 lost a -srcfolder copy of it).
+          hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$mnt" "$rw" >/dev/null
+          [[ -f "$mnt/.VolumeIcon.icns" ]] || cp "$inner/Contents/Resources/Wizard.icns" "$mnt/.VolumeIcon.icns"
+          SetFile -a C "$mnt" 2>/dev/null \
+            || xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$mnt"
+          echo "DMG volume: $(ls -A "$mnt" | tr '\n' ' '); FinderInfo $(xattr -px com.apple.FinderInfo "$mnt" 2>/dev/null | tr -d ' \n' | cut -c1-24)"
+          [[ -s "$mnt/.VolumeIcon.icns" ]] || { echo "::error::the DMG has no .VolumeIcon.icns"; exit 1; }
+          sync; hdiutil detach "$mnt" >/dev/null || hdiutil detach "$mnt" -force >/dev/null
           hdiutil convert -quiet "$rw" -format UDZO -o "$dmg"; rm -f "$rw"
           codesign --force --timestamp --sign "$ID" --keychain "$kc" "$dmg"
           notary "$dmg"

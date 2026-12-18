@@ -28,6 +28,8 @@ def copy(src, dst):
     shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=True)
 if tool == "ditto":
     copy(args[0], args[1])
+    if os.environ.get("DMG_TEST_DROP_ICON"):
+        pathlib.Path(args[1], ".VolumeIcon.icns").unlink(missing_ok=True)
 elif tool == "tiffutil":
     if os.environ.get("DMG_TEST_NO_TIFF"):
         sys.exit(1)
@@ -119,6 +121,10 @@ class LayoutNumbers(unittest.TestCase):
         cif = re.search(r'CUSTOM_ICON_FINDERINFO=([0-9a-f]{64})', sh).group(1)
         self.assertEqual(bytes.fromhex(cif)[8:10], b'\x04\x00')    # kHasCustomIcon in the Finder flags
         self.assertIn('xattr -wx com.apple.FinderInfo %s "$mnt"' % cif, n)
+        # 0.8.87 shipped without .VolumeIcon.icns: the icon is copied into the mounted image, never left to -srcfolder.
+        self.assertIn('cp "$inner/Contents/Resources/Wizard.icns" "$mnt/.VolumeIcon.icns"', n)
+        self.assertIn('::error::the DMG has no .VolumeIcon.icns', n)
+        self.assertIn('custom_icon "$m" "$icon"', sh)
         self.assertIn('VOLNAME=WizardOS', sh)
         self.assertIn('ditto "$mnt" "$final/root"', sh)
         self.assertIn('hdiutil create -quiet -volname "$VOLNAME" -srcfolder "$root" -fs HFS+ -format UDRW', sh)
@@ -189,6 +195,14 @@ class HelperRun(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('osascript', self.log.read_text())
         self.assertEqual(self.contents(out), ['.VolumeIcon.icns', '.custom-icon-flag', 'Applications', 'WizardOS.app'])
+
+    def test_volume_icon_survives_a_copy_that_drops_it(self):
+        """0.8.87: the final image lost .VolumeIcon.icns. Even when the copy of the arranged volume drops it, the
+        helper puts the icon into the final image itself."""
+        r, out = self.run_helper(DMG_TEST_DROP_ICON='1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('.VolumeIcon.icns', self.contents(out))
+        self.assertEqual(Path(str(out) + '.d/.VolumeIcon.icns').read_bytes(), b'icns')
 
     def test_refuses_a_stage_without_the_app_or_the_applications_link(self):
         (self.stage / 'Applications').unlink()
