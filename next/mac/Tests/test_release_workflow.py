@@ -305,6 +305,10 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('tell application "Finder" to duplicate', drag)
         self.assertIn('xattr -w com.apple.quarantine "0083;$now;Safari;$uuid" "$dl"', drag)
         self.assertIn('Set :CFBundleVersion $((BUILD - 1))', drag)
+        # 0.8.87's first release run: the notarized drag copy waited at _dyld_start behind the first-open dialog;
+        # the pass records the person's Open click (user-approved bit) for notarized and PR builds alike.
+        self.assertIn('$(( 0x${q%%;*} | 0x40 ))', drag)
+        self.assertNotIn('grep -q rejected', drag)
         probe = (ROOT / 'next/mac/tools/launch-probe.swift').read_text()
         self.assertIn('CGWindowListCopyWindowInfo', probe)
         self.assertIn('CGSEventIsAppUnresponsive', probe)
