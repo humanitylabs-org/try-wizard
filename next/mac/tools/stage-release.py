@@ -109,11 +109,8 @@ def landing_page(version, build, dmg_url, dmg_bytes, dmg_sha256):
         f'<p><small>Apple silicon Mac, macOS 14 or later · {e(size)} · build {build}<br>\n'
         f'SHA-256 {e(dmg_sha256)}<br>\n'
         'WizardOS downloads its system (about 10 GB) during setup and needs about 60 GB free.<br>\n'
-        'To install: open the DMG and double-click Install WizardOS in its window, then Continue and Install. It '
-        'installs WizardOS for you only, into the Applications folder in your home folder, and opens it; no admin '
-        'password. If macOS says it cannot check Install WizardOS, open System Settings, Privacy &amp; Security and '
-        'choose Open Anyway. Please don\'t copy WizardOS into the main Applications folder: on some Macs with macOS '
-        '26 or 27 it never opens from there.</small></p>\n'
+        'To install: open the DMG and drag WizardOS to Applications, then open WizardOS from Applications. '
+        'WizardOS is signed and notarized by Apple.</small></p>\n'
         '<p><a href="https://aiwizards.com">aiwizards.com</a></p>\n')
 
 

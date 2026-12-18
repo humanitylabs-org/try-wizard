@@ -945,6 +945,82 @@ enum WizardBundleRelaunch {
         do { try reopen.run(); return true } catch { return false }
     }
 
+    /// Drag to Applications (Miguel, 18 Dec 2026): the first launch from /Applications retires the WizardOS that an
+    /// older install left in ~/Applications, so one copy remains (rules: WizardInstallLocation.homeCopies). Anything
+    /// still running from the old copy (its window or its Wizard Host) is asked to quit normally (the Host stops
+    /// WizardOS cleanly), and this copy reopens once they are gone; then the old copy goes to the Trash (Put Back
+    /// works) and its Dock icon points here. Same data folder, settings and Wizard: nothing else moves. A newer copy
+    /// in ~/Applications is opened instead of this older one. True when the app is about to reopen: start nothing.
+    static let retryKey = "HomeCopyRetireAskedAt"
+    @MainActor static func retireHomeCopiesIfNeeded() -> Bool {
+        let bundle = Bundle.main.bundleURL
+        let me = getpid()
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        var copies: [URL: Int] = [:]
+        for url in WizardInstallLocation.homeCopyCandidates(home: home) where fm.fileExists(atPath: url.path) {
+            guard Bundle(url: url)?.bundleIdentifier == WizardShared.appBundleID else { continue }
+            copies[url] = WizardInstallLocation.build(of: url) ?? 0
+        }
+        let facts = WizardInstallLocation.HomeCopyFacts(
+            bundle: bundle, home: home, build: WizardInstallLocation.build(of: bundle) ?? 0, copies: copies,
+            updatePhase: WizardUpdate.json(WizardUpdate.journal)["phase"] as? String)
+        switch WizardInstallLocation.homeCopies(facts) {
+        case .keep:
+            return false
+        case .open(let newer):
+            guard reopen(newer, after: me) else { return false }
+            NSLog("Wizard: \(newer.path) is newer than \(bundle.path); opening it instead")
+            exit(0)
+        case .retire(let old):
+            let running = (NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.appBundleID)
+                + NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.hostBundleID))
+                .filter { $0.processIdentifier != me && WizardInstallLocation.runsFrom($0.bundleURL, old) }
+            if !running.isEmpty {
+                // Asked once in the last 10 minutes and it still runs (e.g. a backup kept it open): carry on as two
+                // copies this time; the next launch tries again.
+                let asked = UserDefaults.standard.double(forKey: retryKey)
+                if asked > 0, Date().timeIntervalSince1970 - asked < 600 {
+                    NSLog("Wizard: the WizardOS in ~/Applications still runs; keeping it for now")
+                    return false
+                }
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: retryKey)
+                let pids = running.map { String($0.processIdentifier) }
+                running.forEach { $0.terminate() }
+                let wait = Process()
+                wait.executableURL = URL(fileURLWithPath: "/bin/sh")
+                // Up to 150 s: the old Host stops WizardOS cleanly (its quit allows 90 s) before it exits.
+                wait.arguments = ["-c", "t=0; while [ $t -lt 750 ]; do a=0; for p in \"$@\"; do /bin/kill -0 \"$p\" 2>/dev/null && a=1; done; [ $a = 0 ] && break; /bin/sleep 0.2; t=$((t+1)); done; exec /usr/bin/open \"$0\"",
+                                  bundle.path] + pids + [String(me)]
+                do { try wait.run() } catch { return false }
+                NSLog("Wizard: asked the WizardOS in ~/Applications to quit (pids \(pids.joined(separator: ","))); reopening from \(bundle.path)")
+                exit(0)
+            }
+            UserDefaults.standard.removeObject(forKey: retryKey)
+            for url in old {
+                var out: NSURL?
+                do {
+                    try fm.trashItem(at: url, resultingItemURL: &out)
+                    WizardDockApps.shared.replaceInDock(url, with: bundle)
+                    NSLog("Wizard: moved the older \(url.path) to the Trash; WizardOS now lives in \(bundle.path)")
+                } catch {
+                    NSLog("Wizard: couldn't move \(url.path) to the Trash: \(error)")
+                }
+            }
+            return false
+        }
+    }
+
+    /// The original path of a translocated bundle (Security's SecTranslocateCreateOriginalPathForURL, macOS 10.12+;
+    /// looked up at run time because it is not in the public headers). Nil when not translocated or unknown.
+    static func translocationOriginal(_ url: URL) -> URL? {
+        guard url.path.contains("/AppTranslocation/"),
+              let h = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW),
+              let sym = dlsym(h, "SecTranslocateCreateOriginalPathForURL") else { return nil }
+        typealias Original = @convention(c) (CFURL, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFURL>?
+        return unsafeBitCast(sym, to: Original.self)(url as CFURL, nil)?.takeRetainedValue() as URL?
+    }
+
     /// try-wizard#250: opened from the DMG (or the translocated copy of a download), WizardOS installs itself into
     /// ~/Applications and reopens from there, because some Macs never start an ad-hoc app in /Applications. True when
     /// the app is about to reopen from ~/Applications: the caller must not start anything.
@@ -952,6 +1028,17 @@ enum WizardBundleRelaunch {
         let bundle = Bundle.main.bundleURL
         let me = getpid()
         let home = FileManager.default.homeDirectoryForCurrentUser
+        // Drag to Applications: a quarantined /Applications copy Gatekeeper translocated (not a person's Finder drag)
+        // is reopened where it lives, approved, so one copy stays in /Applications (and retires ~/Applications).
+        if let original = WizardInstallLocation.translocatedFromApplications(
+                bundle: bundle, original: translocationOriginal(bundle),
+                systemApplications: URL(fileURLWithPath: "/Applications", isDirectory: true)),
+           !NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.appBundleID).contains(where: { $0.processIdentifier != me }),
+           WizardBoundedProcess.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", original.path], timeout: 30).status == 0,
+           reopen(original, after: me) {
+            NSLog("Wizard: translocated copy of \(original.path); approved it and reopening from there")
+            exit(0)
+        }
         let target = WizardInstallLocation.target(home: home)
         let facts = WizardInstallLocation.Facts(
             bundle: bundle, home: home,
@@ -2552,6 +2639,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         signal(SIGPIPE, SIG_IGN)   // a failed tar must surface as a write error, not kill the app
         if WizardBundleRelaunch.renameAndRelaunchIfNeeded() { return }
         if WizardBundleRelaunch.installAndRelaunchIfNeeded() { return }   // try-wizard#250: install into ~/Applications
+        if WizardBundleRelaunch.retireHomeCopiesIfNeeded() { return }   // dragged to /Applications: one copy only
         WizardHangRecorder.start()   // try-wizard#241: a stalled launch names its step in logs/app-hang.log
         Store.seedInstallChannel()   // a DMG install gets the same tester feed + channel as the curl (InstallChannel.swift)
         NSApp.appearance = NSAppearance(named: .darkAqua)

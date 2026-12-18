@@ -56,7 +56,7 @@ class LaunchSafetyWiring(unittest.TestCase):
         self.assertEqual(len(re.findall(r'inputUsers\(\)', self.meetings)), 2)
 
     def test_hang_recorder_starts_right_after_the_rename_check_and_names_launch_steps(self):
-        first = self.launch.split('\n')[1:5]
+        first = self.launch.split('\n')[1:6]
         self.assertTrue(any('WizardHangRecorder.start()' in line for line in first), first)
         for step in ('launch: window', 'launch: Wizard key', 'launch: meetings and voice keys', 'launch: updater',
                      'launch: first screen', 'running'):

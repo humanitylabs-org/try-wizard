@@ -1,57 +1,68 @@
-// Renders the DMG window background (next/mac/assets/dmg/background.png + background@2x.png) from the brand
-// assets: a dark Void/UV band with the white-to-UV hat (the app icon's look, render-mac-icon.cjs) over a near-white
-// area where Finder draws the icons. Finder always draws icon labels in black on a custom background (Dark Mode
-// too), so the icons must sit on the light part. Finder draws the real icons on top; this picture only holds the
-// title, the hint and the arrow. The layout numbers below must match next/mac/tools/dmg-layout.sh
+// Renders the DMG window background (next/mac/assets/dmg/background.png + background@2x.png): the classic drag to
+// Applications window (Miguel, 18 Dec 2026). A calm, light surface with a soft UV glow, the hat and WizardOS wordmark
+// at the top, a gentle arrow from WizardOS.app (left) to the Applications shortcut (right) and one line, "Drag
+// WizardOS to Applications". Finder draws the real icons and their labels on top. With a custom background Finder
+// draws the window as in Light Mode and the labels in black, in Dark Mode too, so the icons sit on a light area and
+// the picture reads the same in both appearances. The layout numbers below must match next/mac/tools/dmg-window.sh
 // (next/mac/Tests/test_dmg_layout.py checks it).
 // Usage (repo root): NODE_PATH=<dir with playwright> WIZARD_ICON_BROWSER=/usr/bin/chromium \
-//   DMG_FONT=<wizard-ux>/web/brand/fonts/inter-var-latin.woff2 node next/mac/assets/render-dmg-background.cjs
+//   DMG_FONT=<wizard-ux>/web/brand/fonts/inter-var-latin.woff2 node next/mac/assets/render-dmg-background.cjs [preview.png]
+// With a preview path it also writes a picture of the intended window: the background with the app icon, a folder
+// standing in for Finder's Applications icon and black labels composited at their positions (Finder itself can't
+// be run off a Mac).
 const { chromium } = require('playwright'); const fs = require('fs'); const path = require('path'); const crypto = require('crypto');
 const BRAND = path.join(__dirname, 'brand'); const OUT = path.join(__dirname, 'dmg');
-const mark = 'data:image/png;base64,' + fs.readFileSync(path.join(BRAND, 'wizard-mark-white.png')).toString('base64');
+const b64 = f => 'data:image/png;base64,' + fs.readFileSync(f).toString('base64');
+const mark = b64(path.join(BRAND, 'wizard-mark-purple.png'));
+const appIcon = b64(process.env.DMG_APP_ICON || path.join(BRAND, 'pwa', 'wizard-icon-256.png'));
 const font = process.env.DMG_FONT ? 'data:font/woff2;base64,' + fs.readFileSync(process.env.DMG_FONT).toString('base64') : '';
-// LAYOUT (points): window content size, icon size, Install WizardOS.pkg centre. Keep in step with dmg-layout.sh.
-const W = 660, H = 440, ICON = 96, PKG_X = 170, PKG_Y = 220;
-const BAND = 96;
+// LAYOUT (points): window content size, icon size, the two icon centres. Keep in step with dmg-window.sh.
+const W = 640, H = 400, ICON = 128, APP_X = 160, APPS_X = 480, ROW_Y = 190;
 const html = `<html><head><style>${font ? `@font-face{font-family:Brand;src:url(${font}) format('woff2');font-weight:100 900}` : ''}</style></head>
 <body style="margin:0"><canvas id=c></canvas><script>
-const UV='#7A5CFF', VOID='#0B0A10', F='${font ? 'Brand, ' : ''}Helvetica, Arial, sans-serif';
-window.bg=async(S)=>{
- await document.fonts.load('700 20px Brand').catch(()=>{}); await document.fonts.ready;
- const im=new Image(); im.src='${mark}'; await im.decode();
+const UV='#7A5CFF', INK='#1B1530', MUTED='#5E5878', F='${font ? 'Brand, ' : ''}-apple-system, Helvetica, Arial, sans-serif';
+async function img(src){ const im=new Image(); im.src=src; await im.decode(); return im; }
+window.bg=async(S, preview)=>{
+ await document.fonts.load('600 20px Brand').catch(()=>{}); await document.fonts.ready;
+ const hat=await img('${mark}');
  const c=document.getElementById('c'); c.width=${W}*S; c.height=${H}*S; const x=c.getContext('2d'); x.scale(S,S);
- // Light area (Finder fills any extra window space with white, so it fades to white).
- const lw=x.createLinearGradient(0,${BAND},0,${H}); lw.addColorStop(0,'#F1EEFB'); lw.addColorStop(0.55,'#FAF9FE'); lw.addColorStop(1,'#FFFFFF');
- x.fillStyle=lw; x.fillRect(0,0,${W},${H});
- // Brand band: Void, UV glows and the app icon's dot grid.
- x.fillStyle=VOID; x.fillRect(0,0,${W},${BAND});
- x.save(); x.beginPath(); x.rect(0,0,${W},${BAND}); x.clip();
- for (const [gx,gr,ga] of [[70,300,0.55],[600,260,0.22]]) {
-   const rg=x.createRadialGradient(gx,${BAND}*0.6,0,gx,${BAND}*0.6,gr); rg.addColorStop(0,'rgba(122,92,255,'+ga+')'); rg.addColorStop(1,'rgba(122,92,255,0)');
-   x.fillStyle=rg; x.fillRect(0,0,${W},${BAND}); }
- x.fillStyle='rgba(122,92,255,0.28)'; for(let i=12;i<${W};i+=24)for(let j=12;j<${BAND};j+=24){x.beginPath();x.arc(i,j,1,0,7);x.fill();}
- x.restore();
- const edge=x.createLinearGradient(0,0,${W},0); edge.addColorStop(0,'rgba(122,92,255,0.95)'); edge.addColorStop(1,'rgba(122,92,255,0.25)');
- x.fillStyle=edge; x.fillRect(0,${BAND}-2,${W},2);
- // Hat, white to UV as on the app icon; wordmark beside it.
- const mh=58, mw=mh*im.width/im.height, mx=36, my=(${BAND}-mh)/2;
- const o=document.createElement('canvas'); o.width=${W}*S; o.height=${BAND}*S; const ox=o.getContext('2d'); ox.scale(S,S);
- ox.drawImage(im,mx,my,mw,mh); ox.globalCompositeOperation='source-in';
- const lg=ox.createLinearGradient(0,my,0,my+mh); lg.addColorStop(0,'#FFFFFF'); lg.addColorStop(1,UV); ox.fillStyle=lg; ox.fillRect(0,0,${W},${BAND});
- x.drawImage(o,0,0,${W},${BAND});
- const tx=mx+mw+16; x.textBaseline='alphabetic';
- x.fillStyle='#FFFFFF'; x.font='700 26px '+F; x.fillText('WizardOS',tx,${BAND}/2+2);
- x.fillStyle='#C9C0FF'; x.font='500 13px '+F; x.fillText('for Mac',tx,${BAND}/2+21);
- // Hint to the right of Install WizardOS (Finder centres the icon on PKG_X, PKG_Y).
- const hx=338;
- x.fillStyle='#17112F'; x.font='700 22px '+F; x.fillText('Double-click',hx,${PKG_Y}-10); x.fillText('Install WizardOS',hx,${PKG_Y}+18);
- x.fillStyle='#4F4870'; x.font='500 13px '+F; x.fillText('Then click Continue and Install.',hx,${PKG_Y}+44); x.fillText('No admin password needed.',hx,${PKG_Y}+62);
- // Arrow from the hint to the icon: a gentle arc with a filled head along its end tangent.
- const sx=hx-16, sy=${PKG_Y}-12, cx=(sx+${PKG_X}+${ICON}/2)/2+4, cy=${PKG_Y}-36, ex=${PKG_X}+${ICON}/2+22, ey=${PKG_Y}-4;
- x.strokeStyle=UV; x.fillStyle=UV; x.lineWidth=3.5; x.lineCap='round';
- const a=Math.atan2(ey-cy,ex-cx), hl=13, hw=8, bx=ex-Math.cos(a)*hl, by=ey-Math.sin(a)*hl;
- x.beginPath(); x.moveTo(sx,sy); x.quadraticCurveTo(cx,cy,bx,by); x.stroke();
- x.beginPath(); x.moveTo(ex,ey); x.lineTo(bx+Math.sin(a)*hw,by-Math.cos(a)*hw); x.lineTo(bx-Math.sin(a)*hw,by+Math.cos(a)*hw); x.closePath(); x.fill();
+ // Light, calm surface: near-white with the faintest lavender, so black labels read in Light and Dark Mode alike.
+ const g=x.createLinearGradient(0,0,0,${H}); g.addColorStop(0,'#F6F4FD'); g.addColorStop(1,'#FFFFFF');
+ x.fillStyle=g; x.fillRect(0,0,${W},${H});
+ // Two soft UV glows behind the icons (the app icon's light), very low so it stays calm.
+ for (const gx of [${APP_X}, ${APPS_X}]) {
+   const r=x.createRadialGradient(gx,${ROW_Y},0,gx,${ROW_Y},140); r.addColorStop(0,'rgba(122,92,255,0.13)'); r.addColorStop(1,'rgba(122,92,255,0)');
+   x.fillStyle=r; x.fillRect(0,0,${W},${H}); }
+ // Hat + WizardOS, centred at the top.
+ x.font='600 22px '+F; x.textBaseline='middle';
+ const word='WizardOS', ww=x.measureText(word).width, mh=30, mw=mh*hat.width/hat.height, gap=10;
+ const left=(${W}-(mw+gap+ww))/2, ty=54;
+ x.drawImage(hat,left,ty-mh/2-1,mw,mh);
+ x.fillStyle=INK; x.fillText(word,left+mw+gap,ty+1);
+ // Arrow from the app to Applications: a soft line with a rounded head, centred on the icon row.
+ const ax0=${APP_X}+${ICON}/2+34, ax1=${APPS_X}-${ICON}/2-34, ay=${ROW_Y};
+ const lg=x.createLinearGradient(ax0,0,ax1,0); lg.addColorStop(0,'rgba(122,92,255,0.45)'); lg.addColorStop(1,'rgba(122,92,255,0.95)');
+ x.strokeStyle=lg; x.lineWidth=3; x.lineCap='round'; x.lineJoin='round';
+ x.beginPath(); x.moveTo(ax0,ay); x.lineTo(ax1-1,ay); x.stroke();
+ x.strokeStyle=UV; x.beginPath(); x.moveTo(ax1-11,ay-10); x.lineTo(ax1,ay); x.lineTo(ax1-11,ay+10); x.stroke();
+ // The one instruction, well below the labels.
+ x.textAlign='center'; x.fillStyle=MUTED; x.font='500 15px '+F;
+ x.fillText('Drag WizardOS to Applications', ${W}/2, 334);
+ x.textAlign='left';
+ if (preview) {
+   // The intended window: Finder draws these. App icon, a folder standing in for Applications, black 13 pt labels.
+   const ai=await img('${appIcon}');
+   x.drawImage(ai, ${APP_X}-${ICON}/2, ${ROW_Y}-${ICON}/2, ${ICON}, ${ICON});
+   const fx=${APPS_X}-${ICON}/2+6, fy=${ROW_Y}-${ICON}/2+18, fw=${ICON}-12, fh=${ICON}-34;
+   x.fillStyle='#5BA8E8'; x.beginPath(); x.roundRect(fx,fy,fw*0.42,18,5); x.fill();
+   const fg=x.createLinearGradient(0,fy+8,0,fy+fh); fg.addColorStop(0,'#8CCBF7'); fg.addColorStop(1,'#5FB0EE');
+   x.fillStyle=fg; x.beginPath(); x.roundRect(fx,fy+9,fw,fh-9,8); x.fill();
+   x.strokeStyle='rgba(30,90,150,0.55)'; x.lineWidth=5; x.lineCap='round';
+   const cx=${APPS_X}, cy=fy+9+(fh-9)/2;
+   x.beginPath(); x.moveTo(cx-14,cy+16); x.lineTo(cx,cy-16); x.lineTo(cx+14,cy+16); x.moveTo(cx-8,cy+6); x.lineTo(cx+8,cy+6); x.stroke();
+   x.fillStyle='#000'; x.font='13px -apple-system, Helvetica, Arial, sans-serif'; x.textAlign='center'; x.textBaseline='top';
+   x.fillText('WizardOS', ${APP_X}, ${ROW_Y}+${ICON}/2+6); x.fillText('Applications', ${APPS_X}, ${ROW_Y}+${ICON}/2+6);
+ }
  return c.toDataURL('image/png');};
 </script></body></html>`;
 (async () => {
@@ -60,8 +71,15 @@ window.bg=async(S)=>{
   fs.mkdirSync(OUT, { recursive: true });
   const sums = {};
   for (const [S, name] of [[1, 'background.png'], [2, 'background@2x.png']]) {
-    const d = await p.evaluate(S => bg(S), S); const buf = Buffer.from(d.split(',')[1], 'base64');
+    const d = await p.evaluate(S => bg(S, false), S); const buf = Buffer.from(d.split(',')[1], 'base64');
     fs.writeFileSync(path.join(OUT, name), buf); sums[name] = crypto.createHash('sha256').update(buf).digest('hex');
+  }
+  const preview = process.argv[2];
+  if (preview) {
+    const d = await p.evaluate(() => bg(2, true));
+    fs.mkdirSync(path.dirname(preview), { recursive: true });
+    fs.writeFileSync(preview, Buffer.from(d.split(',')[1], 'base64'));
+    sums.preview = preview;
   }
   await b.close();
   console.log(JSON.stringify(sums, null, 2)); console.log('DMG_BACKGROUND_OK');

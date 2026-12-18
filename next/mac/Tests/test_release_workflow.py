@@ -175,14 +175,18 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("if: always() && steps.go.outputs.notarized == 'true'", n)
         self.assertIn('xcrun notarytool submit', n)
         self.assertIn('xcrun stapler staple "$dmg"', n)
-        # try-wizard#250's Install WizardOS package carries the notarized app too (not the build's ad-hoc one), and is
-        # signed with the Developer ID Installer identity when the .p12 has one.
-        self.assertIn('repkg "$pkg" "$app"', n)
-        self.assertIn('pkgutil --flatten', n)
-        self.assertIn('productsign --sign "$INST"', n)
-        # Dry run 49971682270: productsign hung 58 minutes on a keychain dialog because the key trusted only codesign.
-        self.assertIn('-T /usr/bin/codesign -T /usr/bin/productsign', n)
-        self.assertIn("perl -e 'alarm shift; exec @ARGV' 600 productsign", n)
+        # Drag to Applications (Miguel, 18 Dec 2026): no installer package any more; the DMG holds the notarized,
+        # stapled app as WizardOS.app beside its Applications link, keeps the Finder layout and the disk icon.
+        self.assertNotIn('productsign --sign', n)
+        self.assertNotIn('Install WizardOS.pkg', n)
+        self.assertIn('inner="$src/root/WizardOS.app"', n)
+        self.assertIn('-L "$src/root/Applications"', n)
+        self.assertIn('rm -rf "$inner"; ditto "$app" "$inner"', n)
+        self.assertIn('xcrun stapler validate "$inner"', n)
+        self.assertIn('ditto "$mnt" "$src/root"', n)
+        self.assertIn('-volname WizardOS -srcfolder "$src/root" -fs HFS+ -format UDRW', n)
+        self.assertIn('SetFile -a C "$mnt"', n)
+        self.assertIn('hdiutil convert -quiet "$rw" -format UDZO -o "$dmg"', n)
         # The Developer ID key stays on GitHub-hosted runners, sprint mode included.
         self.assertIn('runs-on: macos-15', n)
         self.assertNotIn('on_thales', n.split('steps:', 1)[0])
@@ -194,33 +198,9 @@ class ReleaseWorkflow(unittest.TestCase):
         n = jobs()['notarize']
         return n.split('- name: Sign with Developer ID, notarize, staple', 1)[1].split('run: |\n', 1)[1].split('\n      - name:', 1)[0]
 
-    def test_repackaged_installer_keeps_the_top_level_app_name(self):
-        """wizard-os#680 dry run 48465902630: the repackaged Install WizardOS package named its app after the first
-        <bundle> in PackageInfo, which pkgbuild listed as LoginItems/Wizard Host.app; it must be WizardOS.app."""
-        script = self.notarize_script()
-        m = re.search(r"info=\$\(python3 - \"\$c/PackageInfo\" <<'PY'\n(.*?)\n\s*PY\n", script, re.S)
-        self.assertTrue(m, 'PackageInfo reader missing')
-        code = '\n'.join(line[10:] for line in m.group(1).splitlines())
-        # The bundle order pkgbuild wrote in that run's Install WizardOS.pkg (WizardOS-app.pkg/PackageInfo).
-        info = """<pkg-info identifier="org.humanitylabs.wizard.mvp.install" version="0.8.77" install-location="/Applications">
-    <bundle path="./WizardOS.app/Contents/Library/LoginItems/Wizard Host.app" id="org.humanitylabs.wizard.mvp.host"/>
-    <bundle path="./WizardOS.app/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc" id="d"/>
-    <bundle path="./WizardOS.app/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app" id="u"/>
-    <bundle path="./WizardOS.app" id="org.humanitylabs.wizard.mvp"/>
-    <bundle path="./WizardOS.app/Contents/Frameworks/Sparkle.framework" id="s"/>
-    <bundle-version><bundle id="org.humanitylabs.wizard.mvp"/></bundle-version>
-    <upgrade-bundle><bundle id="org.humanitylabs.wizard.mvp"/></upgrade-bundle>
-</pkg-info>"""
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'PackageInfo'
-            path.write_text(info)
-            out = subprocess.run(['python3', '-c', code, str(path)], capture_output=True, text=True, check=True).stdout
-        self.assertEqual(out.split(), ['org.humanitylabs.wizard.mvp.install', '0.8.77', '/Applications', 'WizardOS.app'])
-
-    def test_notary_prints_apples_log_and_a_refused_dmg_without_installer_identity_ships_unsigned(self):
-        """wizard-os#680 dry run 48465902630: Apple answered Invalid for the DMG (it holds the unsigned Install WizardOS
-        package) and the run neither said why nor released. Apple's log is printed; without a Developer ID Installer
-        identity the DMG falls back to unsigned around the notarized app; with one, a refusal still fails the release."""
+    def test_notary_prints_apples_log_and_a_refused_dmg_fails(self):
+        """wizard-os#680 dry run 48465902630: Apple answered Invalid and the run never said why. Apple's log is
+        printed. The drag-to-install DMG holds only the notarized app, so a refusal of the DMG fails the release."""
         script = self.notarize_script()
         start = script.index('          nkey=(')
         end = script.index('\n', script.index('          notary() {'))
@@ -245,10 +225,8 @@ class ReleaseWorkflow(unittest.TestCase):
             self.assertNotEqual(hard.returncode, 0)
             self.assertNotIn('after', hard.stdout)
             self.assertIn('::error::Apple did not accept x.zip', hard.stdout)
-        self.assertIn('if notary_try "$dmg"; then', script)
-        fallback = script.split('elif [[ -z "$INST" ]]; then', 1)[1].split('          fi\n', 1)[0]
-        self.assertIn('mv "$RUNNER_TEMP/unsigned.dmg" "$dmg"', fallback)
-        self.assertIn('::error::Apple did not accept $dmg', fallback.split('else', 1)[1])
+        self.assertIn('          notary "$dmg"\n', script)
+        self.assertNotIn('unsigned.dmg', script)
 
     def test_publish_waits_for_the_launch_test(self):
         """try-wizard#241: a build that hangs or won't open on a fresh Mac is never published, so never promoted."""
@@ -316,7 +294,17 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('LAUNCH_PKG=$PKG watch_launch dmg', dmg)
         self.assertIn('/Applications/WizardOS.app exists too', dmg)
         self.assertIn('/usr/sbin/installer -pkg "$LAUNCH_PKG" -target CurrentUserHomeDirectory', watch)
-        self.assertIn('"$MNT/Applications"', dmg)   # a DMG from before #250 is skipped, not failed
+        # Miguel, 18 Dec 2026: the drag-to-Applications DMG. Finder copies WizardOS.app from a quarantined download
+        # onto /Applications beside an older ~/Applications copy; it must run from /Applications and the older copy
+        # must be gone (retired by the first launch).
+        self.assertIn('-L "$MNT/Applications"', dmg)
+        self.assertIn('drag_install || return $?', dmg)
+        self.assertIn('"$RUNNING_PATH" != "$DEST"', dmg)
+        self.assertIn('the older $USER_APP is still there', dmg)
+        drag = script[script.index('drag_install() {'):script.index('run_pass() {')]
+        self.assertIn('tell application "Finder" to duplicate', drag)
+        self.assertIn('xattr -w com.apple.quarantine "0083;$now;Safari;$uuid" "$dl"', drag)
+        self.assertIn('Set :CFBundleVersion $((BUILD - 1))', drag)
         probe = (ROOT / 'next/mac/tools/launch-probe.swift').read_text()
         self.assertIn('CGWindowListCopyWindowInfo', probe)
         self.assertIn('CGSEventIsAppUnresponsive', probe)
@@ -955,10 +943,10 @@ class StageRelease(unittest.TestCase):
         self.assertIn('WizardOS 0.8.0', page)
         self.assertIn('build 310', page)
         self.assertIn('ab' * 32, page)
-        # try-wizard#250: the page says how the DMG installs (Install WizardOS in its window, ~/Applications).
-        self.assertIn('double-click Install WizardOS in its window', page)
-        self.assertIn('no admin', page)
-        self.assertIn('Applications folder in your home folder', page)
+        # Miguel, 18 Dec 2026: the page says how the DMG installs (drag to Applications), nothing about a package.
+        self.assertIn('drag WizardOS to Applications', page)
+        self.assertNotIn('Install WizardOS', page)
+        self.assertNotIn('home folder', page)
 
 
 if __name__ == '__main__':

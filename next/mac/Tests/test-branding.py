@@ -69,7 +69,7 @@ class BrandTests(unittest.TestCase):
         self.assertEqual(info['CFBundleName'], 'WizardOS')
         self.assertEqual(call.group(2), 'org.humanitylabs.wizard.mvp')
         self.assertIn('plist "$HOST/Contents/Info.plist" "Wizard Host" org.humanitylabs.wizard.mvp.host', build)
-        self.assertIn('ditto "$APP" "$PKGROOT/WizardOS.app"', build)   # installs as ~/Applications/WizardOS.app (#250)
+        self.assertIn('ditto "$APP" "$STAGE/WizardOS.app"', build)   # the DMG's app is WizardOS.app (drag to Applications)
         self.assertNotIn('"Wizard MVP"', build)
         self.assertIn("SPARKLE_FEED=${SPARKLE_FEED:-https://downloads.aiwizards.com/mac/appcast.xml}", build)
         self.assertIn('return base.appendingPathComponent("Wizard MVP", isDirectory: true)', (MAC/'Shared/Shared.swift').read_text())
@@ -87,6 +87,7 @@ class BrandTests(unittest.TestCase):
             ('Shared/Shared.swift', '"wizard mvp"'): 1,        # recognises the old automatic Documents share
             ('Shared/BundleName.swift', '"Wizard MVP.app"'): 1,  # recognises the old .app name to rename it
             ('Shared/ResetPlan.swift', '"Wizard MVP.app"'): 1,   # Uninstall WizardOS removes the old .app too
+            ('Shared/InstallLocation.swift', '"Wizard MVP.app"'): 1,  # a drag to /Applications retires the old .app
         }
         seen = {}
         bad = []
