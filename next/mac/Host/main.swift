@@ -755,6 +755,7 @@ final class HostDelegate: NSObject, NSApplicationDelegate {
             log("Legacy disk requires explicit cold upgrade in Wizard.app"); exit(1)
         }
         log("Wizard Host launched (pid \(mine))")
+        if CommandLine.arguments.contains("--always-on") { stopCleanlyOnSIGTERM() }
 
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = WizardBrand.menuBarImage()
@@ -810,6 +811,22 @@ final class HostDelegate: NSObject, NSApplicationDelegate {
                   let token = WizardUpdate.json(WizardUpdate.maintenanceJournal)["token"] as? String else { return }
             WizardUpdate.releaseMaintenance(token)
         }
+    }
+
+    /// try-wizard#453 (Run 24/7): started by launchd's agent, which stops jobs with SIGTERM (at logout, when the Mac
+    /// shuts down, when Run 24/7 is turned off). Quit the AppKit way instead, so WizardOS powers off cleanly first;
+    /// the agent's ExitTimeOut (120 s) is longer than that 90 s stop. A Host the app launched keeps today's behaviour.
+    private var sigterm: DispatchSourceSignal?
+    private func stopCleanlyOnSIGTERM() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            log("launchd asked Wizard Host to stop (SIGTERM): stopping \(WizardOSName.text) cleanly first")
+            self?.quitAll()
+        }
+        source.resume()
+        sigterm = source
+        log("Run 24/7: started by launchd; restarted by it if this Host crashes")
     }
 
     /// This Host holds the Mac's Wizard and setup ports, so what answers on them is its own WizardOS.
