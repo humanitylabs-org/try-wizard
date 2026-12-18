@@ -45,7 +45,7 @@ DMG=${1:?usage: fresh-mac-check.sh <dmg> <evidence dir>}; EV=${2:?evidence dir}
 HERE="$(cd "$(dirname "$0")/.." && pwd)"          # next/mac (qa.sh, qa-guest.sh)
 # Its own data home (the app's DataHome preference, its internal-test identity): never the daily "Wizard MVP" VM.
 AS=${FRESH_MAC_DATA_HOME:-"$HOME/Library/Application Support/Wizard Fresh Mac Check"}
-APP="$HOME/Applications/WizardOS.app"         # where the DMG's Install WizardOS package puts it (try-wizard#250)
+APP="$HOME/Applications/WizardOS.app"         # its own copy (the daily /Applications one is left alone)
 FEED_URL=${FEED_URL:-https://downloads.aiwizards.com/os-beta/latest.json}
 STORE_APP=${STORE_APP:-wizard-notes}
 ADVISORY=",${ADVISORY:-},"
@@ -237,7 +237,7 @@ echo "$START_MODE" > "$EV/start-mode.txt"
 touch "$AS/dev-shell"     # QA only: root shell into the guest (qa-guest.sh)
 defaults write org.humanitylabs.wizard.mvp DataHome "$AS"
 MNT=$(hdiutil attach -nobrowse -readonly "$DMG" | awk -F'\t' '/\/Volumes\//{print $NF}')
-# The DMG keeps the app under the hidden name .WizardOS.app since the Install WizardOS package (try-wizard#250).
+# WizardOS.app in the DMG (0.8.40-0.8.86: the hidden .WizardOS.app beside Install WizardOS.pkg).
 SRC=$(find "${MNT:-/nonexistent}" -maxdepth 1 -name '*.app' -print -quit 2>/dev/null)
 rm -rf "$APP"; mkdir -p "$(dirname "$APP")"
 if [ -n "$SRC" ] && ditto "$SRC" "$APP"; then

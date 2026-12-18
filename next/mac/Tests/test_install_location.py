@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""try-wizard#250: WizardOS installs into ~/Applications, never asks to live in /Applications.
+"""Where WizardOS lives: the drag-to-Applications DMG (Miguel, 18 Dec 2026) and the app's own install rules.
 
-Some Macs (macOS 26 and 27, seen on 27.2.1) hold an ad-hoc, not yet notarized app in /Applications before its first
-instruction (`_dyld_start`, launched-suspended, no window), while the same bytes in ~/Applications start. The rules are
-Shared/InstallLocation.swift with XCTest Tests/InstallLocation; this checks they are wired in: the DMG offers no
-/Applications shortcut and says how to install, and the app installs itself from the DMG first thing at launch."""
+try-wizard#250: some Macs held an ad-hoc, not yet notarized app in /Applications at `_dyld_start`, so 0.8.40-0.8.86
+installed into ~/Applications with a package. Since 0.8.84 releases are notarized and stapled, so the DMG is the
+classic drag to /Applications again. The rules are Shared/InstallLocation.swift with XCTest Tests/InstallLocation:
+an app opened straight from the DMG (or translocated) still installs itself into ~/Applications, and the first
+launch from /Applications retires an older ~/Applications copy so only one remains."""
 import os
 import pathlib
 from pathlib import Path
@@ -19,58 +20,20 @@ class InstallLocationWiring(unittest.TestCase):
         self.app = (MAC / 'App/main.swift').read_text()
         self.shared = (MAC / 'Shared/InstallLocation.swift').read_text()
 
-    def test_dmg_has_no_applications_shortcut_and_says_how_to_install(self):
-        dmg = self.build[self.build.index('if [[ "${DMG:-1}" == 1 ]]'):]
-        self.assertNotIn('ln -s /Applications', dmg)
-        self.assertIn('"$STAGE/How to install WizardOS.txt"', dmg)
-        self.assertIn('double-click Install WizardOS in this window', dmg)
-        self.assertIn('~/Applications', dmg)
+    def dmg(self):
+        return self.build[self.build.index('if [[ "${DMG:-1}" == 1 ]]'):]
 
-    def test_dmg_installs_with_apples_installer_into_home_applications(self):
-        """Kick-back (4 Dec, macOS 27.2.1): the app opened from the DMG is held at _dyld_start too, before its own
-        self-install can run. The DMG's only visible thing to open is a package Apple's Installer runs, for this user
-        only (~/Applications, no admin), that installs WizardOS without quarantine and opens it from there."""
-        dmg = self.build[self.build.index('if [[ "${DMG:-1}" == 1 ]]'):]
-        # Nothing visible to double-click but the package; the app stays under a hidden name for the release checks
-        # and the aiwizards.com/mac Terminal installer. Never chflags hidden (FinderInfo breaks codesign --strict).
-        self.assertNotIn('"$STAGE/WizardOS.app"', dmg)
-        self.assertIn('ditto "$APP" "$STAGE/.WizardOS.app"', dmg)
-        self.assertNotIn('chflags hidden "', dmg)
-        self.assertIn('productbuild --distribution "$OUT/obj/distribution.xml" --package-path "$PKGS" "$STAGE/Install WizardOS.pkg"', dmg)
-        self.assertIn('--install-location /Applications', dmg)
-        self.assertIn("b['BundleIsRelocatable'] = False", dmg)          # never installs over a copy elsewhere
-        dist = (MAC / 'install/distribution.xml').read_text()
-        self.assertIn('<domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>', dist)
-        self.assertIn('auth="none"', dist)
-        self.assertIn('>WizardOS-app.pkg</pkg-ref>', dist)
-        post = MAC / 'install/postinstall'
-        self.assertTrue(os.access(post, os.X_OK))
-        text = post.read_text()
-        self.assertIn('xattr -dr com.apple.quarantine "$app"', text)
-        self.assertIn('/usr/bin/open "$app"', text)
-        self.assertIn('launchctl asuser "$uid" /usr/bin/sudo -u "$user" /usr/bin/open "$app"', text)   # never as root
-        self.assertTrue(text.rstrip().endswith('exit 0'))
-
-    def test_postinstall_opens_the_installed_app(self):
-        """Runs the real postinstall with stub xattr/open/logger: it opens ~/Applications/WizardOS.app as the user."""
-        import subprocess, tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            apps = tmp / 'home/Applications'; (apps / 'WizardOS.app').mkdir(parents=True)
-            text = (MAC / 'install/postinstall').read_text()
-            text = text.replace('/usr/bin/xattr', str(tmp / 'xattr')).replace('/usr/bin/open', str(tmp / 'open'))
-            text = text.replace('/usr/bin/logger', str(tmp / 'logger')).replace('sleep 2', 'sleep 0')
-            text = text.replace('/usr/bin/id -u)', 'echo 501)')
-            script = tmp / 'postinstall'; script.write_text(text)
-            for tool in ('xattr', 'open', 'logger'):
-                (tmp / tool).write_text(f'#!/bin/sh\necho "{tool} $*" >> "{tmp}/calls"\n'); (tmp / tool).chmod(0o755)
-            r = subprocess.run(['sh', str(script), '/Volumes/WizardOS/Install WizardOS.pkg', str(apps), '/'],
-                               capture_output=True, text=True, env={'HOME': str(tmp / 'home'), 'PATH': '/usr/bin:/bin'})
-            self.assertEqual(r.returncode, 0, r.stderr)
-            import time; time.sleep(0.3)
-            calls = (tmp / 'calls').read_text()
-            self.assertIn(f'xattr -dr com.apple.quarantine {apps}/WizardOS.app', calls)
-            self.assertIn(f'open {apps}/WizardOS.app', calls)
+    def test_dmg_is_drag_to_applications(self):
+        """Miguel, 18 Dec 2026: the classic DMG. WizardOS.app beside an Applications shortcut, the app icon on the
+        disk, nothing else: no installer package and no read-me (the app is notarized and stapled since 0.8.84)."""
+        dmg = self.dmg()
+        self.assertIn('ditto "$APP" "$STAGE/WizardOS.app"', dmg)
+        self.assertIn('ln -s /Applications "$STAGE/Applications"', dmg)
+        self.assertIn('cp "$OUT/obj/Wizard.icns" "$STAGE/.VolumeIcon.icns"', dmg)
+        for gone in ('.WizardOS.app', 'pkgbuild', 'productbuild', 'Install WizardOS.pkg', '.txt'):
+            self.assertNotIn(gone, dmg)
+        self.assertNotIn('chflags hidden "', dmg)   # FinderInfo on the app breaks codesign --strict
+        self.assertFalse((MAC / 'install').exists())
 
     def test_app_installs_itself_right_after_the_rename_check(self):
         launch = self.app[self.app.index('func applicationDidFinishLaunching'):]
@@ -78,13 +41,30 @@ class InstallLocationWiring(unittest.TestCase):
         lines = [l.strip() for l in launch.splitlines()[1:] if l.strip()]
         self.assertEqual(lines[1], 'if WizardBundleRelaunch.renameAndRelaunchIfNeeded() { return }')
         self.assertTrue(lines[2].startswith('if WizardBundleRelaunch.installAndRelaunchIfNeeded() { return }'))
-        self.assertLess(launch.index('installAndRelaunchIfNeeded'), launch.index('WizardHangRecorder.start()'))
+        self.assertTrue(lines[3].startswith('if WizardBundleRelaunch.retireHomeCopiesIfNeeded() { return }'))
+        self.assertLess(launch.index('retireHomeCopiesIfNeeded'), launch.index('WizardHangRecorder.start()'))
         body = self.app[self.app.index('static func installAndRelaunchIfNeeded'):]
         body = body[:body.index('\n    }\n')]
         for needed in ('WizardInstallLocation.decide(facts)', 'volumeIsReadOnlyKey', '"/usr/bin/ditto"',
                        '"com.apple.quarantine"', 'trashItem', 'reopen(dest, after: me)', 'reopen(installed, after: me)'):
             self.assertIn(needed, body)
         self.assertNotIn('removeItem', body, 'the app never deletes a copy itself; an older one goes to the Trash')
+
+    def test_first_launch_from_applications_retires_the_home_copy(self):
+        """A Mac installed before 0.8.87 has WizardOS in ~/Applications. Dragging the new one to /Applications must
+        leave one copy: the first launch from /Applications asks what runs from the old copy to quit, reopens once it
+        has, then moves the old copy to the Trash and points its Dock icon here. A newer old copy is opened instead."""
+        body = self.app[self.app.index('static func retireHomeCopiesIfNeeded'):]
+        body = body[:body.index('\n    }\n')]
+        for needed in ('WizardInstallLocation.homeCopies(facts)', 'homeCopyCandidates(home: home)',
+                       'WizardShared.appBundleID', 'WizardShared.hostBundleID', 'WizardInstallLocation.runsFrom(',
+                       '$0.terminate()', 'trashItem', 'replaceInDock(url, with: bundle)', 'reopen(newer, after: me)',
+                       'retryKey'):
+            self.assertIn(needed, body)
+        self.assertNotIn('removeItem(at', body, 'an older copy goes to the Trash, never deleted')
+        self.assertNotIn('forceTerminate', body)
+        self.assertIn('static func homeCopies(_ f: HomeCopyFacts) -> HomeCopyDecision', self.shared)
+        self.assertIn('static let homeCopyNames = ["WizardOS.app", "Wizard MVP.app"]', self.shared)
 
     def test_rules_built_into_the_app_only_and_tested(self):
         app_line = next(l for l in self.build.splitlines() if 'App/main.swift' in l and 'SWIFTC' in l)

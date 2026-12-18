@@ -16,12 +16,14 @@
 #   approved       quarantine flags as after Privacy & Security > Open Anyway (user-approved bit 0x40; also
 #                  `spctl --add` where macOS still accepts it), Gatekeeper left as the machine has it
 #   unquarantined  quarantine attribute removed (`xattr -dr com.apple.quarantine`), the usual workaround
-#   dmg            (try-wizard#250) what the DMG tells owners to do. A DMG with "Install WizardOS.pkg": the package
-#                  is installed for this user (Apple's `installer`, CurrentUserHomeDirectory, no admin) and must put
-#                  WizardOS into ~/Applications and open it there by itself, with nothing else launching it. An older
-#                  DMG (0.8.36-0.8.39): WizardOS double-clicked in the DMG window must install itself into
-#                  ~/Applications and open from there. Skipped for a DMG from before #250 (it still has the
-#                  /Applications shortcut), and on a Mac whose ~/Applications already has WizardOS unless CI=true.
+#   dmg            what the DMG tells owners to do (Miguel, 18 Dec 2026: drag to Applications). A browser-style
+#                  quarantined copy of the DMG is mounted and Finder itself copies WizardOS.app onto /Applications
+#                  (AppleScript `duplicate`, like a drag); an older WizardOS waits in ~/Applications, as a Mac installed
+#                  before 0.8.87 has it. The copy is opened and must run from /Applications (not translocated, not
+#                  ~/Applications), and the older ~/Applications copy must be gone (moved to the Trash at first
+#                  launch). A DMG with "Install WizardOS.pkg" (0.8.40-0.8.86): the package is installed for this user
+#                  and must put WizardOS into ~/Applications and open it. Skipped for a DMG from before #250, and on a
+#                  Mac whose ~/Applications already has WizardOS unless CI=true.
 # Stuck in dyld (try-wizard#250): a process that is still held before its first instruction DYLD_WAIT seconds after
 # open (default 20; `vmmap` says "launched-suspended", or every main-thread sample is `_dyld_start`) fails at once,
 # named as such: that is macOS refusing to start the app (Gatekeeper), not the app hanging.
@@ -110,7 +112,7 @@ fi
 [[ -f "$DMG" ]] || die "no DMG at $DMG"
 say "DMG $(basename "$DMG") sha256 $(shasum -a 256 "$DMG" | cut -d' ' -f1)"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MNT" "$DMG" > /dev/null || die "couldn't mount the DMG"
-# Since the Install WizardOS package (try-wizard#250) the DMG keeps the app under the hidden name .WizardOS.app.
+# WizardOS.app (drag to Applications, 0.8.87 on); 0.8.40-0.8.86 kept it as .WizardOS.app beside Install WizardOS.pkg.
 SRC=$(find "$MNT" -maxdepth 1 -name '*.app' -print -quit)
 PKG="$MNT/Install WizardOS.pkg"
 [[ -d "$SRC" ]] || die "no .app in the DMG"
@@ -135,6 +137,8 @@ fresh() { # no app, no data, no preferences, nothing running
   defaults delete "$BUNDLE_ID" > /dev/null 2>&1 || true
   defaults delete "$HOST_ID" > /dev/null 2>&1 || true
   if [[ -e "$DEST" ]]; then rm -rf "$DEST" 2>/dev/null || $SUDO rm -rf "$DEST" || die "couldn't remove $DEST"; fi
+  # On CI every pass starts without a ~/Applications copy (a translocated pass installs itself there).
+  [[ "${CI:-}" != true ]] || rm -rf "$HOME/Applications/WizardOS.app"
 }
 
 install_app() { # $1 pass: copy like a drag from the DMG, then mark it a browser download
@@ -195,14 +199,45 @@ collect() { # $1 pass $2 reason: what the builder needs to see why it hung
 }
 
 USER_APP="$HOME/Applications/WizardOS.app"
+drag_install() { # the dmg pass: an older copy in ~/Applications, then Finder drags WizardOS.app from a downloaded DMG
+  local dl="$WORK/download/$(basename "$DMG")" dmnt="$WORK/dl-mnt" now uuid
+  # The older install a Mac from before 0.8.87 has: the same app with a lower build in ~/Applications. Never run, so
+  # its broken signature (Info.plist edited) doesn't matter; the new copy only reads its bundle id and build.
+  mkdir -p "$(dirname "$USER_APP")"; ditto "$SRC" "$USER_APP"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $((BUILD - 1))" "$USER_APP/Contents/Info.plist"
+  # The DMG as a browser leaves it (quarantined), so what Finder copies out of it carries the quarantine too.
+  mkdir -p "$(dirname "$dl")" "$dmnt"; cp "$DMG" "$dl"
+  now=$(printf '%x' "$(date +%s)"); uuid=$(uuidgen)
+  xattr -w com.apple.quarantine "0083;$now;Safari;$uuid" "$dl"
+  hdiutil attach -readonly -noautoopen -mountpoint "$dmnt" "$dl" > /dev/null || die "couldn't mount the downloaded DMG"
+  if ! perl -e 'alarm shift; exec @ARGV' 90 osascript - "$dmnt/WizardOS.app" /Applications > "$EVIDENCE/dmg-finder.log" 2>&1 <<'OSA'
+on run argv
+  tell application "Finder" to duplicate (POSIX file (item 1 of argv) as alias) to (POSIX file (item 2 of argv) as alias) with replacing
+end run
+OSA
+  then
+    hdiutil detach "$dmnt" -force > /dev/null 2>&1
+    echo "Finder could not be scripted to drag WizardOS to Applications ($(tr '\n' ' ' < "$EVIDENCE/dmg-finder.log")); inconclusive" > "$EVIDENCE/dmg-FAILED.txt"
+    return 3
+  fi
+  hdiutil detach "$dmnt" -force > /dev/null 2>&1
+  [[ -d "$DEST" ]] || die "Finder reported a copy but $DEST is missing"
+  say "dmg: Finder copied WizardOS.app to /Applications (quarantine: $(xattr -p com.apple.quarantine "$DEST" 2>/dev/null || echo none))"
+  spctl --assess --type execute -vv "$DEST" > "$EVIDENCE/dmg-spctl-assess.log" 2>&1
+  if grep -q rejected "$EVIDENCE/dmg-spctl-assess.log"; then
+    # A pull request's build is not notarized: approve it as Open Anyway would, so the pass still checks the rest.
+    local q; q=$(xattr -p com.apple.quarantine "$DEST" 2>/dev/null || true)
+    [[ -z "$q" ]] || xattr -w com.apple.quarantine "$(printf '%04x' $(( 0x${q%%;*} | 0x40 )));${q#*;}" "$DEST"
+    say "dmg: not notarized (a pull request build); approved like Open Anyway"
+  fi
+  say "dmg: Gatekeeper assessment: $(tr '\n' ' ' < "$EVIDENCE/dmg-spctl-assess.log")"
+}
 run_pass() { # $1 pass; 0 pass, 1 fail, 3 inconclusive, 4 skipped
   say "---- pass: $1 ----"
   fresh
   if [[ "$1" == dmg ]]; then
-    # try-wizard#250: the DMG tells owners to double-click WizardOS in its window; the app installs itself into
-    # ~/Applications and reopens from there.
-    if [[ -e "$MNT/Applications" ]]; then
-      echo "skipped: this DMG is from before try-wizard#250 (it still offers the /Applications shortcut)" > "$EVIDENCE/dmg-FAILED.txt"
+    if [[ -e "$MNT/Applications" && ! -L "$MNT/Applications" ]]; then
+      echo "skipped: this DMG's Applications is not a shortcut" > "$EVIDENCE/dmg-FAILED.txt"
       return 4
     fi
     if [[ -e "$USER_APP" && "${CI:-}" != true ]]; then
@@ -211,8 +246,26 @@ run_pass() { # $1 pass; 0 pass, 1 fail, 3 inconclusive, 4 skipped
     fi
     rm -rf "$USER_APP"
     local rc how
+    if [[ -L "$MNT/Applications" ]]; then
+      drag_install || return $?
+      how="dragged to Applications by Finder"
+      watch_launch dmg; rc=$?
+      (( rc == 0 )) || return $rc
+      if [[ "$RUNNING_PATH" != "$DEST" ]]; then
+        collect dmg "$how, $APP_LABEL runs from ${RUNNING_PATH:-?}, not $DEST"
+        return 1
+      fi
+      local t
+      for t in $(seq 1 15); do [[ -e "$USER_APP" ]] || break; sleep 1; done
+      if [[ -e "$USER_APP" ]]; then
+        collect dmg "$how, but the older $USER_APP is still there (the first launch from /Applications must retire it)"
+        return 1
+      fi
+      say "dmg: $how: $APP_LABEL runs from $DEST; the older $USER_APP went to the Trash (quarantine: $(xattr -p com.apple.quarantine "$DEST" 2>/dev/null || echo none))"
+      return 0
+    fi
     if [[ -f "$PKG" ]]; then
-      # The DMG's "Install WizardOS" package (Apple's Installer) installs into ~/Applications and opens the app.
+      # 0.8.40-0.8.86: the DMG's "Install WizardOS" package installs into ~/Applications and opens the app.
       how="installed by Install WizardOS.pkg"
       LAUNCH_PKG=$PKG watch_launch dmg; rc=$?
     else

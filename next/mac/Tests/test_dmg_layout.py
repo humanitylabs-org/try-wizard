@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""The DMG opens as a designed Finder window (tools/dmg-window.sh): branded background with an arrow to Install
-WizardOS, sized window, icons placed. Runs on Linux with fake macOS tools: the layout lands in the DMG when Finder
+"""The DMG opens as the classic drag-to-install Finder window (tools/dmg-window.sh, Miguel 18 Dec 2026): WizardOS.app
+on the left, the Applications shortcut on the right, an arrow and "Drag WizardOS to Applications" on the background,
+128 pt icons, the app icon on the disk. Runs on Linux with fake macOS tools: the layout lands in the DMG when Finder
 arranges it, and a Finder failure still yields the plain DMG (a warning, never a failed release)."""
 import json
 import os
@@ -37,6 +38,12 @@ elif tool == "hdiutil":
         img = pathlib.Path(args[-1]); d = pathlib.Path(str(img) + ".d")
         shutil.rmtree(d, ignore_errors=True); copy(args[args.index("-srcfolder") + 1], d)
         img.write_text(json.dumps({"volname": args[args.index("-volname") + 1], "format": args[args.index("-format") + 1]}))
+    elif op == "convert":
+        src = args[2]; dst = pathlib.Path(args[args.index("-o") + 1]); d = pathlib.Path(str(dst) + ".d")
+        shutil.rmtree(d, ignore_errors=True); copy(src + ".d", d)
+        meta = json.loads(pathlib.Path(src).read_text()); meta["format"] = args[args.index("-format") + 1]
+        meta["custom_icon"] = pathlib.Path(src + ".d", ".custom-icon-flag").exists()
+        dst.write_text(json.dumps(meta))
     elif op == "attach":
         mnt = pathlib.Path(args[args.index("-mountpoint") + 1]); img = args[-1]
         mnt.mkdir(parents=True, exist_ok=True); copy(img + ".d", mnt)
@@ -49,6 +56,9 @@ elif tool == "hdiutil":
                 d = pathlib.Path(img + ".d"); shutil.rmtree(d); copy(mnt, d)
         for c in list(mnt.iterdir()):
             shutil.rmtree(c) if c.is_dir() else c.unlink()
+elif tool == "SetFile":
+    assert args[:2] == ["-a", "C"], args
+    pathlib.Path(args[2], ".custom-icon-flag").write_text("C")
 elif tool == "osascript":
     script = sys.stdin.read()
     pathlib.Path(os.environ["DMG_TEST_LOG"] + ".applescript").write_text(script)
@@ -67,20 +77,27 @@ def png_size(path):
 class LayoutNumbers(unittest.TestCase):
     def test_background_and_helper_share_one_layout(self):
         js = RENDER.read_text(); sh = HELPER.read_text()
-        m = re.search(r'const W = (\d+), H = (\d+), ICON = (\d+), PKG_X = (\d+), PKG_Y = (\d+);', js)
+        m = re.search(r'const W = (\d+), H = (\d+), ICON = (\d+), APP_X = (\d+), APPS_X = (\d+), ROW_Y = (\d+);', js)
         assert m, 'layout line missing from render-dmg-background.cjs'
-        w, h, icon, px, py = map(int, m.groups())
+        w, h, icon, ax, sx, y = map(int, m.groups())
         def num(name):
             found = re.search(r'\b%s=(\d+)' % name, sh)
             assert found, name
             return int(found.group(1))
-        self.assertEqual((num('WIN_W'), num('WIN_H'), num('ICON'), num('PKG_X'), num('PKG_Y')), (w, h, icon, px, py))
+        self.assertEqual((num('WIN_W'), num('WIN_H'), num('ICON'), num('APP_X'), num('APPS_X'), num('ROW_Y')),
+                         (w, h, icon, ax, sx, y))
         self.assertEqual(png_size(ASSETS / 'background.png'), (w, h))
         self.assertEqual(png_size(ASSETS / 'background@2x.png'), (2 * w, 2 * h))
-        # The help file sits inside the window, label included, and clear of the install icon.
-        hx, hy = num('HELP_X'), num('HELP_Y')
-        self.assertLess(hx + 70, w); self.assertLess(hy + icon / 2 + 34, h)
-        self.assertGreater(hx - px, 2 * icon)
+        # The classic window: about 640 x 400, 128 pt icons, mirrored about the centre on one row, labels (about
+        # 40 pt below the icon) well inside the window, and room for the arrow between the icons.
+        self.assertEqual(icon, 128)
+        self.assertTrue(600 <= w <= 700 and 360 <= h <= 440, (w, h))
+        self.assertEqual(ax + sx, w)
+        self.assertGreater(ax - icon / 2, 60)
+        self.assertLess(y + icon / 2 + 40, h - 60)
+        self.assertGreater(y - icon / 2, 80)            # below the wordmark
+        self.assertGreater(sx - ax - icon, 120)          # the arrow's space
+        self.assertIn("'Drag WizardOS to Applications'", js)
 
     def test_build_makes_the_dmg_with_the_helper(self):
         build = (MAC / 'build.sh').read_text()
@@ -91,16 +108,21 @@ class LayoutNumbers(unittest.TestCase):
 
     def test_notarize_rebuild_copies_the_layout(self):
         """The notarize job runs no project code, so it can't call the helper: it copies the mounted DMG whole
-        (ditto copies .DS_Store and .background) and rebuilds with the same volume name, like the helper's last step."""
+        (ditto copies .DS_Store, .background, .VolumeIcon.icns, the Applications link) and rebuilds it the same way
+        as the helper's make_dmg: same volume name, read-write image, custom-icon flag, then UDZO."""
         wf = (MAC.parents[1] / '.github/workflows/release.yml').read_text()
         n = wf[wf.index('\n  notarize:'):wf.index('\n  sign:')]
         self.assertIn('ditto "$mnt" "$src/root"', n)
-        self.assertIn('hdiutil create -quiet -volname WizardOS -srcfolder "$src/root"', n)
+        self.assertIn('hdiutil create -quiet -volname WizardOS -srcfolder "$src/root" -fs HFS+ -format UDRW', n)
         self.assertIn('.DS_Store', n)
         sh = HELPER.read_text()
+        cif = re.search(r'CUSTOM_ICON_FINDERINFO=([0-9a-f]{64})', sh).group(1)
+        self.assertEqual(bytes.fromhex(cif)[8:10], b'\x04\x00')    # kHasCustomIcon in the Finder flags
+        self.assertIn('xattr -wx com.apple.FinderInfo %s "$mnt"' % cif, n)
         self.assertIn('VOLNAME=WizardOS', sh)
         self.assertIn('ditto "$mnt" "$final/root"', sh)
-        self.assertIn('hdiutil create -quiet -volname "$VOLNAME" -srcfolder "$final/root" -fs HFS+ -format UDZO', sh)
+        self.assertIn('hdiutil create -quiet -volname "$VOLNAME" -srcfolder "$root" -fs HFS+ -format UDRW', sh)
+        self.assertIn('hdiutil convert -quiet "$tmp" -format UDZO -o "$dest"', sh)
 
 
 class HelperRun(unittest.TestCase):
@@ -109,12 +131,12 @@ class HelperRun(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.bin = self.root / 'bin'; self.bin.mkdir()
         fake = self.bin / 'fake-tool'; fake.write_text(f'#!{sys.executable}\n' + FAKE); fake.chmod(0o755)
-        for tool in ('ditto', 'hdiutil', 'osascript', 'tiffutil', 'sync'):
+        for tool in ('ditto', 'hdiutil', 'osascript', 'tiffutil', 'sync', 'SetFile'):
             (self.bin / tool).symlink_to(fake)
         self.stage = self.root / 'stage'; self.stage.mkdir()
-        (self.stage / 'Install WizardOS.pkg').write_text('pkg')
-        (self.stage / 'How to install WizardOS.txt').write_text('help')
-        (self.stage / '.WizardOS.app').mkdir()
+        (self.stage / 'WizardOS.app/Contents').mkdir(parents=True)
+        (self.stage / 'Applications').symlink_to('/Applications')
+        (self.stage / '.VolumeIcon.icns').write_bytes(b'icns')
         self.log = self.root / 'log.jsonl'
 
     def run_helper(self, **env):
@@ -132,15 +154,20 @@ class HelperRun(unittest.TestCase):
         r, out = self.run_helper()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('Finder window arranged', r.stdout)
-        self.assertEqual(json.loads(out.read_text()), {'volname': 'WizardOS', 'format': 'UDZO'})
-        self.assertEqual(self.contents(out), ['.DS_Store', '.WizardOS.app', '.background',
-                                              'How to install WizardOS.txt', 'Install WizardOS.pkg'])
+        self.assertEqual(json.loads(out.read_text()), {'volname': 'WizardOS', 'format': 'UDZO', 'custom_icon': True})
+        self.assertEqual(self.contents(out), ['.DS_Store', '.VolumeIcon.icns', '.background', '.custom-icon-flag',
+                                              'Applications', 'WizardOS.app'])
+        self.assertEqual(os.readlink(Path(str(out) + '.d/Applications')), '/Applications')
         self.assertEqual(sorted(p.name for p in Path(str(out) + '.d/.background').iterdir()), ['background.tiff'])
+        tiff = [c for c in map(json.loads, self.log.read_text().splitlines()) if c[0] == 'tiffutil'][0]
+        self.assertEqual(tiff[1], '-cathidpicheck')       # 1x + Retina 2x in one TIFF
         script = Path(str(self.log) + '.applescript').read_text()
-        for want in ('set position of item "Install WizardOS.pkg" of f to {170, 220}',
-                     'set position of item "How to install WizardOS.txt" of f',
+        for want in ('set position of item "WizardOS.app" of f to {160, 190}',
+                     'set position of item "Applications" of f to {480, 190}',
                      'set background picture of o', 'set toolbar visible of w to false',
-                     'set icon size of o to 96', 'set arrangement of o to not arranged'):
+                     'set statusbar visible of w to false', 'set icon size of o to 128',
+                     'set arrangement of o to not arranged', 'set shows item info of o to false',
+                     'set label position of o to bottom', 'select {}', '".background", ".VolumeIcon.icns"'):
             self.assertIn(want, script)
         self.assertFalse((self.stage / '.background').exists())   # the stage is left as it was
 
@@ -153,7 +180,7 @@ class HelperRun(unittest.TestCase):
         r, out = self.run_helper(DMG_TEST_FAIL_LAYOUT='1')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('::warning::dmg-window: the DMG opens as a plain Finder window', r.stderr)
-        self.assertEqual(self.contents(out), ['.WizardOS.app', 'How to install WizardOS.txt', 'Install WizardOS.pkg'])
+        self.assertEqual(self.contents(out), ['.VolumeIcon.icns', '.custom-icon-flag', 'Applications', 'WizardOS.app'])
         tries = [c for c in map(json.loads, self.log.read_text().splitlines()) if c[0] == 'osascript']
         self.assertEqual(len(tries), 3)
 
@@ -161,7 +188,13 @@ class HelperRun(unittest.TestCase):
         r, out = self.run_helper(DMG_WINDOW='0')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('osascript', self.log.read_text())
-        self.assertEqual(self.contents(out), ['.WizardOS.app', 'How to install WizardOS.txt', 'Install WizardOS.pkg'])
+        self.assertEqual(self.contents(out), ['.VolumeIcon.icns', '.custom-icon-flag', 'Applications', 'WizardOS.app'])
+
+    def test_refuses_a_stage_without_the_app_or_the_applications_link(self):
+        (self.stage / 'Applications').unlink()
+        r, out = self.run_helper()
+        self.assertEqual(r.returncode, 64)
+        self.assertIn('no Applications link', r.stderr)
 
 
 if __name__ == '__main__':

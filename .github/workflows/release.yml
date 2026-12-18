@@ -287,8 +287,8 @@ jobs:
     # Until then it passes the ad-hoc stage through unchanged. Like sign: no checkout, no project code; it only
     # re-signs the staged bundles inside-out, notarizes and staples them, rebuilds the zip and DMG from those bytes and
     # rewrites their sizes and SHA-256 in the staged appcast template, release-stage.json and landing page. Every Apple
-    # refusal prints Apple's notary log. Apple refuses a DMG that holds an unsigned installer package, so without a
-    # Developer ID Installer identity in MACOS_CERT_P12 the DMG ships unsigned around the notarized app (a warning).
+    # refusal prints Apple's notary log. The DMG (drag-to-install: WizardOS.app + Applications link) is signed,
+    # notarized and stapled around the notarized, stapled app; Apple refusing it fails the release.
     name: Developer ID sign and notarize (mac-sign)
     needs: build
     if: needs.build.outputs.mode == 'release' || needs.build.outputs.mode == 'dry-run'
@@ -361,9 +361,6 @@ jobs:
           ID=$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
           [[ -n "$ID" ]] || { echo "::error::no Developer ID Application identity in MACOS_CERT_P12"; exit 1; }
           echo "Signing as: $ID" >> "$GITHUB_STEP_SUMMARY"
-          # The DMG's Install WizardOS package (try-wizard#250) is signed with the Developer ID Installer identity when
-          # MACOS_CERT_P12 carries one too; without it the package stays unsigned, as today, around the notarized app.
-          INST=$(security find-identity -v "$kc" | sed -n 's/.*"\(Developer ID Installer: [^"]*\)".*/\1/p' | head -1)
           nkey=(--key "$RUNNER_TEMP/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER")
           notary_try() { # $1 file: 0 when Apple accepts it; otherwise prints Apple's own log (why it refused) and 1
             local s=x id=""
@@ -414,88 +411,41 @@ jobs:
             rm -f "$zip"; ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
             repoint "$osha" "$obytes" "$zip"; echo "$app"
           }
-          repkg() { # $1 the DMG's Install WizardOS package, $2 the notarized app: the same package around that app
-            local w x c info id ver loc name; w=$(mktemp -d); x="$w/x"
-            pkgutil --expand "$1" "$x"
-            c=$(find "$x" -maxdepth 1 -name '*.pkg' -print -quit)
-            [[ -n "$c" && -f "$c/PackageInfo" ]] || { echo "::error::no component package in $1"; exit 1; }
-            info=$(python3 - "$c/PackageInfo" <<'PY'
-          import sys, xml.etree.ElementTree as E
-          # The top-level app (./WizardOS.app). pkgbuild lists nested bundles too, in no fixed order (the first one was
-          # its LoginItems/Wizard Host.app), so pick the one whose path has no further folder.
-          r = E.parse(sys.argv[1]).getroot()
-          top = [b.get('path')[2:] for b in r.iter('bundle') if (b.get('path') or '').startswith('./') and '/' not in b.get('path')[2:]]
-          print(r.get('identifier'), r.get('version'), r.get('install-location'), top[0] if len(top) == 1 else '')
-          PY
-            )
-            read -r id ver loc name <<< "$info"
-            [[ "$name" == *.app && -n "$loc" ]] || { echo "::error::unexpected package layout: $info"; exit 1; }
-            mkdir "$w/root"; ditto "$2" "$w/root/$name"
-            # As build.sh: Installer writes ~/Applications/<name>, never relocating onto another copy.
-            pkgbuild --analyze --root "$w/root" "$w/component.plist"
-            python3 - "$w/component.plist" <<'PY'
-          import plistlib, sys
-          p = sys.argv[1]; bundles = plistlib.load(open(p, 'rb'))
-          for b in bundles: b['BundleIsRelocatable'] = False
-          plistlib.dump(bundles, open(p, 'wb'))
-          PY
-            local scripts=(); [[ ! -d "$c/Scripts" ]] || scripts=(--scripts "$c/Scripts")
-            pkgbuild --root "$w/root" --component-plist "$w/component.plist" ${scripts[@]+"${scripts[@]}"} --identifier "$id" \
-              --version "$ver" --install-location "$loc" "$w/component.pkg"
-            rm -rf "$c"; pkgutil --expand "$w/component.pkg" "$c"
-            rm -f "$1"; pkgutil --flatten "$x" "$1"
-            if [[ -n "$INST" ]]; then
-              # A signing tool that waits on the keychain fails in 10 minutes with a clear error instead of the whole job.
-              perl -e 'alarm shift; exec @ARGV' 600 productsign --sign "$INST" --keychain "$kc" --timestamp "$1" "$w/signed.pkg" \
-                || { echo "::error::productsign did not finish (keychain access refused or timed out)"; exit 1; }
-              mv "$w/signed.pkg" "$1"
-              notary "$1"; xcrun stapler staple "$1"; spctl -a -vv -t install "$1"
-              echo "Install WizardOS package: signed ($INST), notarized and stapled" >> "$GITHUB_STEP_SUMMARY"
-            else
-              echo "::warning::MACOS_CERT_P12 holds no Developer ID Installer identity: the Install WizardOS package stays unsigned (it carries the notarized app)"
-              echo "Install WizardOS package: unsigned (no Developer ID Installer identity loaded); the app inside is notarized" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          }
           zip=$(find stage -maxdepth 2 -name 'Wizard-*.zip' -print -quit)
           dmg=$(find stage -maxdepth 2 -name 'Wizard-*.dmg' -print -quit)
           [[ -f "$zip" && -f "$dmg" ]] || { echo "::error::staged zip or DMG missing"; ls -R stage; exit 1; }
           app=$(rezip "$zip" | tail -1)
-          # DMG: the same contents as the build's DMG (build.sh), with the notarized app swapped in everywhere it sits:
-          # the hidden .WizardOS.app and the app inside the Install WizardOS package (try-wizard#250). ditto copies the
-          # Finder window layout too (.DS_Store and .background, next/mac/tools/dmg-window.sh), and the volume keeps
-          # the name WizardOS, so the rebuilt DMG opens with the same designed window.
+          # DMG: the same contents as the build's DMG (build.sh), with the notarized, stapled app swapped in for
+          # WizardOS.app: the classic drag-to-install window (Miguel, 18 Dec 2026). ditto copies the Finder window
+          # layout too (.DS_Store, .background, .VolumeIcon.icns and the Applications link, next/mac/tools/dmg-window.sh)
+          # and the volume keeps the name WizardOS, so the rebuilt DMG opens with the same designed window. Made like
+          # dmg-window.sh make_dmg: read-write image, the volume's custom-icon flag, then UDZO.
           osha=$(shasum -a 256 "$dmg" | cut -d' ' -f1); obytes=$(stat -f %z "$dmg")
           src=$(mktemp -d); mnt=$(mktemp -d)
           hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$dmg" >/dev/null
           ditto "$mnt" "$src/root"; hdiutil detach "$mnt" >/dev/null
-          inner=$(find "$src/root" -maxdepth 1 -name '*.app' -print -quit)
-          [[ -n "$inner" ]] || { echo "::error::no app in the DMG"; ls -la "$src/root"; exit 1; }
+          inner="$src/root/WizardOS.app"
+          [[ -d "$inner" && -L "$src/root/Applications" ]] || { echo "::error::the DMG has no WizardOS.app and Applications link"; ls -la "$src/root"; exit 1; }
           rm -rf "$inner"; ditto "$app" "$inner"
-          pkg=$(find "$src/root" -maxdepth 1 -name '*.pkg' -print -quit)
-          [[ -z "$pkg" ]] || repkg "$pkg" "$app"
-          rm -f "$dmg"
+          xcrun stapler validate "$inner"
+          rm -f "$dmg"; rw="$RUNNER_TEMP/rw.dmg"
           for attempt in 1 2 3; do # as build.sh: hdiutil create fails now and then on GitHub-hosted macos-15
-            hdiutil create -quiet -volname WizardOS -srcfolder "$src/root" -fs HFS+ -format UDZO -ov "$dmg" && break
+            hdiutil create -quiet -volname WizardOS -srcfolder "$src/root" -fs HFS+ -format UDRW -ov "$rw" && break
             (( attempt < 3 )) || { echo "::error::hdiutil create failed $attempt times"; exit 1; }
-            rm -f "$dmg"; sleep 15
+            rm -f "$rw"; sleep 15
           done
-          cp "$dmg" "$RUNNER_TEMP/unsigned.dmg"
-          codesign --force --timestamp --sign "$ID" --keychain "$kc" "$dmg"
-          if notary_try "$dmg"; then
-            xcrun stapler staple "$dmg"
-            spctl -a -vv -t open --context context:primary-signature "$dmg"
-            dmgstate="DMG signed, notarized and stapled"
-          elif [[ -z "$INST" ]]; then
-            # Apple refuses a disk image that holds an unsigned installer package, and the Install WizardOS package can
-            # only be signed with a Developer ID Installer identity. Without one the release still goes out: the DMG
-            # stays unsigned as before, around the notarized app (hidden .WizardOS.app and inside the package).
-            mv "$RUNNER_TEMP/unsigned.dmg" "$dmg"
-            echo "::warning::Apple did not accept the DMG (log above); MACOS_CERT_P12 holds no Developer ID Installer identity, so the Install WizardOS package is unsigned. The DMG ships unsigned around the notarized app."
-            dmgstate="DMG unsigned (no Developer ID Installer identity for its Install WizardOS package; Apple's log is in the job), the app inside is notarized"
-          else
-            echo "::error::Apple did not accept $dmg (its log is printed above)"; exit 1
+          if [[ -f "$src/root/.VolumeIcon.icns" ]]; then
+            hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$mnt" "$rw" >/dev/null
+            SetFile -a C "$mnt" 2>/dev/null \
+              || xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$mnt"
+            sync; hdiutil detach "$mnt" >/dev/null || hdiutil detach "$mnt" -force >/dev/null
           fi
-          rm -f "$RUNNER_TEMP/unsigned.dmg"
+          hdiutil convert -quiet "$rw" -format UDZO -o "$dmg"; rm -f "$rw"
+          codesign --force --timestamp --sign "$ID" --keychain "$kc" "$dmg"
+          notary "$dmg"
+          xcrun stapler staple "$dmg"
+          spctl -a -vv -t open --context context:primary-signature "$dmg"
+          dmgstate="DMG signed, notarized and stapled (drag-to-install window around the notarized, stapled app)"
           repoint "$osha" "$obytes" "$dmg"
           # The upgrade test's test-only candidate + 1 has to carry the same Team ID (Sparkle checks it); signed, not notarized.
           if [[ -d upgrade/plus-one ]]; then

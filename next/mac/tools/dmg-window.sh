@@ -1,24 +1,30 @@
 #!/bin/bash
-# Makes the WizardOS DMG with a designed Finder window: a branded background (next/mac/assets/dmg, made by
-# assets/render-dmg-background.cjs) with an arrow to Install WizardOS, a sized window without toolbar or sidebar, and
-# the icons placed. Usage: dmg-window.sh STAGE_DIR OUT.dmg
+# Makes the WizardOS DMG: the classic drag-to-install Finder window (Miguel, 18 Dec 2026). WizardOS.app on the left,
+# an Applications shortcut on the right, an arrow and "Drag WizardOS to Applications" between them on a calm branded
+# background (next/mac/assets/dmg, made by assets/render-dmg-background.cjs), a sized window without toolbar or
+# sidebar, 128 pt icons, nothing selected, and the app icon as the mounted disk's icon (.VolumeIcon.icns).
+# Usage: dmg-window.sh STAGE_DIR OUT.dmg   (STAGE_DIR holds WizardOS.app, the Applications link and .VolumeIcon.icns)
 #
 # How: a read-write image of STAGE_DIR (plus .background/) is mounted, Finder arranges its window over AppleScript
 # and writes the volume's .DS_Store, then the image is compressed to UDZO. Finder can't always be scripted (no GUI
 # session, Automation not allowed, AppleEvent timeouts on busy CI Macs): the layout is retried, and if it still fails
-# the DMG is made anyway, plain like before, with a warning. A release never fails on the window's looks.
+# the DMG is made anyway, plain, with a warning. A release never fails on the window's looks.
 # DMG_WINDOW=0 skips Finder (plain DMG). The notarize job in .github/workflows/release.yml runs no project code; it
-# keeps this layout because it copies the whole volume (.DS_Store and .background included) into its rebuild.
+# keeps this layout because it copies the whole volume (.DS_Store, .background, .VolumeIcon.icns and the Applications
+# link) into its rebuild and makes the DMG the same way as make_dmg below (UDRW, custom-icon flag, convert to UDZO).
 set -euo pipefail
 
 stage=${1:?usage: dmg-window.sh STAGE_DIR OUT.dmg}; out=${2:?usage: dmg-window.sh STAGE_DIR OUT.dmg}
 [[ -d $stage && $out == *.dmg ]] || { echo "dmg-window: STAGE_DIR must be a folder and OUT end in .dmg" >&2; exit 64; }
 here=$(cd "$(dirname "$0")" && pwd -P); assets="$here/../assets/dmg"
 VOLNAME=WizardOS
-# LAYOUT (points). Keep in step with assets/render-dmg-background.cjs (W, H, ICON, PKG_X, PKG_Y);
+# LAYOUT (points). Keep in step with assets/render-dmg-background.cjs (W, H, ICON, APP_X, APPS_X, ROW_Y);
 # next/mac/Tests/test_dmg_layout.py checks both.
-WIN_W=660 WIN_H=440 ICON=96 PKG_X=170 PKG_Y=220 HELP_X=540 HELP_Y=352
-PKG_NAME="Install WizardOS.pkg" HELP_NAME="How to install WizardOS.txt"
+WIN_W=640 WIN_H=400 ICON=128 APP_X=160 APPS_X=480 ROW_Y=190
+APP_NAME="WizardOS.app" APPS_NAME="Applications"
+# FinderInfo with kHasCustomIcon (0x0400) set: makes a volume show its .VolumeIcon.icns. Used when SetFile (Xcode
+# command line tools) is missing; the notarize job writes the same bytes.
+CUSTOM_ICON_FINDERINFO=0000000000000000040000000000000000000000000000000000000000000000
 
 warn() { echo "::warning::dmg-window: $*" >&2; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/dmg-window.XXXXXX"); mnt="$work/mnt"; mounted=0
@@ -28,12 +34,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
+[[ -d "$stage/$APP_NAME" ]] || { echo "dmg-window: no $APP_NAME in $stage" >&2; exit 64; }
+[[ -L "$stage/$APPS_NAME" ]] || { echo "dmg-window: no $APPS_NAME link in $stage" >&2; exit 64; }
+
 # Background: one multi-resolution TIFF (1x + Retina 2x) when tiffutil can make it, else the 1x PNG.
 rm -rf "$stage/.background"; mkdir -p "$stage/.background"
 bgname=background.tiff
 if ! tiffutil -cathidpicheck "$assets/background.png" "$assets/background@2x.png" -out "$stage/.background/$bgname" >/dev/null 2>&1; then
   bgname=background.png; cp "$assets/background.png" "$stage/.background/$bgname"
 fi
+
+custom_icon() { # $1 mounted volume: show its .VolumeIcon.icns as the disk's icon
+  [[ -f "$1/.VolumeIcon.icns" ]] || return 0
+  SetFile -a C "$1" 2>/dev/null || xattr -wx com.apple.FinderInfo "$CUSTOM_ICON_FINDERINFO" "$1" \
+    || warn "could not set the volume's custom icon flag"
+}
 
 rw="$work/rw.dmg"
 # hdiutil create fails intermittently on busy machines (seen on GitHub-hosted macos-15); retry before giving up.
@@ -66,14 +81,24 @@ on run argv
     set o to icon view options of w
     set arrangement of o to not arranged
     set icon size of o to $ICON
-    set text size of o to 12
+    set text size of o to 13
     set shows item info of o to false
     set shows icon preview of o to false
     set label position of o to bottom
     set background picture of o to ((POSIX file (mountPath & "/.background/" & bgName)) as alias)
     set f to target of w
-    set position of item "$PKG_NAME" of f to {$PKG_X, $PKG_Y}
-    set position of item "$HELP_NAME" of f to {$HELP_X, $HELP_Y}
+    set position of item "$APP_NAME" of f to {$APP_X, $ROW_Y}
+    set position of item "$APPS_NAME" of f to {$APPS_X, $ROW_Y}
+    -- Hidden files, for anyone who shows them: placed outside the window, never over the drawing.
+    repeat with n in {".background", ".VolumeIcon.icns", ".fseventsd", ".Trashes"}
+      try
+        set position of item (n as text) of f to {$WIN_W + 200, 100}
+      end try
+    end repeat
+    -- Nothing selected when the window opens.
+    try
+      select {}
+    end try
     update f without registering applications
     delay 2
     -- Reopen once so Finder flushes the view settings to .DS_Store.
@@ -94,6 +119,7 @@ if [[ ${DMG_WINDOW:-1} != 0 ]]; then
   mkdir -p "$mnt"
   if hdiutil attach -readwrite -noverify -noautoopen -mountpoint "$mnt" "$rw" >/dev/null; then
     mounted=1
+    custom_icon "$mnt"
     for attempt in 1 2 3; do
       if layout "$mnt"; then
         for _ in $(seq 1 20); do [[ -s "$mnt/.DS_Store" ]] && break; sleep 0.5; done
@@ -123,10 +149,29 @@ else
     || warn "the DMG opens as a plain Finder window this time (no background or placed icons); its contents are unchanged"
 fi
 
-# The compressed DMG is made from a copy of the arranged volume with `hdiutil create -srcfolder`, the same way the
-# notarize job rebuilds it around the notarized app (it copies the mounted DMG with ditto, dot files included). So
-# this build's DMG already proves the window survives that rebuild: .DS_Store finds its background by volume name and
-# path, and the volume name stays WizardOS.
+# The compressed DMG is made from a copy of the arranged volume, the same way the notarize job rebuilds it around the
+# notarized app (it copies the mounted DMG with ditto, dot files and the Applications link included, then runs the
+# same steps as make_dmg). So this build's DMG already proves the window survives that rebuild: .DS_Store finds its
+# background by volume name and path, and the volume name stays WizardOS.
+make_dmg() { # $1 root folder, $2 out.dmg: UDRW image, custom-icon flag on the volume, then UDZO
+  local root=$1 dest=$2 tmp="$work/final-rw.dmg" m="$work/final-mnt" attempt
+  for attempt in 1 2 3; do
+    hdiutil create -quiet -volname "$VOLNAME" -srcfolder "$root" -fs HFS+ -format UDRW -ov "$tmp" && break
+    (( attempt < 3 )) || { echo "hdiutil create failed $attempt times" >&2; exit 1; }
+    echo "hdiutil create failed (attempt $attempt); retrying in 15s" >&2; rm -f "$tmp"; sleep 15
+  done
+  mkdir -p "$m"
+  if hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$m" "$tmp" >/dev/null; then
+    custom_icon "$m"; sync
+    hdiutil detach "$m" -quiet || hdiutil detach "$m" -force -quiet
+  else
+    warn "could not mount the final image to set its disk icon"
+  fi
+  rm -f "$dest"
+  hdiutil convert -quiet "$tmp" -format UDZO -o "$dest"
+  rm -f "$tmp"
+}
+
 final="$work/final"; rm -rf "$final"; mkdir -p "$final"
 mkdir -p "$mnt"
 if hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mnt" "$rw" >/dev/null; then
@@ -139,10 +184,5 @@ else
 fi
 rm -rf "$final/root/.fseventsd" "$final/root/.Trashes" "$final/root/.Spotlight-V100" "$final/root/.TemporaryItems"
 (( arranged )) || rm -rf "$final/root/.background" "$final/root/.DS_Store"
-rm -f "$out"
-for attempt in 1 2 3; do
-  hdiutil create -quiet -volname "$VOLNAME" -srcfolder "$final/root" -fs HFS+ -format UDZO -ov "$out" && break
-  (( attempt < 3 )) || { echo "hdiutil create failed $attempt times" >&2; exit 1; }
-  echo "hdiutil create failed (attempt $attempt); retrying in 15s" >&2; rm -f "$out"; sleep 15
-done
+make_dmg "$final/root" "$out"
 rm -rf "$stage/.background"

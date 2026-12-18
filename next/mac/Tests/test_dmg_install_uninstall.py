@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """A DMG install and uninstall work like the two aiwizards.com/mac commands (Miguel, 17 Dec 2026).
 
-- Install: a plain DMG install (Install WizardOS.pkg) follows the same tester disk feed and For testers channel as
-  `curl -fsSL https://aiwizards.com/mac | bash`; the rule and its one switch are Shared/InstallChannel.swift
-  (XCTest Tests/InstallChannel). The package installs into ~/Applications, where mac.sh's reset/uninstall look.
+- Install: a plain DMG install (drag WizardOS to Applications) follows the same tester disk feed and For testers
+  channel as `curl -fsSL https://aiwizards.com/mac | bash`; the rule and its one switch are Shared/InstallChannel.swift
+  (XCTest Tests/InstallChannel). mac.sh's reset/uninstall look in /Applications and ~/Applications.
 - Uninstall: WizardOS › Uninstall WizardOS… removes what `… | bash -s uninstall` removes (XCTest Tests/ResetPlan).
   MAC_SH_UNINSTALL below mirrors aiwizards.com public/mac.sh; change both together.
 """
@@ -58,23 +58,19 @@ class DMGInstallUsesTheCurlChannel(unittest.TestCase):
         self.assertIn('Shared/InstallChannel.swift', line)
 
 
-class DMGPackageMatchesTheCurlPath(unittest.TestCase):
+class DMGMatchesTheCurlPath(unittest.TestCase):
     build = (MAC / 'build.sh').read_text()
 
-    def test_installs_into_home_applications_and_opens_it(self):
-        dist = (MAC / 'install/distribution.xml').read_text()
-        self.assertIn('enable_currentUserHome="true" enable_localSystem="false"', dist)   # ~/Applications, like mac.sh
-        post = (MAC / 'install/postinstall').read_text()
-        self.assertIn('$HOME/Applications/WizardOS.app', post)
-        self.assertIn('/usr/bin/open "$app"', post)
-
-    def test_txt_is_one_line_and_no_longer_mentions_gatekeeper(self):
+    def test_dmg_app_is_where_mac_sh_looks(self):
+        """mac.sh copies "$MNT/WizardOS.app" (else the 0.8.40-0.8.86 hidden .WizardOS.app) out of the newest DMG."""
         dmg = self.build[self.build.index('if [[ "${DMG:-1}" == 1 ]]'):]
-        txt = dmg.split('"$STAGE/How to install WizardOS.txt" <<\'TXT\'\n', 1)[1].split('\nTXT\n', 1)[0]
-        self.assertEqual(len(txt.splitlines()), 1)
-        self.assertNotIn("can't check", txt)
-        self.assertNotIn('Open Anyway', txt)
-        self.assertIn('~/Applications', txt)
+        self.assertIn('"$STAGE/WizardOS.app"', dmg)
+        self.assertNotIn('How to install WizardOS.txt', dmg)
+
+    def test_uninstall_finds_both_places(self):
+        # A drag puts WizardOS in /Applications, mac.sh and older DMGs in ~/Applications; uninstall checks both.
+        plan = (MAC / 'Shared/ResetPlan.swift').read_text()
+        self.assertIn('for dir in [userApps, systemApplications] { for n in appNames {', plan)
 
 
 class UninstallMatchesMacSh(unittest.TestCase):
