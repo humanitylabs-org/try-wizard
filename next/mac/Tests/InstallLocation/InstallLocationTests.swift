@@ -123,4 +123,82 @@ final class InstallLocationTests: XCTestCase {
         XCTAssertFalse(WizardInstallLocation.install(src, to: target, pid: 3, copy: empty, clearQuarantine: { _ in true }, trash: { _ in nil }))
         XCTAssertFalse(fm.fileExists(atPath: target.path))
     }
+
+    // MARK: Drag to /Applications retires the ~/Applications copy (Miguel, 18 Dec 2026)
+
+    func homeFacts(_ bundle: String, build: Int = 400, copies: [String: Int], phase: String? = nil)
+        -> WizardInstallLocation.HomeCopyFacts {
+        var c: [URL: Int] = [:]
+        for (path, b) in copies { c[home.appendingPathComponent(path, isDirectory: true)] = b }
+        return .init(bundle: URL(fileURLWithPath: bundle), home: home, build: build, copies: c, updatePhase: phase,
+                     systemApplications: URL(fileURLWithPath: "/Applications", isDirectory: true))
+    }
+
+    func testDraggedCopyRetiresTheOlderHomeCopy() {
+        let d = WizardInstallLocation.homeCopies(homeFacts("/Applications/WizardOS.app", copies: ["Applications/WizardOS.app": 397]))
+        XCTAssertEqual(d, .retire([home.appendingPathComponent("Applications/WizardOS.app", isDirectory: true)]))
+    }
+
+    func testSameBuildInHomeIsRetiredToo() {
+        let d = WizardInstallLocation.homeCopies(homeFacts("/Applications/WizardOS.app", copies: ["Applications/WizardOS.app": 400]))
+        XCTAssertEqual(d, .retire([home.appendingPathComponent("Applications/WizardOS.app", isDirectory: true)]))
+    }
+
+    func testOldWizardMVPNameIsRetiredAlongside() {
+        let d = WizardInstallLocation.homeCopies(homeFacts("/Applications/WizardOS.app",
+            copies: ["Applications/WizardOS.app": 390, "Applications/Wizard MVP.app": 200]))
+        XCTAssertEqual(d, .retire([home.appendingPathComponent("Applications/Wizard MVP.app", isDirectory: true),
+                                   home.appendingPathComponent("Applications/WizardOS.app", isDirectory: true)]))
+    }
+
+    func testNewerHomeCopyIsOpenedInsteadOfTheOlderDrag() {
+        // An old DMG dragged in after Sparkle already updated the ~/Applications copy: newer code wins, nothing trashed.
+        let d = WizardInstallLocation.homeCopies(homeFacts("/Applications/WizardOS.app", build: 395,
+            copies: ["Applications/WizardOS.app": 400]))
+        XCTAssertEqual(d, .open(home.appendingPathComponent("Applications/WizardOS.app", isDirectory: true)))
+    }
+
+    func testOnlyACopyInTheMainApplicationsFolderRetiresAnything() {
+        for bundle in [home.appendingPathComponent("Applications/WizardOS.app").path, "/Volumes/WizardOS/WizardOS.app",
+                       "/private/var/folders/x/AppTranslocation/ABC/d/WizardOS.app", "/Users/me/Downloads/WizardOS.app",
+                       "/Applications/Utilities/WizardOS.app"] {
+            XCTAssertEqual(WizardInstallLocation.homeCopies(homeFacts(bundle, copies: ["Applications/WizardOS.app": 397])), .keep, bundle)
+        }
+    }
+
+    func testNothingToRetireOrAnUpdateInFlightKeeps() {
+        XCTAssertEqual(WizardInstallLocation.homeCopies(homeFacts("/Applications/WizardOS.app", copies: [:])), .keep)
+        for phase in ["prepared", "installing", "guest-activating"] {
+            XCTAssertEqual(WizardInstallLocation.homeCopies(homeFacts("/Applications/WizardOS.app",
+                copies: ["Applications/WizardOS.app": 397], phase: phase)), .keep, phase)
+        }
+    }
+
+    func testRunsFromMatchesTheCopyAndItsHostOnly() {
+        let old = [home.appendingPathComponent("Applications/WizardOS.app", isDirectory: true)]
+        XCTAssertTrue(WizardInstallLocation.runsFrom(old[0], old))
+        XCTAssertTrue(WizardInstallLocation.runsFrom(old[0].appendingPathComponent("Contents/Library/LoginItems/Wizard Host.app"), old))
+        XCTAssertFalse(WizardInstallLocation.runsFrom(URL(fileURLWithPath: "/Applications/WizardOS.app"), old))
+        XCTAssertFalse(WizardInstallLocation.runsFrom(home.appendingPathComponent("Applications/WizardOS.app2"), old))
+        XCTAssertFalse(WizardInstallLocation.runsFrom(nil, old))
+    }
+
+    func testDraggedCopyInApplicationsStaysPut() {
+        // decide() never moves a copy that already lives in /Applications into ~/Applications.
+        XCTAssertEqual(WizardInstallLocation.decide(facts("/Applications/WizardOS.app", installed: 397)), .stay)
+    }
+
+    func testTranslocatedApplicationsCopyReopensWhereItLives() {
+        let apps = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let tl = URL(fileURLWithPath: "/private/var/folders/x/T/AppTranslocation/ABC/d/WizardOS.app")
+        XCTAssertEqual(WizardInstallLocation.translocatedFromApplications(bundle: tl,
+            original: URL(fileURLWithPath: "/Applications/WizardOS.app"), systemApplications: apps),
+            URL(fileURLWithPath: "/Applications/WizardOS.app"))
+        // From Downloads or the DMG: the ~/Applications self-install handles it, as before.
+        XCTAssertNil(WizardInstallLocation.translocatedFromApplications(bundle: tl,
+            original: URL(fileURLWithPath: "/Users/me/Downloads/WizardOS.app"), systemApplications: apps))
+        XCTAssertNil(WizardInstallLocation.translocatedFromApplications(bundle: tl, original: nil, systemApplications: apps))
+        XCTAssertNil(WizardInstallLocation.translocatedFromApplications(bundle: URL(fileURLWithPath: "/Applications/WizardOS.app"),
+            original: URL(fileURLWithPath: "/Applications/WizardOS.app"), systemApplications: apps))
+    }
 }

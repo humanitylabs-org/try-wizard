@@ -301,7 +301,8 @@ import WebKit
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/killall"); p.arguments = ["Dock"]
         try? p.run()
     }
-    private func replaceInDock(_ old: URL, with new: URL) {
+    /// Also used when a drag into /Applications retires the ~/Applications copy (its Dock icon follows the new copy).
+    func replaceInDock(_ old: URL, with new: URL) {
         var apps = dockApps()
         guard let i = Rule.dockIndex(of: old, in: apps) else { return }
         apps[i] = Rule.dockEntry(for: new)

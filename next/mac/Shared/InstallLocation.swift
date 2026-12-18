@@ -2,7 +2,10 @@ import Foundation
 
 /// Where WizardOS installs itself (try-wizard#250).
 ///
-/// The Mac app is ad-hoc signed and not notarized until the Apple Developer ID exists (wizard-os#680). On some Macs
+/// Since 0.8.87 the app is Developer ID signed, notarized and stapled and the DMG is the classic drag to Applications
+/// window; a copy dragged to /Applications starts there, and its first launch retires an older ~/Applications copy
+/// (homeCopies below). The rest of this note is why the ~/Applications self-install still exists for an app opened
+/// straight from the DMG or translocated. Before notarization (wizard-os#680), on some Macs
 /// (macOS 26 and 27, seen on 27.2.1) Gatekeeper then holds every copy in /Applications before its first instruction
 /// (`_dyld_start`, "launched-suspended", no window, no log of ours), while the same bytes in ~/Applications start
 /// normally. Nothing in the app can run in that state, so the app never asks to live there: the DMG has no
@@ -103,5 +106,80 @@ enum WizardInstallLocation {
             return false
         }
         return true
+    }
+
+    // MARK: One copy only: a drag into /Applications retires the old ~/Applications copy (Miguel, 18 Dec 2026)
+    //
+    // Since 0.8.87 the DMG is the classic drag-to-Applications window (the app is Developer ID signed, notarized and
+    // stapled, so /Applications starts it). Installs from before live in ~/Applications (the Install WizardOS package
+    // and aiwizards.com/mac put them there). Two copies would fight: Spotlight and Launchpad offer both, and the Host of
+    // one blocks the other ("another candidate's Host is running"). So the first launch from /Applications moves the
+    // ~/Applications copies to the Trash (Put Back still works), after asking anything still running from them to quit
+    // normally. A copy there that is NEWER than this one is opened instead, so older code never runs on newer data.
+
+    /// The names an install may have left in ~/Applications (Wizard MVP.app: updated from before 0.8.0).
+    static let homeCopyNames = ["WizardOS.app", "Wizard MVP.app"]
+
+    static func homeCopyCandidates(home: URL) -> [URL] {
+        homeCopyNames.map { home.appendingPathComponent("Applications", isDirectory: true).appendingPathComponent($0, isDirectory: true) }
+    }
+
+    struct HomeCopyFacts: Equatable {
+        /// The running app bundle.
+        var bundle: URL
+        var home: URL
+        /// This copy's CFBundleVersion.
+        var build: Int
+        /// WizardOS copies found in ~/Applications (same bundle id) and their builds.
+        var copies: [URL: Int]
+        var updatePhase: String?
+        var systemApplications = URL(fileURLWithPath: "/Applications", isDirectory: true)
+    }
+
+    enum HomeCopyDecision: Equatable {
+        /// Nothing to do.
+        case keep
+        /// ~/Applications has a newer WizardOS: open that one instead of this older copy.
+        case open(URL)
+        /// Move these copies to the Trash (oldest path order), once nothing runs from them.
+        case retire([URL])
+    }
+
+    /// True when the app runs from the main Applications folder (a Finder drag from the DMG), not translocated.
+    static func runsFromSystemApplications(_ bundle: URL, systemApplications: URL) -> Bool {
+        bundle.standardizedFileURL.deletingLastPathComponent().path == systemApplications.standardizedFileURL.path
+    }
+
+    static func homeCopies(_ f: HomeCopyFacts) -> HomeCopyDecision {
+        guard runsFromSystemApplications(f.bundle, systemApplications: f.systemApplications) else { return .keep }
+        // An app update half way points at a copy; leave every copy alone until it is done.
+        guard !updateInFlightPhases.contains(f.updatePhase ?? "") else { return .keep }
+        let mine = f.bundle.standardizedFileURL.path
+        let others = f.copies.filter { $0.key.standardizedFileURL.path != mine }
+        guard !others.isEmpty else { return .keep }
+        if let newest = others.max(by: { $0.value == $1.value ? $0.key.path > $1.key.path : $0.value < $1.value }),
+           newest.value > f.build {
+            return .open(newest.key)
+        }
+        return .retire(others.keys.sorted { $0.path < $1.path })
+    }
+
+    /// Gatekeeper may run a quarantined copy in /Applications from a translocated, read-only path (it does when the
+    /// copy was not made by a person's Finder drag, e.g. a script). That copy belongs in /Applications: return it so
+    /// the app clears its quarantine and reopens it there, instead of installing a second copy into ~/Applications.
+    static func translocatedFromApplications(bundle: URL, original: URL?, systemApplications: URL) -> URL? {
+        guard bundle.standardizedFileURL.path.contains("/AppTranslocation/"), let original,
+              runsFromSystemApplications(original, systemApplications: systemApplications),
+              original.lastPathComponent == fileName else { return nil }
+        return original
+    }
+
+    /// True when `path` (a running process's bundle) lives inside one of `copies`, e.g. its Wizard Host.
+    static func runsFrom(_ path: URL?, _ copies: [URL]) -> Bool {
+        guard let p = path?.standardizedFileURL.path else { return false }
+        return copies.contains { c in
+            let root = c.standardizedFileURL.path
+            return p == root || p.hasPrefix(root + "/")
+        }
     }
 }

@@ -44,8 +44,8 @@ than the live appcast's). The workflow then:
 2. **notarize** (environment `mac-sign`, `main` only, GitHub-hosted macos-15, wizard-os#680): once `MACOS_CERT_P12`
    (base64 Developer ID .p12), `MACOS_CERT_PASSWORD`, `APPLE_NOTARY_KEY` (base64 App Store Connect .p8),
    `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER` (or `ASC_KEY_P8` / `ASC_KEY_ID` / `ASC_ISSUER_ID`) are loaded, it
-   re-signs the app with the Developer ID (hardened runtime), notarizes and staples the app, the update zip, the DMG
-   and the DMG's Install WizardOS package (signed with a Developer ID Installer identity when the .p12 has one). With
+   re-signs the app with the Developer ID (hardened runtime), notarizes and staples the app, the update zip and the
+   drag-to-Applications DMG (rebuilt around the notarized app, keeping its Finder window and disk icon). With
    none loaded it passes the ad-hoc build through; a partly loaded set fails the run. It runs no project code.
 2. **sign** (environment `mac-sign`, `main` only, secret `SPARKLE_ED_PRIVATE_KEY`): Sparkle's checksum-pinned
    `sign_update` signs the archive and the complete appcast and checks both against the public key built into the app
@@ -124,14 +124,15 @@ touches `mac/appcast.xml` or `index.html`. Until the Sparkle key is in `mac-sign
 which runs on every release, dry run and pull request that builds the app: `next/mac/tools/launch-smoke.sh` installs
 the built DMG the way a person does on a fresh Mac and fails on a hang, so a build that won't open never reaches
 `mac-beta/` and so never reaches the release train. Per pass, from a clean state (no `Wizard MVP` data folder, no app
-preferences): copy `WizardOS.app` (in the DMG under the hidden name `.WizardOS.app` since try-wizard#250) from the mounted DMG to `/Applications`, set a browser-style `com.apple.quarantine`,
+preferences): copy `WizardOS.app` from the mounted DMG to `/Applications`, set a browser-style `com.apple.quarantine`,
 open it with `open`, and within 60 s require the process alive, a normal on-screen window and a main thread that
 answers (an Apple event by pid answers within 5 s and the window server does not flag it "not responding"), then hold
 for 20 s. Pass `approved` writes the quarantine flags Open Anyway leaves (user-approved bit) and tries `spctl --add`;
-pass `unquarantined` removes the attribute. Pass `dmg` (try-wizard#250) does what the DMG tells owners: it installs the
-DMG's `Install WizardOS.pkg` for the current user (Apple's `installer`, `-target CurrentUserHomeDirectory`, no admin)
-and requires the package alone to put WizardOS into `~/Applications` and open it from there (never `/Applications`); for
-a 0.8.36-0.8.39 DMG it double-clicks WizardOS in the DMG instead (skipped for a DMG from
+pass `unquarantined` removes the attribute. Pass `dmg` does what the DMG tells owners (drag to Applications, Miguel
+18 Dec 2026): with an older WizardOS waiting in `~/Applications` (as a Mac installed before 0.8.87 has it), Finder
+copies `WizardOS.app` from a browser-quarantined copy of the DMG onto `/Applications`; it must open and run from
+`/Applications`, and its first launch must move the older `~/Applications` copy to the Trash. A 0.8.40-0.8.86 DMG's
+`Install WizardOS.pkg` is installed for the current user and must open WizardOS from `~/Applications` (skipped for a DMG from
 before #250). A process macOS still holds before its first instruction 20 s after `open` (`vmmap` "launched-suspended",
 main thread at `_dyld_start`) fails as "stuck in dyld": that is Gatekeeper or system policy refusing to start the app,
 as on some macOS 26/27 Macs for an ad-hoc app in /Applications; the self-test proves the check on a control app held
