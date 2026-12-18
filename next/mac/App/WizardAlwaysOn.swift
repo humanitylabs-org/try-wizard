@@ -23,6 +23,9 @@ final class WizardAlwaysOnSettings: NSObject {
     nonisolated static var agent: SMAppService { SMAppService.agent(plistName: WizardAlwaysOn.agentPlistName) }
     nonisolated static var saved: WizardAlwaysOn.Saved? { WizardAlwaysOn.parse(try? Data(contentsOf: WizardShared.alwaysOnFile)) }
     nonisolated static var isOn: Bool { WizardShared.alwaysOnOn && saved?.on == true }
+    /// Settings shows the section with the switch on, and also while Run 24/7 is still on after the switch was turned
+    /// off, so the owner can always turn it off (and get his settings back).
+    nonisolated static var showSection: Bool { WizardShared.alwaysOnOn || saved?.on == true }
 
     nonisolated static func agentState(_ s: SMAppService.Status) -> WizardAlwaysOn.Agent {
         switch s {
@@ -122,6 +125,12 @@ final class WizardAlwaysOnSettings: NSObject {
     }
 
     private func turnOn(before: WizardAlwaysOn.Power?, fileVaultOn: Bool?) {
+        // Without the values from before, turning off couldn't put them back: change nothing.
+        guard before != nil || Self.saved?.before != nil else {
+            busy = false; refresh()
+            WizardReset.tell("Run 24/7 wasn't turned on", "Couldn't read this Mac's power settings (pmset), so they couldn't be put back later.\n\nNothing was changed.", window: view?.window)
+            return
+        }
         var choice = Self.saved?.fileVault
         if fileVaultOn == true && choice == nil {
             guard let asked = askFileVault() else { busy = false; refresh(); return }
@@ -205,6 +214,29 @@ final class WizardAlwaysOnSettings: NSObject {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             for _ in 0..<150 where HostControl.isRunning { try? await Task.sleep(nanoseconds: 1_000_000_000) }
             if !WizardReset.active && !HostControl.isRunning { HostControl.ensureRunning() }
+        }
+    }
+
+    /// Reset and Uninstall erase the folder that holds the values from before: put them back first. go = carry on.
+    /// When the admin prompt is cancelled or fails, the owner sees the one command that does it and chooses.
+    static func restoreBeforeErase(window: NSWindow?, _ then: @escaping (Bool) -> Void) {
+        guard let saved = Self.saved, saved.on else { then(true); return }
+        let command = WizardAlwaysOn.restoreCommand(saved)
+        Task.detached(priority: .userInitiated) {
+            let result = admin(command, prompt: "WizardOS wants to put this Mac's sleep and power-failure settings back before it erases itself.")
+            await MainActor.run {
+                if result == nil {
+                    NSLog("Wizard: Run 24/7 settings put back before erasing (\(command))")
+                    try? FileManager.default.removeItem(at: WizardShared.alwaysOnFile)
+                    then(true); return
+                }
+                let alert = NSAlert()
+                alert.messageText = "This Mac's sleep settings weren't put back"
+                alert.informativeText = "Run 24/7 changed them. To put them back later, run this in Terminal:\n\nsudo \(command)"
+                alert.addButton(withTitle: "Continue")
+                alert.addButton(withTitle: "Cancel")
+                then(alert.runModal() == .alertFirstButtonReturn)
+            }
         }
     }
 

@@ -62,7 +62,7 @@ class VMResourcesWiring(unittest.TestCase):
     def test_settings_item_only_with_the_switch_on(self):
         add = self.ui[self.ui.index('static func addMenuItem'):]
         add = add[:add.index('\n    }\n')]
-        self.assertIn('guard WizardShared.vmResourcesOn || WizardShared.alwaysOnOn else { return }', add)  # RunAlwaysOn (try-wizard#453) shares the window
+        self.assertIn('guard WizardShared.vmResourcesOn || WizardAlwaysOnSettings.showSection else { return }', add)  # RunAlwaysOn (try-wizard#453) shares the window
         self.assertIn('"Settings…"', add)
         self.assertIn('WizardVMResourcesSettings.addMenuItem(to: appMenu)', self.app)
         self.assertIn('Restart Wizard now (about 20 seconds)', self.ui)

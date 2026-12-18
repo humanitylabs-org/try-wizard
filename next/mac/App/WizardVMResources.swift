@@ -28,9 +28,10 @@ final class WizardVMResourcesSettings: NSObject {
     private let saveButton = NSButton(title: "Save", target: nil, action: nil)
     private let restartButton = NSButton(title: "Restart Wizard now (about 20 seconds)", target: nil, action: nil)
 
-    /// The App menu's "Settings…" (⌘,), only with switch VMResources or RunAlwaysOn (try-wizard#453) on.
+    /// The App menu's "Settings…" (⌘,), only with switch VMResources or RunAlwaysOn (try-wizard#453) on
+    /// (or Run 24/7 still on after its switch was turned off, so it can be turned off).
     static func addMenuItem(to menu: NSMenu) {
-        guard WizardShared.vmResourcesOn || WizardShared.alwaysOnOn else { return }
+        guard WizardShared.vmResourcesOn || WizardAlwaysOnSettings.showSection else { return }
         let item = menu.addItem(withTitle: "Settings…", action: #selector(openFromMenu(_:)), keyEquivalent: ",")
         item.target = shared
     }
@@ -49,7 +50,7 @@ final class WizardVMResourcesSettings: NSObject {
         saveButton.isEnabled = false
         restartButton.isHidden = true
         refreshRunning()
-        if WizardShared.alwaysOnOn { WizardAlwaysOnSettings.shared.refresh() }
+        if WizardAlwaysOnSettings.showSection { WizardAlwaysOnSettings.shared.refresh() }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
@@ -107,8 +108,8 @@ final class WizardVMResourcesSettings: NSObject {
             views += [intro, presets, row("CPU cores", cpuSlider, cpuValue, cpuRange),
                       row("Memory", memSlider, memValue, memRange), reason, running, buttons]
         }
-        // try-wizard#453: Run 24/7 on this Mac, only with switch RunAlwaysOn on.
-        if WizardShared.alwaysOnOn { views.append(WizardAlwaysOnSettings.shared.section()) }
+        // try-wizard#453: Run 24/7 on this Mac, only with switch RunAlwaysOn on (or Run 24/7 still on).
+        if WizardAlwaysOnSettings.showSection { views.append(WizardAlwaysOnSettings.shared.section()) }
         let stack = NSStackView(views: views)
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
         stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)

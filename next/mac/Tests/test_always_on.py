@@ -63,8 +63,10 @@ class AlwaysOnWiring(unittest.TestCase):
 
     def test_switch_off_changes_nothing(self):
         # Settings shows the section, the menu item and the offer only with the switch on.
-        self.assertIn('guard WizardShared.vmResourcesOn || WizardShared.alwaysOnOn else { return }', self.settings)
-        self.assertIn('if WizardShared.alwaysOnOn { views.append(WizardAlwaysOnSettings.shared.section()) }', self.settings)
+        self.assertIn('guard WizardShared.vmResourcesOn || WizardAlwaysOnSettings.showSection else { return }', self.settings)
+        self.assertIn('if WizardAlwaysOnSettings.showSection { views.append(WizardAlwaysOnSettings.shared.section()) }', self.settings)
+        # ...or while Run 24/7 is still on after the switch went off, so it can always be turned off.
+        self.assertIn('static var showSection: Bool { WizardShared.alwaysOnOn || saved?.on == true }', self.ui)
         self.assertIn('if WizardShared.vmResourcesOn {', self.settings)
         offer = self.ui[self.ui.index('    func offerOnce('):]
         self.assertIn('guard WizardShared.alwaysOnOn, !Self.isOn', offer)
@@ -86,6 +88,7 @@ class AlwaysOnWiring(unittest.TestCase):
     def test_turning_on_saves_the_old_values_and_turning_off_puts_them_back(self):
         self.assertIn('WizardAlwaysOn.pmsetCommand(WizardAlwaysOn.onPower)', self.ui)
         self.assertIn('before: Self.saved?.before ?? before', self.ui)
+        self.assertIn('guard before != nil || Self.saved?.before != nil else {', self.ui)
         self.assertIn('WizardAlwaysOn.restoreCommand(saved)', self.ui)
         off = self.ui[self.ui.index('    func turnOff()'):self.ui.index('    static func removeAgent()')]
         self.assertIn('Self.removeAgent()', off)
@@ -108,9 +111,15 @@ class AlwaysOnWiring(unittest.TestCase):
         self.assertIn('DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)', handler)
         self.assertIn('self?.quitAll()', handler)
 
-    def test_reset_and_uninstall_remove_the_agent_before_stopping_the_host(self):
+    def test_reset_and_uninstall_put_power_back_and_remove_the_agent_before_stopping_the_host(self):
         reset = self.app[self.app.index('    @MainActor func runReset('):]
+        # The saved values live in the folder the reset erases: restore first, erase only after.
+        self.assertLess(reset.index('WizardAlwaysOnSettings.restoreBeforeErase('), reset.index('self?.runResetNow('))
+        self.assertLess(reset.index('self?.runResetNow('), reset.index('@MainActor private func runResetNow('))
         self.assertLess(reset.index('WizardAlwaysOnSettings.removeAgent()'), reset.index('stopHostForReset {'))
+        restore = self.ui[self.ui.index('    static func restoreBeforeErase('):]
+        self.assertIn('guard let saved = Self.saved, saved.on else { then(true); return }', restore)
+        self.assertIn('WizardAlwaysOn.restoreCommand(saved)', restore)
         remove = self.ui[self.ui.index('    static func removeAgent()'):]
         self.assertIn('guard a.status == .enabled || a.status == .requiresApproval else { return }', remove)
         self.assertIn('guard WizardShared.osInstalled, !WizardReset.active else { return }', remove)

@@ -2700,6 +2700,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @MainActor func runReset(trash: Bool, uninstall: Bool = false) {
+        // try-wizard#453: Run 24/7's saved sleep and power-failure settings live in the folder this erases: put them
+        // back first (one admin prompt; nothing happens when Run 24/7 was never turned on).
+        WizardAlwaysOnSettings.restoreBeforeErase(window: controller.window) { [weak self] go in
+            if go { self?.runResetNow(trash: trash, uninstall: uninstall) }
+        }
+    }
+
+    @MainActor private func runResetNow(trash: Bool, uninstall: Bool) {
         let name = WizardOSName.text
         let verb = uninstall ? "uninstalled" : "reset"
         if let why = resetRefusal() { WizardReset.tell("\(name) can't be \(verb) right now", why, window: controller.window); return }

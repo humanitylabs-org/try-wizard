@@ -56,6 +56,8 @@ plist "$HOST/Contents/Info.plist" "Wizard Host" org.humanitylabs.wizard.mvp.host
 # Run 24/7 on this Mac (try-wizard#453, switch RunAlwaysOn): the launchd agent SMAppService.agent registers only when the
 # owner turns it on. It starts Wizard Host (which boots WizardOS) at login and again after a crash (Crashed only: a Host
 # that quits or finds another Host running stays quit); ExitTimeOut outlasts the Host's 90 s clean stop of WizardOS.
+# A plist in the bundle is static, so it can't pass the --wizard-data-home the app passes: the Host then reads the same
+# DataHome from the app's defaults domain (WizardShared.supportDir), which is the app's folder on every owner's Mac.
 mkdir -p "$APP/Contents/Library/LaunchAgents"
 cat > "$APP/Contents/Library/LaunchAgents/org.humanitylabs.wizard.mvp.host.alwayson.plist" <<'AGENT'
 <?xml version="1.0" encoding="UTF-8"?>
