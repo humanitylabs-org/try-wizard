@@ -224,12 +224,15 @@ OSA
   [[ -d "$DEST" ]] || die "Finder reported a copy but $DEST is missing"
   say "dmg: Finder copied WizardOS.app to /Applications (quarantine: $(xattr -p com.apple.quarantine "$DEST" 2>/dev/null || echo none))"
   spctl --assess --type execute -vv "$DEST" > "$EVIDENCE/dmg-spctl-assess.log" 2>&1
-  if grep -q rejected "$EVIDENCE/dmg-spctl-assess.log"; then
-    # A pull request's build is not notarized: approve it as Open Anyway would, so the pass still checks the rest.
-    local q; q=$(xattr -p com.apple.quarantine "$DEST" 2>/dev/null || true)
-    [[ -z "$q" ]] || xattr -w com.apple.quarantine "$(printf '%04x' $(( 0x${q%%;*} | 0x40 )));${q#*;}" "$DEST"
-    say "dmg: not notarized (a pull request build); approved like Open Anyway"
-  fi
+  # The first open of anything downloaded asks once, "WizardOS is an app downloaded from the Internet. Are you sure
+  # you want to open it?", and macOS holds the app at _dyld_start until a person clicks Open (release 0.8.87's first
+  # run: both legs held there; nobody clicks on a runner). Record that click the way macOS does (the user-approved
+  # bit, 0x40, in the copy's quarantine flags); everything after it, the launch from /Applications and the older
+  # copy's retirement, is what this pass checks. A pull request's build (not notarized) gets the same approval,
+  # as Open Anyway would.
+  local q; q=$(xattr -p com.apple.quarantine "$DEST" 2>/dev/null || true)
+  [[ -z "$q" ]] || xattr -w com.apple.quarantine "$(printf '%04x' $(( 0x${q%%;*} | 0x40 )));${q#*;}" "$DEST"
+  say "dmg: first-open confirmation recorded like a person clicking Open (quarantine now: $(xattr -p com.apple.quarantine "$DEST" 2>/dev/null || echo none))"
   say "dmg: Gatekeeper assessment: $(tr '\n' ' ' < "$EVIDENCE/dmg-spctl-assess.log")"
 }
 run_pass() { # $1 pass; 0 pass, 1 fail, 3 inconclusive, 4 skipped
