@@ -143,6 +143,11 @@ class AlwaysOnWiring(unittest.TestCase):
         self.assertNotIn('NSLog', auth[:auth.index('\n    }\n')], 'never log what goes to stdin')
         self.assertIn('restartButton.isHidden = !fileVaultOn', self.ui)
 
+    def test_set_it_up_again_is_hidden_when_the_switch_is_off(self):
+        # turnOn() returns at once with the switch off, so the button would do nothing: only turning off is offered.
+        self.assertIn('|| (s.fix == .turnOnAgain && !WizardShared.alwaysOnOn)', self.ui)
+        self.assertIn('guard WizardShared.alwaysOnOn, !busy else { return }', self.ui)
+
     def test_refuses_an_install_with_its_own_data_home(self):
         # The agent passes no --wizard-data-home, so launchd's Host boots the default folder: refuse before any change.
         self.assertNotIn('--wizard-data-home', str(self.agent_plist()))

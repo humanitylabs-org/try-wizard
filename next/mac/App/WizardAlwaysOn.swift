@@ -106,7 +106,9 @@ final class WizardAlwaysOnSettings: NSObject {
         case .turnOnAgain: fixButton.title = "Set It Up Again"
         case nil: fixButton.title = ""
         }
+        // Set It Up Again needs the switch (turnOn checks it): with the switch off only turning it off is offered.
         fixButton.isHidden = s.fix == nil || (s.fix == .fileVault && Self.saved?.fileVault == .keep)
+            || (s.fix == .turnOnAgain && !WizardShared.alwaysOnOn)
         // FileVault on: a restart the owner plans comes back by itself through macOS's authenticated restart.
         restartButton.isHidden = !fileVaultOn
         NSLog("Wizard: Run 24/7 status: \(s.headline) \(s.missing.joined(separator: " | "))")
@@ -176,6 +178,8 @@ final class WizardAlwaysOnSettings: NSObject {
 
     /// A Host the app launched isn't launchd's, so launchd wouldn't restart it after a crash: let it stop WizardOS
     /// cleanly and quit, then launchd starts it again (WizardOS is back in about a minute).
+    /// register() (RunAtLoad) starts a launchd Host at once; it sees this Host still running and exits 0, which launchd
+    /// leaves stopped (not a crash). Once this Host has quit, ensureRunning kickstarts the agent's Host.
     private func handOverHostToLaunchd() {
         guard HostControl.isRunning, Self.agent.status == .enabled else { HostControl.ensureRunning(); return }
         NSLog("Wizard: Run 24/7: handing Wizard Host over to launchd (WizardOS restarts once)")
