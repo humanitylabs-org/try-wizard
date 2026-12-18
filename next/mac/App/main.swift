@@ -609,6 +609,10 @@ enum HostControl {
         guard !WizardReset.active else { NSLog("Wizard: reset in progress; not launching Wizard Host"); return }
         guard !hasForeignRunner else { NSLog("Wizard: another candidate's Host is running; not launching or controlling it"); return }
         if !isRunning {
+            // try-wizard#453: with Run 24/7 on, launchd starts the Host (and restarts it after a crash).
+            if WizardShared.alwaysOnOn, WizardAlwaysOnSettings.agent.status == .enabled, WizardAlwaysOnSettings.kickstartHost() {
+                NSLog("Wizard: Wizard Host started through launchd (Run 24/7)"); return
+            }
             let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = false; cfg.addsToRecentItems = false
             cfg.arguments = ["--wizard-data-home", WizardShared.supportDir.path]
             NSWorkspace.shared.openApplication(at: embeddedHostURL, configuration: cfg) { _, err in
@@ -2040,6 +2044,12 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             guard let self, !failed, Store.active?.kind == .thisMac, self.voiceConnectionGeneration == generation else { return }
             if ok {
                 NSLog("Wizard: local back end ready after %.2fs", Date().timeIntervalSince(started))
+                // try-wizard#453: on a Mac with no battery, offer Run 24/7 once (switch RunAlwaysOn only).
+                if WizardShared.alwaysOnOn {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                        MainActor.assumeIsolated { WizardAlwaysOnSettings.shared.offerOnce(window: self?.window) }
+                    }
+                }
                 if Self.holdForTesterUpdate() {
                     // A tester install: the Host installs the newest For testers WizardOS first, so the setup the
                     // phone joins is that one. Same bar; WizardOS restarts once, then this waits for it again.
@@ -2694,6 +2704,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let verb = uninstall ? "uninstalled" : "reset"
         if let why = resetRefusal() { WizardReset.tell("\(name) can't be \(verb) right now", why, window: controller.window); return }
         WizardReset.active = true
+        // try-wizard#453: Run 24/7's launchd agent must not start the Host again while this erases (a no-op when unused).
+        WizardAlwaysOnSettings.removeAgent()
         let title = uninstall ? "Uninstalling \(name)" : "Resetting \(name)"
         controller.showOverlay(title, "Stopping \(name) on this Mac…", spinning: true)
         stopHostForReset { [weak self] refusal in

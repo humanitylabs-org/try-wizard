@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""try-wizard#453: Run 24/7 on this Mac (switch RunAlwaysOn) is wired end to end and changes nothing when off.
+
+The rules (pmset parsing, commands, saved state, status line) are XCTest-covered (Tests/AlwaysOn, `swift test` on macOS
+CI). This pins the wiring the Swift tests can't see: the bundled launchd agent, the switch off by default, every
+system change behind the switch and the owner's own action, the Host's clean stop under launchd, and reset removing it.
+"""
+import plistlib
+import re
+import unittest
+from pathlib import Path
+
+MAC = Path(__file__).resolve().parents[1]
+ROOT = MAC.parents[1]
+
+
+class AlwaysOnWiring(unittest.TestCase):
+    def setUp(self):
+        self.host = (MAC / 'Host/main.swift').read_text()
+        self.app = (MAC / 'App/main.swift').read_text()
+        self.ui = (MAC / 'App/WizardAlwaysOn.swift').read_text()
+        self.settings = (MAC / 'App/WizardVMResources.swift').read_text()
+        self.shared = (MAC / 'Shared/Shared.swift').read_text()
+        self.rules = (MAC / 'Shared/AlwaysOn.swift').read_text()
+        self.build = (MAC / 'build.sh').read_text()
+
+    def agent_plist(self):
+        m = re.search(r"<<'AGENT'\n(.*?)\nAGENT\n", self.build, re.S)
+        self.assertIsNotNone(m, 'build.sh writes the agent plist from a quoted heredoc')
+        return plistlib.loads(m.group(1).encode())
+
+    def test_agent_plist_starts_the_host_restarts_it_after_a_crash_and_waits_for_its_clean_stop(self):
+        p = self.agent_plist()
+        self.assertIn('mkdir -p "$APP/Contents/Library/LaunchAgents"', self.build)
+        self.assertIn('"$APP/Contents/Library/LaunchAgents/org.humanitylabs.wizard.mvp.host.alwayson.plist"', self.build)
+        self.assertEqual(p['Label'], 'org.humanitylabs.wizard.mvp.host.alwayson')
+        self.assertIn('static let agentLabel = "org.humanitylabs.wizard.mvp.host.alwayson"', self.rules)
+        self.assertEqual(p['BundleProgram'], 'Contents/Library/LoginItems/Wizard Host.app/Contents/MacOS/Wizard Host')
+        self.assertEqual(p['ProgramArguments'], ['Wizard Host', '--always-on'])
+        self.assertIn('static let hostArgument = "--always-on"', self.rules)
+        self.assertIs(p['RunAtLoad'], True)
+        # Only a crash restarts it: a Host that quits, or exits because another Host runs, stays quit.
+        self.assertEqual(p['KeepAlive'], {'Crashed': True})
+        self.assertEqual(p['ExitTimeOut'], 120)
+        self.assertIn('static let exitTimeOut = 120', self.rules)
+        self.assertEqual(p['LimitLoadToSessionType'], 'Aqua')
+        self.assertEqual(p['AssociatedBundleIdentifiers'], ['org.humanitylabs.wizard.mvp'])
+        # The plist is written before the bundle is signed, so the signature seals it.
+        self.assertLess(self.build.index('alwayson.plist" <<'), self.build.index('codesign --force'))
+
+    def test_app_compiles_the_rules_and_the_window(self):
+        app = [l for l in self.build.splitlines() if '-o "$APP/Contents/MacOS/Wizard"' in l]
+        self.assertEqual(len(app), 1)
+        self.assertIn('Shared/AlwaysOn.swift', app[0])
+        self.assertIn('App/WizardAlwaysOn.swift', app[0])
+        package = (MAC / 'Package.swift').read_text()
+        self.assertIn('sources: ["AlwaysOn.swift"]', package)
+        self.assertIn('path: "Tests/AlwaysOn"', package)
+
+    def test_switch_is_off_by_default_and_read_from_the_app_domain(self):
+        self.assertIn('defaults?.bool(forKey: "RunAlwaysOn") ?? false', self.shared)
+        self.assertIn('static let switchKey = "RunAlwaysOn"', self.rules)
+
+    def test_switch_off_changes_nothing(self):
+        # Settings shows the section, the menu item and the offer only with the switch on.
+        self.assertIn('guard WizardShared.vmResourcesOn || WizardShared.alwaysOnOn else { return }', self.settings)
+        self.assertIn('if WizardShared.alwaysOnOn { views.append(WizardAlwaysOnSettings.shared.section()) }', self.settings)
+        self.assertIn('if WizardShared.vmResourcesOn {', self.settings)
+        offer = self.ui[self.ui.index('    func offerOnce('):]
+        self.assertIn('guard WizardShared.alwaysOnOn, !Self.isOn', offer)
+        self.assertIn('if WizardShared.alwaysOnOn {\n                    DispatchQueue.main.asyncAfter', self.app)
+        turn_on = self.ui[self.ui.index('    func turnOn()'):]
+        self.assertIn('guard WizardShared.alwaysOnOn, !busy else { return }', turn_on)
+        # The Host starts through launchd only with the switch on and the agent registered; else exactly as before.
+        ensure = self.app[self.app.index('    static func ensureRunning()'):self.app.index('    static func send(')]
+        self.assertIn('if WizardShared.alwaysOnOn, WizardAlwaysOnSettings.agent.status == .enabled, WizardAlwaysOnSettings.kickstartHost()', ensure)
+        self.assertIn('NSWorkspace.shared.openApplication(at: embeddedHostURL', ensure)
+        # The Host's SIGTERM handling exists only when launchd's agent started it.
+        self.assertIn('if CommandLine.arguments.contains("--always-on") { stopCleanlyOnSIGTERM() }', self.host)
+        # Nothing registers the agent or runs pmset outside the owner's turn-on.
+        self.assertEqual(self.ui.count('.register()'), 1)
+        self.assertNotIn('.register()', self.app)
+        self.assertNotIn('pmset', self.app)
+        self.assertNotIn('pmset', self.host)
+
+    def test_turning_on_saves_the_old_values_and_turning_off_puts_them_back(self):
+        self.assertIn('WizardAlwaysOn.pmsetCommand(WizardAlwaysOn.onPower)', self.ui)
+        self.assertIn('before: Self.saved?.before ?? before', self.ui)
+        self.assertIn('WizardAlwaysOn.restoreCommand(saved)', self.ui)
+        off = self.ui[self.ui.index('    func turnOff()'):self.ui.index('    static func removeAgent()')]
+        self.assertIn('Self.removeAgent()', off)
+        self.assertIn('removeItem(at: WizardShared.alwaysOnFile)', off)
+        # Display sleep is never touched; the admin command takes only digits and fixed words.
+        self.assertNotIn('displaysleep', self.rules + self.ui)
+        self.assertIn("guard command.allSatisfy({ $0.isLetter || $0.isNumber || \" /-\".contains($0) })", self.ui)
+
+    def test_filevault_is_the_owners_choice_never_turned_off_by_the_app(self):
+        self.assertNotIn('fdesetup disable', self.ui + self.rules)
+        self.assertNotIn('sysadminctl', self.ui + self.rules)
+        self.assertNotIn('kcpassword', self.ui + self.rules)
+        self.assertIn('if fileVaultOn == true && choice == nil {', self.ui)
+        self.assertIn('x-apple.systempreferences:com.apple.preference.security?FileVault', self.ui)
+
+    def test_host_stops_cleanly_when_launchd_asks(self):
+        handler = self.host[self.host.index('    private func stopCleanlyOnSIGTERM()'):]
+        handler = handler[:handler.index('\n    }\n') + 6]
+        self.assertIn('signal(SIGTERM, SIG_IGN)', handler)
+        self.assertIn('DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)', handler)
+        self.assertIn('self?.quitAll()', handler)
+
+    def test_reset_and_uninstall_remove_the_agent_before_stopping_the_host(self):
+        reset = self.app[self.app.index('    @MainActor func runReset('):]
+        self.assertLess(reset.index('WizardAlwaysOnSettings.removeAgent()'), reset.index('stopHostForReset {'))
+        remove = self.ui[self.ui.index('    static func removeAgent()'):]
+        self.assertIn('guard a.status == .enabled || a.status == .requiresApproval else { return }', remove)
+        self.assertIn('guard WizardShared.osInstalled, !WizardReset.active else { return }', remove)
+
+    def test_the_approach_is_documented(self):
+        doc = (MAC / 'ALWAYS-ON.md').read_text()
+        for words in ['FileVault', 'automatic login', 'pmset -g', 'RunAlwaysOn', 'Virtualization']:
+            self.assertIn(words, doc)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -90,6 +90,14 @@ enum WizardShared {
         let defaults = Bundle.main.bundleIdentifier == appBundleID ? UserDefaults.standard : UserDefaults(suiteName: appBundleID)
         return defaults?.bool(forKey: "VMResources") ?? false
     }
+    /// Switch `RunAlwaysOn` (try-wizard#453, off by default): `defaults write org.humanitylabs.wizard.mvp RunAlwaysOn -bool YES`.
+    /// Off: no Settings section, no offer, no pmset or launchd change; Wizard Host starts the way it always did.
+    static var alwaysOnOn: Bool {
+        let defaults = Bundle.main.bundleIdentifier == appBundleID ? UserDefaults.standard : UserDefaults(suiteName: appBundleID)
+        return defaults?.bool(forKey: "RunAlwaysOn") ?? false
+    }
+    /// Run 24/7's saved state (Shared/AlwaysOn.swift `Saved`): on, and pmset's values before it changed them.
+    static var alwaysOnFile: URL { supportDir.appendingPathComponent("always-on.json") }
     /// The owner's VM size (Shared/VMResources.swift), read by the Host at every VM start.
     static var vmResourcesFile: URL { supportDir.appendingPathComponent("vm-resources.json") }
     static var logsDir: URL { supportDir.appendingPathComponent("logs", isDirectory: true) }
