@@ -57,8 +57,14 @@ still on when its switch is turned off, the section stays in Settings so it can 
 
 ## Done when (real Apple-silicon Mac mini)
 
+The issue's own allowance decides the FileVault cases: a planned restart uses macOS's authenticated restart, and what
+FileVault makes impossible without the owner's choice passes with the setting he chose (asked once, above). No route
+gets a FileVault-on Mac past the unlock screen after a power cut without someone typing the password: the disk key is
+not on the Mac until then, and keeping a copy of the password on the same disk would defeat FileVault.
+
 - Restart with nobody at the Mac: WizardOS is back and the phone reconnects within 2 minutes (FileVault off and
-  automatic login on: any restart; FileVault kept on: Restart This Mac…, the authenticated restart).
+  automatic login on: any restart; FileVault kept on: Restart This Mac…, the authenticated restart, and restarts
+  macOS makes for its updates).
 - Power pulled and plugged back in: back with no keyboard or screen (FileVault off), or after the password (kept on).
 - A macOS update that restarts the Mac: back by itself either way.
 - Turning it off: `pmset -g` shows the sleep and autorestart values from before.

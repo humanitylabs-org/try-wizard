@@ -143,6 +143,14 @@ class AlwaysOnWiring(unittest.TestCase):
         self.assertNotIn('NSLog', auth[:auth.index('\n    }\n')], 'never log what goes to stdin')
         self.assertIn('restartButton.isHidden = !fileVaultOn', self.ui)
 
+    def test_refuses_an_install_with_its_own_data_home(self):
+        # The agent passes no --wizard-data-home, so launchd's Host boots the default folder: refuse before any change.
+        self.assertNotIn('--wizard-data-home', str(self.agent_plist()))
+        body = self.ui.split('func turnOn() {', 1)[1]
+        guard = body.index('UserDefaults.standard.string(forKey: "DataHome") != nil')
+        self.assertLess(guard, body.index('Task.detached'))
+        self.assertLess(guard, body.index('busy = true'))
+
     def test_the_approach_is_documented(self):
         doc = (MAC / 'ALWAYS-ON.md').read_text()
         for words in ['FileVault', 'automatic login', 'pmset -g', 'RunAlwaysOn', 'Virtualization']:

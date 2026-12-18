@@ -120,6 +120,13 @@ final class WizardAlwaysOnSettings: NSObject {
 
     func turnOn() {
         guard WizardShared.alwaysOnOn, !busy else { return }
+        // The agent starts Wizard Host without --wizard-data-home, so it boots the default Wizard folder. An install
+        // with its own DataHome (internal-test identity) would boot a different folder under launchd: refuse.
+        if UserDefaults.standard.string(forKey: "DataHome") != nil {
+            toggle.state = .off
+            WizardReset.tell("Run 24/7 wasn't turned on", "This Wizard keeps its data in its own test folder, and Run 24/7 starts only the default Wizard folder.\n\nNothing was changed.", window: view?.window)
+            return
+        }
         busy = true; toggle.isEnabled = false
         status.stringValue = "Setting up…"
         Task.detached(priority: .userInitiated) {
