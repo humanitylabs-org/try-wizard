@@ -102,9 +102,14 @@ class FirstSetupEndsOnTheShownRelease(unittest.TestCase):
         self.assertIn('WizardSetupPageSource.shownRelease(WizardEarlySetup.pageCache) { f["release"] = shown }', b)
 
     def test_target_rule(self):
+        # wizard-os#1746: the newer of the shown page's release and the channel's (cases in Tests/OSUpdateVerdict).
         b = self.host.split('static func firstSetupTarget(', 1)[1].split('\n    }\n', 1)[0]
-        self.assertIn('guard let want = shown ?? channel, isVersion(want) else { return nil }', b)
-        self.assertIn('return installed.isEmpty || newer(want, than: installed) ? want : nil', b)
+        self.assertIn('WizardOSUpdateVerdict.firstSetupTarget(shown: shown, channel: channel, installed: installed)', b)
+        v = (MAC / 'Shared/OSUpdateVerdict.swift').read_text()
+        r = v.split('static func firstSetupTarget(', 1)[1].split('\n    }\n', 1)[0]
+        self.assertNotIn('shown ?? channel', r)
+        self.assertIn('for v in known.dropFirst() where newer(v, than: want) { want = v }', r)
+        self.assertIn('return installed.isEmpty || newer(want, than: installed) ? want : nil', r)
 
     def test_install_asks_for_exactly_the_target(self):
         b = self.host.split('private func install(kind: String) {', 1)[1].split('\n    }\n', 1)[0]
