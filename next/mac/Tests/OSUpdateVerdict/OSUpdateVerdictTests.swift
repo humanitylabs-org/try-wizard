@@ -70,4 +70,23 @@ final class OSUpdateVerdictTests: XCTestCase {
         XCTAssertEqual(WizardOSUpdateVerdict.reasonCode(nil), "-")
         XCTAssertEqual(WizardOSUpdateVerdict.reasonCode("something new"), "other")
     }
+
+    // wizard-os#1746: a fresh Mac 0.8.88 (disk WizardOS 0.3.872, its setup page from that same release) on For testers,
+    // whose newest was 0.3.873, skipped its first-setup update and offered 0.3.873 on the owner's first screen.
+    func testFirstSetupTargetTakesTheNewerOfShownAndChannel() {
+        let t = WizardOSUpdateVerdict.firstSetupTarget
+        XCTAssertEqual(t("0.3.872", "0.3.873", "0.3.872"), "0.3.873")    // the reported case
+        XCTAssertEqual(t("0.3.710", "0.3.707", "0.3.707"), "0.3.710")    // never an older page than it showed (8 Dec)
+        XCTAssertEqual(t(nil, "0.3.873", "0.3.872"), "0.3.873")
+        XCTAssertEqual(t("0.3.873", nil, "0.3.872"), "0.3.873")
+        XCTAssertEqual(t("bad", "0.3.873", "0.3.872"), "0.3.873")
+        XCTAssertEqual(t("0.3.873", "0.3.873", ""), "0.3.873")
+        XCTAssertNil(t("0.3.872", "0.3.872", "0.3.872"))                 // up to date: nothing to do
+        XCTAssertNil(t("0.3.871", "0.3.871", "0.3.872"))                 // never backwards
+        XCTAssertNil(t(nil, nil, "0.3.872"))
+        XCTAssertNil(t("x", "y", "0.3.872"))
+        XCTAssertTrue(WizardOSUpdateVerdict.isVersion("0.3.873"))
+        XCTAssertTrue(WizardOSUpdateVerdict.isVersion("0.3.873-mac.1"))
+        XCTAssertFalse(WizardOSUpdateVerdict.isVersion("0.3"))
+    }
 }

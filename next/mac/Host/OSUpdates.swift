@@ -267,8 +267,8 @@ final class OSUpdates {
         firstSetupAsked = true
         // Not `update-check`: that is Automatic's question and a fresh box is on Ask me, so it never named a release
         // and setup stayed on the disk's WizardOS (Miguel's Mac, 8 Dec: 0.3.707 with 0.3.710's setup page shown).
-        // The target is the release whose setup page this install showed (`release`, resolved once by Wizard.app),
-        // else the channel's current release; never older than what is installed.
+        // The target is the newer of the release whose setup page this install showed (`release`, resolved once by
+        // Wizard.app) and the channel's current release (wizard-os#1746); never older than what is installed.
         let shown = (f["release"] as? String).flatMap { Self.isVersion($0) ? $0 : nil }
         vm.control("update-status", timeout: 120) { [weak self] data in
             guard let self else { return }
@@ -289,11 +289,10 @@ final class OSUpdates {
         return true
     }
 
-    /// The release a fresh install's first setup updates to: the one whose setup page it showed, else the channel's;
-    /// nil when that is not newer than the installed one (never backwards).
+    /// The release a fresh install's first setup updates to: the newer of the one whose setup page it showed and the
+    /// channel's newest (wizard-os#1746); nil when that is not newer than the installed one (never backwards).
     static func firstSetupTarget(shown: String?, channel: String?, installed: String) -> String? {
-        guard let want = shown ?? channel, isVersion(want) else { return nil }
-        return installed.isEmpty || newer(want, than: installed) ? want : nil
+        WizardOSUpdateVerdict.firstSetupTarget(shown: shown, channel: channel, installed: installed)
     }
 
     // MARK: Automatic: only at night, only on Automatic, with a 5-minute heads-up
@@ -339,9 +338,7 @@ final class OSUpdates {
     }
 
     /// A release version, or a private test build of one (`0.3.241-mac.1`); nothing else reaches wizard-ctl.
-    static func isVersion(_ v: String) -> Bool {
-        v.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,24})?$"#, options: .regularExpression) != nil
-    }
+    static func isVersion(_ v: String) -> Bool { WizardOSUpdateVerdict.isVersion(v) }
 
     /// When Automatic may look: only at night, on every channel (wizard-os#1672), unless they said Not tonight.
     private func mayCheck(_ now: Date) -> Bool {

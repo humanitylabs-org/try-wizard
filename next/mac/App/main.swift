@@ -2160,7 +2160,8 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         try? FileManager.default.createDirectory(at: testerFirstSetupURL.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
         var f: [String: Any] = ["state": "wanted", "at": Date().timeIntervalSince1970]
-        // The release whose setup page this install showed: setup ends on exactly it (never on an older one).
+        // The release whose setup page this install showed: setup never ends on an older one (the Host takes the
+        // channel's newer release when there is one, wizard-os#1746).
         if let shown = WizardSetupPageSource.shownRelease(WizardEarlySetup.pageCache) { f["release"] = shown }
         if let d = try? JSONSerialization.data(withJSONObject: f) { try? d.write(to: testerFirstSetupURL, options: .atomic) }
     }

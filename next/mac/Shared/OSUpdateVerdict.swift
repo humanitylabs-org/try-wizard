@@ -29,6 +29,23 @@ enum WizardOSUpdateVerdict {
         return false
     }
 
+    /// A WizardOS release number (major.minor.patch, an optional test-build suffix).
+    static func isVersion(_ v: String) -> Bool {
+        v.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,24})?$"#, options: .regularExpression) != nil
+    }
+
+    /// The release a fresh install's first setup updates to (Host/OSUpdates.swift firstSetupUpdateOnce): the newer of
+    /// the one whose setup page it showed and the channel's newest, so setup never ends on an older page than it
+    /// showed (Miguel, 8 Dec 2026) and the owner's first screen never offers an update (wizard-os#1746: the page comes
+    /// from the disk's own release since 16 Dec, so preferring it skipped the For testers release every time).
+    /// nil when that is not newer than the installed one (never backwards).
+    static func firstSetupTarget(shown: String?, channel: String?, installed: String) -> String? {
+        let known = [shown, channel].compactMap { $0 }.filter { isVersion($0) }
+        guard var want = known.first else { return nil }
+        for v in known.dropFirst() where newer(v, than: want) { want = v }
+        return installed.isEmpty || newer(want, than: installed) ? want : nil
+    }
+
     /// The target, or a newer release cut while the disk was copied (#696 review 4d), is installed.
     static func landed(_ st: [String: Any], target: String?) -> Bool {
         guard let installed = st["installed"] as? String else { return false }

@@ -830,8 +830,9 @@ public enum WizardSetupPageSource {
     }
 
     /// The WizardOS release whose setup page this install showed (Miguel, 8 Dec 2026: a fresh Mac ended on its disk's
-    /// 0.3.707 while the page it showed was 0.3.710's). Resolved once, here; the first-setup update installs exactly
-    /// this release (Host/OSUpdates.swift firstSetupUpdateOnce via first-setup-update.json `release`).
+    /// 0.3.707 while the page it showed was 0.3.710's). Resolved once, here; the first-setup update installs this
+    /// release or the channel's newer one (Host/OSUpdates.swift firstSetupUpdateOnce via first-setup-update.json
+    /// `release`; wizard-os#1746).
     static let shownFile = ".shown-release.json"
     public static func recordShown(_ cache: URL, version: String, commit: String) {
         try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
