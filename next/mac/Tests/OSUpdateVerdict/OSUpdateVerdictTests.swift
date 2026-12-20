@@ -60,6 +60,21 @@ final class OSUpdateVerdictTests: XCTestCase {
         }
     }
 
+    // try-wizard#461: only a `failed` answer of the guest's Tailscale step rolls back, under its own code.
+    func testTailscaleCases() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("cases.json")
+        let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let all = try XCTUnwrap(doc["tailscale_cases"] as? [[String: Any]])
+        XCTAssertGreaterThan(all.count, 5)
+        for c in all {
+            let name = c["name"] as? String ?? "?"
+            let problem = WizardOSUpdateVerdict.tailscaleProblem(c["answer"] as? [String: Any])
+            XCTAssertEqual(problem, c["problem"] as? String, name)
+            if let code = c["code"] as? String { XCTAssertEqual(WizardOSUpdateVerdict.reasonCode(problem), code, name) }
+        }
+        XCTAssertEqual(WizardOSUpdateVerdict.reasonCode("The installer said: Tailscale is not signed in"), "installer")
+    }
+
     func testWindowReasonAndNewer() {
         XCTAssertEqual(WizardOSUpdateVerdict.reasonCode(WizardOSUpdateVerdict.windowProblem(installed: "0.3.765")), "window")
         XCTAssertEqual(WizardOSUpdateVerdict.windowWait, 5 * 60)

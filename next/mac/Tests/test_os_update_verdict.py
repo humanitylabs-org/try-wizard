@@ -87,6 +87,37 @@ def test_cli_judge_and_finished():
         assert (early.returncode, late.returncode) == (1, 0)
 
 
+def test_tailscale_step_cases():
+    # try-wizard#461: only the guest Tailscale step's `failed` rolls back; an older guest (no answer) goes on.
+    assert len(CASES["tailscale_cases"]) > 5
+    for c in CASES["tailscale_cases"]:
+        assert v.tailscale_problem(c["answer"]) == c.get("problem"), c["name"]
+    assert '("tailscale didn\'t come back", "tailscale")' in SWIFT.split("reasonCodes")[1].split("(\"installer said")[0]
+    # The Mac runs it after the read-back passed and before the window check, and rolls back on `failed`.
+    i, t, w = (HOST.index(x) for x in ("WizardOSUpdateVerdict.installProblem(st, target: target, osName:",
+                                       'vm.control("tailscale-update \\(installed ?? "-")"',
+                                       "self.restore(WizardOSUpdateVerdict.windowProblem(installed: installed))"))
+    assert i < t and w < t   # probe() is declared before the step that starts it
+    assert "if let why = WizardOSUpdateVerdict.tailscaleProblem(res) { self.restore(why); return }" in HOST
+    assert "timeout: WizardOSUpdateVerdict.tailscaleWait" in HOST
+    # Switch TailscaleUpdate (off by default): off skips the step and the window check runs as before.
+    shared = (MAC / "Shared/Shared.swift").read_text()
+    assert 'defaults?.bool(forKey: "TailscaleUpdate") ?? false' in shared
+    g = HOST.index("guard WizardShared.tailscaleUpdateOn else {")
+    assert w < g < t and "probe(); return" in HOST[g:t]
+    with tempfile.TemporaryDirectory() as d:
+        st, ts = Path(d) / "st.json", Path(d) / "ts.json"
+        st.write_text(json.dumps({"installed": "0.3.890", "installing": False, "failed": False, "receipt": "pinned"}))
+        ts.write_text(json.dumps({"state": "failed", "reason": "Tailscale's node identity changed during its update"}))
+        bad = subprocess.run([sys.executable, str(VERDICT), "judge", str(st), "0.3.890", "200", str(ts)],
+                             capture_output=True, text=True)
+        assert bad.returncode == 1 and "Tailscale didn't come back" in bad.stdout, bad.stdout
+        ts.write_text(json.dumps({"state": "updated"}))
+        good = subprocess.run([sys.executable, str(VERDICT), "judge", str(st), "0.3.890", "200", str(ts)])
+        old = subprocess.run([sys.executable, str(VERDICT), "judge", str(st), "0.3.890", "200"])
+        assert (good.returncode, old.returncode) == (0, 0)
+
+
 def test_host_uses_the_verdict_and_still_rolls_back_with_its_reason():
     assert "WizardOSUpdateVerdict.finished(st, target:" in HOST
     assert "sawInstalling = true; lastInstalling = Date()" in HOST

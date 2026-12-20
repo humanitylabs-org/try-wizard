@@ -85,12 +85,27 @@ enum WizardOSUpdateVerdict {
         return nil
     }
 
+    /// How long the guest's Tailscale step may take (try-wizard#461): its own limits add up to about 15 minutes (apt,
+    /// the 2-minute wait for `tailscaled`, the 60 s wait for the phone link).
+    static let tailscaleWait: TimeInterval = 20 * 60
+
+    /// Why the guest's Tailscale step (wizard-ctl `tailscale-update`, next/guest/.../wizard-tailscale-update) is a
+    /// failed update (the Mac then puts the copy back), or nil. Only `failed` is: `current`, `updated`, `absent` and
+    /// `behind` (nothing changed) are fine, and an older guest without the step answers `unknown` (nil here).
+    static func tailscaleProblem(_ res: [String: Any]?) -> String? {
+        guard let res, res["state"] as? String == "failed" else { return nil }
+        let why = (res["reason"] as? String).map { String($0.prefix(200)) } ?? "no reason given"
+        return "Tailscale didn't come back right after its update: \(why)."
+    }
+
     static func windowProblem(installed: String?) -> String {
         "Wizard \(installed ?? "") was installed, but the Wizard window didn't answer."
     }
 
     /// A short code for the reason (the web words it); the full text stays in host.log.
-    static let reasonCodes: [(String, String)] = [("installer said", "installer"), ("installer stopped", "interrupted"),
+    /// First match wins: the Tailscale step's reason leads (its own reason can also say "didn't answer").
+    static let reasonCodes: [(String, String)] = [("tailscale didn't come back", "tailscale"), ("installer said", "installer"),
+        ("installer stopped", "interrupted"),
         ("part of the update", "drift"), ("reports", "version"), ("window didn", "window"), ("still running after", "timeout"),
         ("stopped during", "stopped"), ("stopped answering", "noanswer"), ("shut down cleanly", "shutdown"),
         ("free space", "space"), ("couldn't copy", "copy"), ("already up to date", "current"),
