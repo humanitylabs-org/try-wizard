@@ -24,6 +24,11 @@ signed-in guest) within 2 minutes; node ID, node key, operator and `tailscale se
 the Mac window's routes are copied from Serve again (wizard-local-routes.service); and when the phone link
 (https://<box>.<tailnet>.ts.net/) answered before, it must answer again within 60 s. Tailscale's settings are never
 written: no Funnel, SSH, routes, exit node, auth key or auto-update.
+
+apt, not pacman: the Mac guest is Debian trixie (next/guest/Dockerfile), with Tailscale from pkgs.tailscale.com.
+Tailscale's own auto-update (`tailscale set --auto-update`, which this guest's apt install would support) is left off
+on purpose: it upgrades and restarts tailscaled at its own time, outside the Mac's disk copy and roll-back, which this
+step must ride (try-wizard#461 ask 2 and its roll-back check). Decided on the issue.
 """
 from __future__ import annotations
 
