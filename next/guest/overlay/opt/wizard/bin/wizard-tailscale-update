@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Keep the Mac guest's Tailscale at or above the newest security fix (try-wizard#461).
+
+The guest installs Tailscale once, when its disk is built (wizard-provision runs os.sh with
+WIZARD_PRIVATE_ACCESS=tailscale, which adds pkgs.tailscale.com to apt), and nothing updated it after that. The Mac runs
+this through wizard-ctl (`tailscale-update <release>`) inside its WizardOS update, after the installer's read-back
+passed and before the window check (Host/OSUpdates.swift verify), so the disk copy taken before the update still covers
+it: a `failed` answer makes the Mac put the copy back, like any other failed update. One try per update, no retry loop.
+
+    wizard-tailscale-update [<installed WizardOS release>]
+
+Prints one JSON line: {"state": ..., "before": ..., "after": ..., "min": ..., "reason": ...}
+  absent   Tailscale isn't installed here (nothing to do)
+  current  already at or above the minimum
+  updated  upgraded, and everything below came back the same
+  behind   older than the minimum, but Tailscale's apt source has nothing newer (or isn't there); nothing changed
+  failed   the upgrade or one of its checks failed (the Mac rolls back)
+
+The minimum is the highest of FLOOR, the release record's `tailscale_min` (wizard-os releases/<release>.json) and
+`tailscale` in wizard-os releases/host-minimums.json (the minimum the Linux side reads, wizard-app-manager#1757).
+Only the `tailscale` package changes: apt reads Tailscale's own source list only, and the upgrade is refused when apt's
+plan names any other package. After `tailscaled` restarts it must reach the backend state it had before (Running for a
+signed-in guest) within 2 minutes; node ID, node key, operator and `tailscale serve status --json` must be identical;
+the Mac window's routes are copied from Serve again (wizard-local-routes.service); and when the phone link
+(https://<box>.<tailnet>.ts.net/) answered before, it must answer again within 60 s. Tailscale's settings are never
+written: no Funnel, SSH, routes, exit node, auth key or auto-update.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+FLOOR = "1.104.4"   # Tailscale's autumn 2026 security fixes (tailscale.com/security-bulletins)
+RECORD_URL = os.environ.get("WIZARD_RELEASE_RECORD_URL",
+                            "https://raw.githubusercontent.com/humanitylabs-org/wizard-os/main/releases/{v}.json")
+MINIMUMS_URL = os.environ.get("WIZARD_HOST_MINIMUMS_URL",
+                              "https://raw.githubusercontent.com/humanitylabs-org/wizard-os/main/releases/host-minimums.json")
+SOURCE_LIST = os.environ.get("WIZARD_TS_SOURCE_LIST", "/etc/apt/sources.list.d/tailscale.list")
+RUNNING_WAIT = float(os.environ.get("WIZARD_TS_RUNNING_WAIT", "120"))
+LINK_WAIT = float(os.environ.get("WIZARD_TS_LINK_WAIT", "60"))
+POLL = float(os.environ.get("WIZARD_TS_POLL", "2"))
+APT_ENV = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+CHANGING = False   # set once the package upgrade starts: from then on an unexpected error is a failed update
+
+
+def apt_source() -> list[str]:
+    """apt options that read Tailscale's source list and nothing else (Tailscale's own updater does the same)."""
+    return ["-o", f"Dir::Etc::sourcelist={SOURCE_LIST}", "-o", "Dir::Etc::sourceparts=-",
+            "-o", "APT::Get::List-Cleanup=0"]
+
+
+def run(cmd: list[str], timeout: float = 30, env=None) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def parse(v) -> tuple[int, int, int] | None:
+    m = re.match(r"\s*(\d+)\.(\d+)\.(\d+)", str(v or ""))
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def text(v: tuple[int, int, int]) -> str:
+    return ".".join(map(str, v))
+
+
+def installed() -> tuple[int, int, int] | None:
+    p = run(["tailscale", "version"], timeout=15)
+    return parse(p.stdout.splitlines()[0]) if p and p.returncode == 0 and p.stdout.strip() else None
+
+
+def fetch_json(url: str):
+    try:
+        if url.startswith("/"):
+            data = open(url, "rb").read(1 << 20)
+        else:
+            with urllib.request.urlopen(url, timeout=15) as r:
+                data = r.read(1 << 20)
+        d = json.loads(data)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def minimum(release: str | None) -> tuple[int, int, int]:
+    """The highest of FLOOR, the release record's `tailscale_min` and wizard-os releases/host-minimums.json's
+    `tailscale` (the file the Linux side reads, wizard-app-manager#1757; a string or {"min": ...}). Anything that
+    can't be read keeps FLOOR."""
+    found = [parse(FLOOR)]
+    if release and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,24})?", release):
+        found.append(parse((fetch_json(RECORD_URL.format(v=release)) or {}).get("tailscale_min")))
+    hm = (fetch_json(MINIMUMS_URL) or {}).get("tailscale")
+    found.append(parse(hm.get("min") if isinstance(hm, dict) else hm))
+    return max(v for v in found if v)
+
+
+def tailscale_json(*args: str):
+    p = run(["tailscale", *args], timeout=15)
+    if not p or p.returncode != 0:
+        return None
+    try:
+        return json.loads(p.stdout or "null")
+    except ValueError:
+        return None
+
+
+def snapshot() -> dict:
+    """What must be the same after the restart: backend state, node identity, operator and the Serve config."""
+    st = tailscale_json("status", "--json") or {}
+    me = st.get("Self") or {}
+    prefs = tailscale_json("debug", "prefs") or {}
+    serve = tailscale_json("serve", "status", "--json")
+    return {"state": st.get("BackendState"), "id": me.get("ID"), "key": me.get("PublicKey"),
+            "dns": (me.get("DNSName") or "").rstrip("."), "operator": prefs.get("OperatorUser"),
+            "serve": json.dumps(serve, sort_keys=True)}
+
+
+def link_answers(dns: str) -> bool:
+    """The phone link answers (any HTTP status: Serve is up and its certificate works)."""
+    if not dns:
+        return False
+    p = run(["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "8", f"https://{dns}/"], timeout=12)
+    return bool(p and p.returncode == 0 and p.stdout.strip() not in ("", "000"))
+
+
+def upgrade_plan() -> list[str] | None:
+    """The packages apt would install for a tailscale-only upgrade from Tailscale's source, or None when apt fails."""
+    p = run(["apt-get", "-s", "install", "--only-upgrade", "-y", *apt_source(), "tailscale"], timeout=60, env=APT_ENV)
+    if not p or p.returncode != 0:
+        return None
+    return sorted({ln.split()[1] for ln in p.stdout.splitlines() if ln.startswith(("Inst ", "Remv ")) and len(ln.split()) > 1})
+
+
+def answer(**kw) -> int:
+    print(json.dumps(kw))
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    release = argv[0] if argv else None
+    have = installed()
+    want = minimum(release)
+    out = {"min": text(want)}
+    if have is None:
+        return answer(state="absent", **out)
+    out["before"] = text(have)
+    if have >= want:
+        return answer(state="current", after=text(have), **out)
+    if not os.path.isfile(SOURCE_LIST):
+        return answer(state="behind", after=text(have), reason="Tailscale's apt source isn't on this guest", **out)
+    p = run(["apt-get", "update", "-qq", *apt_source()], timeout=90, env=APT_ENV)
+    if not p or p.returncode != 0:
+        # Nothing changed yet: an unreachable package server leaves Tailscale as it was, no roll-back for that.
+        return answer(state="behind", after=text(have), reason="couldn't reach Tailscale's package server", **out)
+    plan = upgrade_plan()
+    if plan is None:
+        return answer(state="behind", after=text(have), reason="apt couldn't plan the Tailscale upgrade", **out)
+    if not plan:
+        return answer(state="behind", after=text(have), reason="Tailscale's apt source has nothing newer", **out)
+    if plan != ["tailscale"]:
+        return answer(state="behind", after=text(have),
+                      reason="the upgrade would change other packages too: " + " ".join(plan)[:200], **out)
+    before = snapshot()
+    global CHANGING
+    CHANGING = True
+    link_before = before["state"] == "Running" and link_answers(before["dns"])
+    p = run(["apt-get", "install", "-y", "-qq", "--only-upgrade", "--no-install-recommends",
+             "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold",
+             *apt_source(), "tailscale"], timeout=300, env=APT_ENV)
+    now = installed()
+    out["after"] = text(now) if now else None
+    if not p or p.returncode != 0:
+        return answer(state="failed", reason="the Tailscale package didn't install", **out)
+    run(["systemctl", "restart", "tailscaled"], timeout=60)
+    deadline = time.monotonic() + RUNNING_WAIT
+    after = snapshot()
+    while after["state"] != before["state"] and time.monotonic() < deadline:
+        time.sleep(POLL)
+        after = snapshot()
+    if after["state"] != before["state"]:
+        return answer(state="failed", reason=f"tailscaled was {after['state'] or 'not answering'}, not "
+                      f"{before['state']}, {int(RUNNING_WAIT)} seconds after its update", **out)
+    for key, what in (("id", "node identity"), ("key", "node key"), ("operator", "operator"), ("serve", "Serve config")):
+        if after[key] != before[key]:
+            return answer(state="failed", reason=f"Tailscale's {what} changed during its update", **out)
+    # The window's routes come from Serve: copy them again now (it reloads nginx only when something changed).
+    run(["systemctl", "start", "wizard-local-routes.service"], timeout=60)
+    if link_before:
+        deadline = time.monotonic() + LINK_WAIT
+        while not link_answers(after["dns"]):
+            if time.monotonic() >= deadline:
+                return answer(state="failed", reason=f"the phone link didn't answer within {int(LINK_WAIT)} seconds "
+                              "after Tailscale's update", **out)
+            time.sleep(POLL)
+    if now is None or now < want:
+        return answer(state="behind", reason="Tailscale's apt source has nothing at the minimum yet", **out)
+    return answer(state="updated", **out)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as e:  # noqa: BLE001 - always one JSON answer for the Mac
+        # Before the upgrade nothing changed, so a bug here must not roll back a good WizardOS update.
+        sys.exit(answer(state="failed" if CHANGING else "behind", reason=f"the Tailscale step stopped: {e}"[:200]))

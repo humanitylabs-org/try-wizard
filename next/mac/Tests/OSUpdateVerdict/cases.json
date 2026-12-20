@@ -359,5 +359,80 @@
    "problem": "Part of the update didn't install (the install read back as unavailable).",
    "code": "drift"
   }
+ ],
+ "tailscale_cases": [
+  {
+   "name": "guest older than the minimum, upgraded (try-wizard#461)",
+   "answer": {
+    "state": "updated",
+    "min": "1.104.4",
+    "before": "1.98.10",
+    "after": "1.106.6"
+   },
+   "problem": null
+  },
+  {
+   "name": "already current",
+   "answer": {
+    "state": "current",
+    "min": "1.104.4",
+    "before": "1.106.6",
+    "after": "1.106.6"
+   },
+   "problem": null
+  },
+  {
+   "name": "no Tailscale apt source: nothing changed",
+   "answer": {
+    "state": "behind",
+    "min": "1.104.4",
+    "before": "1.98.10",
+    "after": "1.98.10",
+    "reason": "Tailscale's apt source isn't on this guest"
+   },
+   "problem": null
+  },
+  {
+   "name": "no Tailscale on this guest",
+   "answer": {
+    "state": "absent",
+    "min": "1.104.4"
+   },
+   "problem": null
+  },
+  {
+   "name": "an older guest without the step answers unknown",
+   "answer": null,
+   "problem": null
+  },
+  {
+   "name": "tailscaled not back within 2 minutes: roll back",
+   "answer": {
+    "state": "failed",
+    "min": "1.104.4",
+    "before": "1.98.10",
+    "after": "1.106.6",
+    "reason": "tailscaled was not answering, not Running, 120 seconds after its update"
+   },
+   "problem": "Tailscale didn't come back right after its update: tailscaled was not answering, not Running, 120 seconds after its update.",
+   "code": "tailscale"
+  },
+  {
+   "name": "phone link gone: roll back (its reason says didn't answer, the code stays tailscale)",
+   "answer": {
+    "state": "failed",
+    "reason": "the phone link didn't answer within 60 seconds after Tailscale's update"
+   },
+   "problem": "Tailscale didn't come back right after its update: the phone link didn't answer within 60 seconds after Tailscale's update.",
+   "code": "tailscale"
+  },
+  {
+   "name": "failed with no reason",
+   "answer": {
+    "state": "failed"
+   },
+   "problem": "Tailscale didn't come back right after its update: no reason given.",
+   "code": "tailscale"
+  }
  ]
 }

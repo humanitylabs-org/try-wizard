@@ -26,6 +26,9 @@ while (( $(date +%s) - s < 2700 )); do
   [[ "$inst" == idle* ]] && python3 "$VERDICT" finished "$W/update-status.json" "$TARGET" "$saw" "$(( $(date +%s) - last ))" && break
 done
 echo "--- update-status"; printf '%s\n' "$st" | head -c 3000; echo
+# The Mac's next step (Host/OSUpdates.swift verify, try-wizard#461): Tailscale up to the release's minimum.
+INSTALLED=$(printf '%s' "$st" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("installed") or "-")' 2>/dev/null || echo -)
+echo "--- tailscale-update $INSTALLED"; ctl "tailscale-update $INSTALLED" 1200 | tee "$W/tailscale-update.json" | head -c 600; echo
 health=000; hs=$(date +%s)
 while (( $(date +%s) - hs < 300 )); do
   health=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Host: 127.0.0.1:48023" "http://127.0.0.1:48723/wizard/health" || true)
@@ -43,4 +46,4 @@ echo "--- install.log (tail)"; tail -n 150 /home/wizard/.wizard-os/install.log 2
 EOF
 ctl update-log 30 > "$W/update-log.txt" 2>&1 || true
 echo "--- result"
-python3 "$VERDICT" judge "$W/update-status.json" "$TARGET" "$health"
+python3 "$VERDICT" judge "$W/update-status.json" "$TARGET" "$health" "$W/tailscale-update.json"

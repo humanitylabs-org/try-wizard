@@ -725,7 +725,7 @@ final class OSUpdates {
             log("WizardOS update: read back as drift (only informational checks differ, e.g. a store source commit)")
         }
         // The window must answer on the new release, not only the installer's read-back.
-        let deadline = Date().addingTimeInterval(WizardOSUpdateVerdict.windowWait)
+        var deadline = Date()
         func probe() {
             var req = URLRequest(url: WizardShared.localUXHealthURL); req.timeoutInterval = 5
             req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -745,7 +745,19 @@ final class OSUpdates {
                 }
             }.resume()
         }
-        probe()
+        // try-wizard#461: Tailscale up to the release's minimum inside this update, so the disk copy covers it too.
+        // `failed` (tailscaled not back in 2 minutes, identity or Serve changed, the phone link gone) rolls back; one
+        // try, no loop. An older guest answers `unknown` and goes on to the window check.
+        vm.control("tailscale-update \(installed ?? "-")", timeout: WizardOSUpdateVerdict.tailscaleWait) { [weak self] data in
+            guard let self else { return }
+            let res = Self.object(data)
+            if let why = WizardOSUpdateVerdict.tailscaleProblem(res) { self.restore(why); return }
+            log("WizardOS update: Tailscale \(res?["state"] as? String ?? "step unknown")"
+                + " (\(res?["before"] as? String ?? "?") -> \(res?["after"] as? String ?? "?"), minimum \(res?["min"] as? String ?? "?"))"
+                + ((res?["reason"] as? String).map { ": \($0.prefix(200))" } ?? ""))
+            deadline = Date().addingTimeInterval(WizardOSUpdateVerdict.windowWait)
+            probe()
+        }
     }
 
     /// The update failed: keep the installer's log on the Mac, stop, put the copy back, start.

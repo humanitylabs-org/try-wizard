@@ -46,6 +46,8 @@ CODE = (
     'opt/wizard/bin/wizard-ctl',
     # First setup ends on exactly the release whose setup page the Mac showed (wizard-ctl update-to).
     'opt/wizard/bin/wizard-update-to',
+    # Tailscale up to the release's minimum inside the Mac's WizardOS update (wizard-ctl tailscale-update, try-wizard#461).
+    'opt/wizard/bin/wizard-tailscale-update',
     # Messenger on a new Mac (try-wizard#308): installed once at first launch; a Mac already set up gets nothing.
     'etc/systemd/system/wizard-messenger.service',
     # ...and checked again whenever setup.json changes (a Mac whose setup finishes on this boot gets it too).
