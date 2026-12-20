@@ -100,6 +100,11 @@ def test_tailscale_step_cases():
     assert i < t and w < t   # probe() is declared before the step that starts it
     assert "if let why = WizardOSUpdateVerdict.tailscaleProblem(res) { self.restore(why); return }" in HOST
     assert "timeout: WizardOSUpdateVerdict.tailscaleWait" in HOST
+    # Switch TailscaleUpdate (off by default): off skips the step and the window check runs as before.
+    shared = (MAC / "Shared/Shared.swift").read_text()
+    assert 'defaults?.bool(forKey: "TailscaleUpdate") ?? false' in shared
+    g = HOST.index("guard WizardShared.tailscaleUpdateOn else {")
+    assert w < g < t and "probe(); return" in HOST[g:t]
     with tempfile.TemporaryDirectory() as d:
         st, ts = Path(d) / "st.json", Path(d) / "ts.json"
         st.write_text(json.dumps({"installed": "0.3.890", "installing": False, "failed": False, "receipt": "pinned"}))

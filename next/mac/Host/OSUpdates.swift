@@ -748,6 +748,11 @@ final class OSUpdates {
         // try-wizard#461: Tailscale up to the release's minimum inside this update, so the disk copy covers it too.
         // `failed` (tailscaled not back in 2 minutes, identity or Serve changed, the phone link gone) rolls back; one
         // try, no loop. An older guest answers `unknown` and goes on to the window check.
+        // Switch `TailscaleUpdate` off (the default): no step, straight to the window check as before.
+        guard WizardShared.tailscaleUpdateOn else {
+            deadline = Date().addingTimeInterval(WizardOSUpdateVerdict.windowWait)
+            probe(); return
+        }
         vm.control("tailscale-update \(installed ?? "-")", timeout: WizardOSUpdateVerdict.tailscaleWait) { [weak self] data in
             guard let self else { return }
             let res = Self.object(data)

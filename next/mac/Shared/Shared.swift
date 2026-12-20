@@ -96,6 +96,12 @@ enum WizardShared {
         let defaults = Bundle.main.bundleIdentifier == appBundleID ? UserDefaults.standard : UserDefaults(suiteName: appBundleID)
         return defaults?.bool(forKey: "RunAlwaysOn") ?? false
     }
+    /// Switch `TailscaleUpdate` (try-wizard#461, off by default): `defaults write org.humanitylabs.wizard.mvp TailscaleUpdate -bool YES`.
+    /// Off: the Mac's WizardOS update never runs the guest's Tailscale step; Tailscale stays as the image installed it.
+    static var tailscaleUpdateOn: Bool {
+        let defaults = Bundle.main.bundleIdentifier == appBundleID ? UserDefaults.standard : UserDefaults(suiteName: appBundleID)
+        return defaults?.bool(forKey: "TailscaleUpdate") ?? false
+    }
     /// Run 24/7's saved state (Shared/AlwaysOn.swift `Saved`): on, and pmset's values before it changed them.
     static var alwaysOnFile: URL { supportDir.appendingPathComponent("always-on.json") }
     /// The owner's VM size (Shared/VMResources.swift), read by the Host at every VM start.
