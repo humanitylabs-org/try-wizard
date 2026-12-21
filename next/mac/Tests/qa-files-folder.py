@@ -30,6 +30,19 @@ try:
  log=(E/'app.log').open('w');process=sp.Popen([str(APP/'Contents/MacOS/Wizard')],stdout=log,stderr=sp.STDOUT)
  time.sleep(3)
  records=[]
+ # Jan, 21 Dec 2026: the first screen is the welcome (one Install button, what happens next, Connect as a footer);
+ # a first install uses ~/Wizard with no folder screen, which stays reachable from the Wizard menu (files-folder-preview).
+ for size in ['900x660','380x538']:
+  qa('window-size '+size);qa('chooser-preview Uses about 6.4 GB, 1.1 GB to download.');time.sleep(.6);s=state()
+  assert s['title']=='Welcome to WizardOS' and not s['overlayHidden'],s
+  assert s['subtitle']=='Your own AI assistant that lives on your Mac.',s
+  assert [b['title'] for b in s['overlayButtons']]==['Install on this Mac'],s
+  assert s['defaultButton']=='Install on this Mac',s
+  assert s['overlayNote'].startswith('Next: WizardOS downloads and sets itself up.') and 'Uses about 6.4 GB' in s['overlayNote'],s
+  assert s['overlayFooter']==['Already have a Wizard installed elsewhere?','Connect to it'],s
+  assert s['selectedFilesFolder']=='',s
+  name=f'welcome-{size}.png';qa('snapshot '+str(E/name));time.sleep(.5)
+  records.append({'size':size,'welcome':True,'state':s,'screenshot':name})
  for size,note in [('900x660',''),('640x460',''),('380x538',''),('380x538','WizardOS download: about 1.27 GB. Local voice models download once in the background. Keep at least 20 GB of free disk space available.')]:
   qa('window-size '+size);qa('files-folder-preview '+note);time.sleep(.6);s=state()
   assert s['title']=='Choose your shared folder' and not s['overlayHidden']
@@ -45,7 +58,7 @@ try:
   name=f'folder-{len(records)}-{size}.png';qa('snapshot '+str(E/name));time.sleep(.5)
   records.append({'size':size,'note':bool(note),'state':s,'screenshot':name})
  qa('click-overlay-button 2');time.sleep(.5)
- back=state();assert back['title']!='Choose your shared folder' and not back['overlayHidden']
+ back=state();assert back['title']=='Welcome to WizardOS' and not back['overlayHidden'],back
  # Check unchanged legacy path remains authoritative on app relaunch without starting a VM.
  process.terminate();process.wait(timeout=20);process=None
  DATA.mkdir(exist_ok=True,parents=True);chosen=DATA/'Files';chosen.mkdir(exist_ok=True)

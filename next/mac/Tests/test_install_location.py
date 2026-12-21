@@ -54,20 +54,46 @@ class InstallLocationWiring(unittest.TestCase):
         self.assertIn('"SecTranslocateCreateOriginalPathForURL"', self.app)
 
     def test_first_launch_from_applications_retires_the_home_copy(self):
-        """A Mac installed before 0.8.87 has WizardOS in ~/Applications. Dragging the new one to /Applications must
-        leave one copy: the first launch from /Applications asks what runs from the old copy to quit, reopens once it
-        has, then moves the old copy to the Trash and points its Dock icon here. A newer old copy is opened instead."""
+        """A Mac installed before 0.8.87 has WizardOS in ~/Applications, and one that tried the October MVP may have
+        /Applications/Wizard MVP.app (build 1, same bundle id; Jan, 21 Dec 2026). A launch from either Applications
+        folder must leave one copy: it finds copies at the known names AND through Launch Services, asks what runs from
+        an old copy (or from one already in the Trash) to quit, reopens once it has, then moves the old copies to the
+        Trash and points their Dock icons here. A newer copy is opened instead."""
         body = self.app[self.app.index('static func retireHomeCopiesIfNeeded'):]
         body = body[:body.index('\n    }\n')]
         for needed in ('WizardInstallLocation.homeCopies(facts)', 'homeCopyCandidates(home: home)',
+                       'urlsForApplications(withBundleIdentifier: WizardShared.appBundleID)',
+                       'WizardInstallLocation.applicationsFolder(of: $0, home: home) != nil',
                        'WizardShared.appBundleID', 'WizardShared.hostBundleID', 'WizardInstallLocation.runsFrom(',
-                       '$0.terminate()', 'trashItem', 'replaceInDock(url, with: bundle)', 'reopen(newer, after: me)',
-                       'retryKey'):
+                       'WizardInstallLocation.isStaleRunner(', '$0.terminate()', 'trashItem',
+                       'replaceInDock(url, with: bundle)', 'reopen(newer, after: me)', 'retryKey'):
             self.assertIn(needed, body)
         self.assertNotIn('removeItem(at', body, 'an older copy goes to the Trash, never deleted')
         self.assertNotIn('forceTerminate', body)
         self.assertIn('static func homeCopies(_ f: HomeCopyFacts) -> HomeCopyDecision', self.shared)
         self.assertIn('static let homeCopyNames = ["WizardOS.app", "Wizard MVP.app"]', self.shared)
+        # Both Applications folders, and nothing else, are searched and retired from.
+        self.assertIn('[systemApplications, home.appendingPathComponent("Applications", isDirectory: true)]', self.shared)
+        rules = self.shared[self.shared.index('static func homeCopies('):]
+        rules = rules[:rules.index('\n    }\n')]
+        self.assertNotIn('guard runsFromSystemApplications', rules, 'a ~/Applications copy retires older copies too')
+        self.assertIn('applicationsFolder(of: f.bundle', rules)
+        self.assertIn('applicationsFolder(of: $0.key', rules)
+
+    def test_uninstall_covers_the_same_copies(self):
+        """Uninstall (ResetPlan) trashes the same names from the same two folders that a launch retires from."""
+        reset = (MAC / 'Shared/ResetPlan.swift').read_text()
+        self.assertIn('static let appNames = ["WizardOS.app", "Wizard MVP.app"]', reset)
+        self.assertIn('for dir in [userApps, systemApplications]', reset)
+
+    def test_host_opens_its_own_app(self):
+        """Open Wizard in the Host's menu opens the app the Host lives in, not Launch Services' pick by bundle id
+        (which could be an old Wizard MVP.app)."""
+        host = (MAC / 'Host/main.swift').read_text()
+        body = host[host.index('@objc func openWizard()'):]
+        body = body[:body.index('\n    }\n')]
+        self.assertLess(body.index('Self.containingApp(Bundle.main.bundleURL)'), body.index('urlForApplication('))
+        self.assertIn('static func containingApp(ofHost host: URL) -> URL?', self.shared)
 
     def test_rules_built_into_the_app_only_and_tested(self):
         app_line = next(l for l in self.build.splitlines() if 'App/main.swift' in l and 'SWIFTC' in l)

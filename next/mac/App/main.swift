@@ -949,70 +949,83 @@ enum WizardBundleRelaunch {
         do { try reopen.run(); return true } catch { return false }
     }
 
-    /// Drag to Applications (Miguel, 18 Dec 2026): the first launch from /Applications retires the WizardOS that an
-    /// older install left in ~/Applications, so one copy remains (rules: WizardInstallLocation.homeCopies). Anything
-    /// still running from the old copy (its window or its Wizard Host) is asked to quit normally (the Host stops
-    /// WizardOS cleanly), and this copy reopens once they are gone; then the old copy goes to the Trash (Put Back
-    /// works) and its Dock icon points here. Same data folder, settings and Wizard: nothing else moves. A newer copy
-    /// in ~/Applications is opened instead of this older one. True when the app is about to reopen: start nothing.
+    /// One copy only (Miguel, 18 Dec 2026; Jan, 21 Dec 2026): a launch from /Applications or ~/Applications retires
+    /// every OLDER WizardOS (same bundle id, WizardOS.app or the October MVP's Wizard MVP.app) in either Applications
+    /// folder, so Spotlight, the Dock and Launch Services can't open an old copy (rules: WizardInstallLocation.homeCopies).
+    /// Copies are found at the known names and through Launch Services; anything outside the two Applications folders
+    /// (Downloads, a mounted DMG) is never touched. Anything still running from an old copy (its window or its Wizard
+    /// Host), or from a copy already in the Trash, is asked to quit normally (the Host stops WizardOS cleanly), and this
+    /// copy reopens once they are gone; then the old copies go to the Trash (Put Back works) and their Dock icons point
+    /// here. Same data folder, settings and Wizard: nothing else moves. A newer copy is opened instead of this older one.
+    /// True when the app is about to reopen: start nothing.
     static let retryKey = "HomeCopyRetireAskedAt"
     @MainActor static func retireHomeCopiesIfNeeded() -> Bool {
         let bundle = Bundle.main.bundleURL
         let me = getpid()
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
+        var found = WizardInstallLocation.homeCopyCandidates(home: home).filter { fm.fileExists(atPath: $0.path) }
+        found += NSWorkspace.shared.urlsForApplications(withBundleIdentifier: WizardShared.appBundleID)
+            .filter { WizardInstallLocation.applicationsFolder(of: $0, home: home) != nil }
         var copies: [URL: Int] = [:]
-        for url in WizardInstallLocation.homeCopyCandidates(home: home) where fm.fileExists(atPath: url.path) {
-            guard Bundle(url: url)?.bundleIdentifier == WizardShared.appBundleID else { continue }
-            copies[url] = WizardInstallLocation.build(of: url) ?? 0
+        for url in found {
+            let key = url.standardizedFileURL
+            guard copies[key] == nil, fm.fileExists(atPath: key.path),
+                  Bundle(url: key)?.bundleIdentifier == WizardShared.appBundleID else { continue }
+            copies[key] = WizardInstallLocation.build(of: key) ?? 0
         }
         let facts = WizardInstallLocation.HomeCopyFacts(
             bundle: bundle, home: home, build: WizardInstallLocation.build(of: bundle) ?? 0, copies: copies,
             updatePhase: WizardUpdate.json(WizardUpdate.journal)["phase"] as? String)
-        switch WizardInstallLocation.homeCopies(facts) {
-        case .keep:
-            return false
-        case .open(let newer):
+        let decision = WizardInstallLocation.homeCopies(facts)
+        if case .open(let newer) = decision {
             guard reopen(newer, after: me) else { return false }
             NSLog("Wizard: \(newer.path) is newer than \(bundle.path); opening it instead")
             exit(0)
-        case .retire(let old):
-            let running = (NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.appBundleID)
-                + NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.hostBundleID))
-                .filter { $0.processIdentifier != me && WizardInstallLocation.runsFrom($0.bundleURL, old) }
-            if !running.isEmpty {
-                // Asked once in the last 10 minutes and it still runs (e.g. a backup kept it open): carry on as two
-                // copies this time; the next launch tries again.
-                let asked = UserDefaults.standard.double(forKey: retryKey)
-                if asked > 0, Date().timeIntervalSince1970 - asked < 600 {
-                    NSLog("Wizard: the WizardOS in ~/Applications still runs; keeping it for now")
-                    return false
-                }
-                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: retryKey)
-                let pids = running.map { String($0.processIdentifier) }
-                running.forEach { $0.terminate() }
-                let wait = Process()
-                wait.executableURL = URL(fileURLWithPath: "/bin/sh")
-                // Up to 150 s: the old Host stops WizardOS cleanly (its quit allows 90 s) before it exits.
-                wait.arguments = ["-c", "t=0; while [ $t -lt 750 ]; do a=0; for p in \"$@\"; do /bin/kill -0 \"$p\" 2>/dev/null && a=1; done; [ $a = 0 ] && break; /bin/sleep 0.2; t=$((t+1)); done; exec /usr/bin/open \"$0\"",
-                                  bundle.path] + pids + [String(me)]
-                do { try wait.run() } catch { return false }
-                NSLog("Wizard: asked the WizardOS in ~/Applications to quit (pids \(pids.joined(separator: ","))); reopening from \(bundle.path)")
-                exit(0)
-            }
-            UserDefaults.standard.removeObject(forKey: retryKey)
-            for url in old {
-                var out: NSURL?
-                do {
-                    try fm.trashItem(at: url, resultingItemURL: &out)
-                    WizardDockApps.shared.replaceInDock(url, with: bundle)
-                    NSLog("Wizard: moved the older \(url.path) to the Trash; WizardOS now lives in \(bundle.path)")
-                } catch {
-                    NSLog("Wizard: couldn't move \(url.path) to the Trash: \(error)")
-                }
-            }
-            return false
         }
+        var old: [URL] = []
+        if case .retire(let list) = decision { old = list }
+        let ours = bundle.standardizedFileURL.path
+        let updating = WizardInstallLocation.updateInFlightPhases.contains(facts.updatePhase ?? "")
+        let running = (NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.appBundleID)
+            + NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.hostBundleID))
+            .filter { r in
+                guard r.processIdentifier != me, let u = r.bundleURL, !u.standardizedFileURL.path.hasPrefix(ours + "/") else { return false }
+                return WizardInstallLocation.runsFrom(u, old)
+                    || (!updating && WizardInstallLocation.isStaleRunner(u, home: home, exists: { fm.fileExists(atPath: $0) }))
+            }
+        if !running.isEmpty {
+            // Asked once in the last 10 minutes and it still runs (e.g. a backup kept it open): carry on as two
+            // copies this time; the next launch tries again.
+            let asked = UserDefaults.standard.double(forKey: retryKey)
+            if asked > 0, Date().timeIntervalSince1970 - asked < 600 {
+                NSLog("Wizard: an older WizardOS still runs; keeping it for now")
+                return false
+            }
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: retryKey)
+            let pids = running.map { String($0.processIdentifier) }
+            running.forEach { $0.terminate() }
+            let wait = Process()
+            wait.executableURL = URL(fileURLWithPath: "/bin/sh")
+            // Up to 150 s: the old Host stops WizardOS cleanly (its quit allows 90 s) before it exits.
+            wait.arguments = ["-c", "t=0; while [ $t -lt 750 ]; do a=0; for p in \"$@\"; do /bin/kill -0 \"$p\" 2>/dev/null && a=1; done; [ $a = 0 ] && break; /bin/sleep 0.2; t=$((t+1)); done; exec /usr/bin/open \"$0\"",
+                              bundle.path] + pids + [String(me)]
+            do { try wait.run() } catch { return false }
+            NSLog("Wizard: asked an older WizardOS to quit (pids \(pids.joined(separator: ","))); reopening from \(bundle.path)")
+            exit(0)
+        }
+        UserDefaults.standard.removeObject(forKey: retryKey)
+        for url in old {
+            var out: NSURL?
+            do {
+                try fm.trashItem(at: url, resultingItemURL: &out)
+                WizardDockApps.shared.replaceInDock(url, with: bundle)
+                NSLog("Wizard: moved the older \(url.path) to the Trash; WizardOS now lives in \(bundle.path)")
+            } catch {
+                NSLog("Wizard: couldn't move \(url.path) to the Trash: \(error)")
+            }
+        }
+        return false
     }
 
     /// The original path of a translocated bundle (Security's SecTranslocateCreateOriginalPathForURL, macOS 10.12+;
@@ -1195,6 +1208,11 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     let progress = NSProgressIndicator()
     let stack = NSStackView()
     var buttons: [NSButton] = []
+    /// Optional small muted line under the buttons ("what happens next") and a quieter footer below it (Jan's
+    /// welcome screen, 21 Dec 2026); both are rebuilt by every showOverlay call.
+    let note = NSTextField(wrappingLabelWithString: "")
+    var footer: NSStackView?
+    var footerButton: NSButton?
     var loadedAt: Date?
     let installer = OSInstaller()
     private let voiceBar = NSView()
@@ -1427,7 +1445,8 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         ])
     }
 
-    func showOverlay(_ t: String, _ s: String, progress p: Double? = nil, spinning: Bool = true, actions: [(String, Selector)] = []) {
+    func showOverlay(_ t: String, _ s: String, progress p: Double? = nil, spinning: Bool = true, actions: [(String, Selector)] = [],
+                     note noteText: String? = nil, footer footerSpec: (text: String, action: (String, Selector))? = nil) {
         overlay.isHidden = false
         title.stringValue = t
         subtitle.stringValue = s
@@ -1443,6 +1462,37 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             b.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
             stack.addArrangedSubview(b)
             return b
+        }
+        note.removeFromSuperview(); note.stringValue = ""
+        footer?.removeFromSuperview(); footer = nil; footerButton = nil
+        if let noteText, !noteText.isEmpty {
+            note.stringValue = noteText
+            note.font = .systemFont(ofSize: 12)
+            note.textColor = NSColor(white: 0.55, alpha: 1)
+            note.alignment = .center
+            note.maximumNumberOfLines = 0
+            note.lineBreakMode = .byWordWrapping
+            note.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            stack.addArrangedSubview(note)
+            if let last = buttons.last { stack.setCustomSpacing(8, after: last) }
+            note.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        if let footerSpec {
+            let label = NSTextField(wrappingLabelWithString: footerSpec.text)
+            label.font = .systemFont(ofSize: 12)
+            label.textColor = NSColor(white: 0.55, alpha: 1)
+            label.alignment = .center
+            let b = NSButton(title: footerSpec.action.0, target: self, action: footerSpec.action.1)
+            b.bezelStyle = .rounded
+            b.controlSize = .small
+            b.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            let f = NSStackView(views: [label, b])
+            f.orientation = .vertical
+            f.alignment = .centerX
+            f.spacing = 6
+            stack.addArrangedSubview(f)
+            if let prev = stack.arrangedSubviews.dropLast().last { stack.setCustomSpacing(40, after: prev) }
+            footer = f; footerButton = b
         }
     }
 
@@ -1571,7 +1621,14 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         guard let backend = Store.active else { showChooser(); return }
         switch backend.kind {
         case .thisMac:
-            guard WizardShared.filesFolder != nil else { askFilesFolder(); return }
+            // No folder screen on first run (Jan, 21 Dec 2026): ~/Wizard, as "Use This Folder" did; change it later
+            // from the Wizard menu. setFilesFolder shows "Couldn't use that folder" if ~/Wizard can't be made.
+            guard WizardShared.filesFolder != nil else {
+                // An installed WizardOS without a saved folder (an older build's install) still asks, since changing
+                // it restarts that WizardOS.
+                if WizardShared.osInstalled { askFilesFolder() } else { useDefaultFilesFolder() }
+                return
+            }
             guard WizardShared.osInstalled else { installOnThisMac(); return }
             guard !WizardUpdater.shared.admitLegacyBootstrap() else { return }
             guard WizardUpdater.shared.admitFreshGuestUpdate() != .activating else { return }   // try-wizard#137
@@ -1674,13 +1731,27 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         }
     }
 
-    func showChooser() {
+    /// The first screen (Jan's design, 21 Dec 2026): one clear Install button with what happens next under it, and
+    /// connecting to an existing Wizard as a quiet footer. The files folder is ~/Wizard unless changed later from the
+    /// Wizard menu (Change Wizard Files Folder…), so there is no second screen.
+    static let welcomeTitle = "Welcome to WizardOS"
+    func showChooser(sizeNote: String? = nil) {
         clearLocalVoice()
-        showOverlay("Where should Wizard live?",
-                    "Run it on this Mac, or connect to a Wizard on another computer.",
+        let folder = (WizardShared.defaultFilesFolder.path as NSString).abbreviatingWithTildeInPath
+        showOverlay(Self.welcomeTitle,
+                    "Your own AI assistant that lives on your Mac.",
                     spinning: false,
-                    actions: [("On this Mac", #selector(chooseThisMac)),
-                              ("On another computer…", #selector(chooseRemote))])
+                    actions: [("Install on this Mac", #selector(chooseThisMac))],
+                    note: "Next: WizardOS downloads and sets itself up. Your files go in \(folder)."
+                        + (sizeNote.map { $0.isEmpty ? "" : "\n" + $0 } ?? ""),
+                    footer: ("Already have a Wizard installed elsewhere?", ("Connect to it", #selector(chooseRemote))))
+        // Say how much space WizardOS will take before anything downloads (only before this Mac's first install).
+        if sizeNote == nil && !WizardShared.osInstalled {
+            installer.fetchSizeNote { [weak self] note in
+                guard let self, let note, self.title.stringValue == Self.welcomeTitle, !self.overlay.isHidden else { return }
+                self.showChooser(sizeNote: note)
+            }
+        }
     }
 
     @objc func chooseThisMac() {
@@ -1724,7 +1795,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                     spinning: false,
                     actions: [("Use This Folder", #selector(useDefaultFilesFolder)),
                               ("Choose Folder…", #selector(chooseFilesFolder)),
-                              ("Back", #selector(backToChooser))])
+                              ("Back", #selector(backFromFilesFolder))])
         // Say how much space WizardOS will take before anything downloads (only on this Mac's first install).
         if sizeNote == nil && !WizardShared.osInstalled {
             installer.fetchSizeNote { [weak self] note in
@@ -1760,6 +1831,8 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     }
 
     @objc func backToChooser() { showChooser() }
+    /// The folder screen is reached from the Wizard menu now: Back returns to the Wizard, or to the welcome screen.
+    @objc func backFromFilesFolder() { if Store.active == nil { showChooser() } else { begin() } }
     @objc func retryInstall() { installOnThisMac() }
     @objc func retry() { WizardUpdater.shared.retryHostHandover(); begin() }
     @objc func quitWizard() { NSApp.terminate(nil) }
@@ -2650,7 +2723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         signal(SIGPIPE, SIG_IGN)   // a failed tar must surface as a write error, not kill the app
         if WizardBundleRelaunch.renameAndRelaunchIfNeeded() { return }
         if WizardBundleRelaunch.installAndRelaunchIfNeeded() { return }   // try-wizard#250: install into ~/Applications
-        if WizardBundleRelaunch.retireHomeCopiesIfNeeded() { return }   // dragged to /Applications: one copy only
+        if WizardBundleRelaunch.retireHomeCopiesIfNeeded() { return }   // one copy only: older copies in either Applications folder go
         WizardHangRecorder.start()   // try-wizard#241: a stalled launch names its step in logs/app-hang.log
         Store.seedInstallChannel()   // a DMG install gets the same tester feed + channel as the curl (InstallChannel.swift)
         NSApp.appearance = NSAppearance(named: .darkAqua)
@@ -3221,6 +3294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         wizardsMenu.addItem(.separator())
         wizardsMenu.addItem(withTitle: "Add Apps to Dock…", action: #selector(addAppsToDock(_:)), keyEquivalent: "").target = self
         wizardsMenu.addItem(withTitle: "Show Wizard Files in Finder", action: #selector(showFilesFolder), keyEquivalent: "").target = self
+        wizardsMenu.addItem(withTitle: "Change Wizard Files Folder…", action: #selector(changeFilesFolder), keyEquivalent: "").target = self
         wizardsMenu.addItem(withTitle: "Restart \(WizardOSName.text) on This Mac", action: #selector(restartLocal), keyEquivalent: "").target = self
         wizardsMenu.addItem(.separator())
         wizardsMenu.addItem(withTitle: "Bring My Hermes into Wizard…", action: #selector(bringHermes), keyEquivalent: "").target = self
@@ -3285,6 +3359,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "voice-retry": controller.perform(NSSelectorFromString("retryLocalVoice"))
         case "files-folder": controller.setFilesFolder(arg.isEmpty ? WizardShared.defaultFilesFolder : URL(fileURLWithPath: arg))
         case "files-folder-preview": controller.askFilesFolder(sizeNote: arg.isEmpty ? "" : arg)
+        case "chooser-preview": controller.showChooser(sizeNote: arg)
+        case "click-footer-button": controller.footerButton?.performClick(nil)
         case "click-overlay-button":
             if let i = Int(arg), controller.buttons.indices.contains(i) { controller.buttons[i].performClick(nil) }
         case "window-size":
@@ -3487,6 +3563,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                     "subtitleHeight": controller.subtitle.bounds.height,
                                     "subtitleRequiredHeight": controller.subtitle.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: controller.subtitle.bounds.width, height: 10000)).height ?? 0,
                                     "subtitleWidth": controller.subtitle.bounds.width,
+                                    "overlayNote": controller.note.superview == nil ? "" : controller.note.stringValue,
+                                    "overlayFooter": controller.footer.map { f in f.arrangedSubviews.map { ($0 as? NSTextField)?.stringValue ?? ($0 as? NSButton)?.title ?? "" } } ?? [],
+                                    "defaultButton": controller.buttons.first(where: { $0.keyEquivalent == "\r" })?.title ?? "",
                                     "defaultFilesFolder": WizardShared.defaultFilesFolder.path,
                                     "selectedFilesFolder": WizardShared.filesFolder?.path ?? "",
                                     "activeFilesFolder": WizardShared.activeSharedFolder?.path ?? "",
@@ -3697,6 +3776,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Only a connected share is opened; an older build's automatic Documents share is never touched (#109).
         if let f = WizardShared.activeSharedFolder { NSWorkspace.shared.open(f) } else { controller.askFilesFolder() }
     }
+    /// First run uses ~/Wizard without asking (Jan, 21 Dec 2026); the folder screen stays here.
+    @objc func changeFilesFolder() { controller.askFilesFolder() }
 }
 
 let app = NSApplication.shared
