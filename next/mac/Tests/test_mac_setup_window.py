@@ -31,12 +31,12 @@ class MacSetupWindow(unittest.TestCase):
 
 
     def test_mac_window_screens_are_short(self) -> None:
-        for text in ("Run it on this Mac, or connect to a Wizard on another computer.",
+        for text in ("Your own AI assistant that lives on your Mac.",
                      "Downloading \\(WizardOSName.text). This happens once.",
                      "Starting \\(WizardOSName.text). If macOS asks about a folder, click Allow."):
             self.assertIn(text, MAC)
         for gone in ("a small Linux computer just for your Wizard", "Open this shared folder in Finder",
-                     "Wizard is your own AI with its own computer"):
+                     "Wizard is your own AI with its own computer", "Where should Wizard live?"):
             self.assertNotIn(gone, MAC)
 
     def test_no_copy_of_the_setup_page_in_the_app(self):

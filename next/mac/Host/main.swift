@@ -995,10 +995,24 @@ final class HostDelegate: NSObject, NSApplicationDelegate {
         if let d = try? JSONSerialization.data(withJSONObject: s) { try? d.write(to: f, options: .atomic) }
     }
 
+    /// Opens the WizardOS this Host lives in (`<app>.app/Contents/Library/LoginItems/Wizard Host.app`), never whichever
+    /// copy Launch Services picks for the bundle id: on a Mac with an old Wizard MVP.app left over (same bundle id),
+    /// that lookup opened the October MVP (Jan, 21 Dec 2026). Launch Services only when this Host sits in no app.
     @objc func openWizard() {
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: WizardShared.appBundleID) {
+        if let url = Self.containingApp(Bundle.main.bundleURL) ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: WizardShared.appBundleID) {
             NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
         }
+    }
+    /// The app bundle 4 levels up from the Host (Contents/Library/LoginItems/Wizard Host.app); nil otherwise.
+    /// Same rule as WizardInstallLocation.containingApp(ofHost:) (the Host doesn't build InstallLocation.swift).
+    static func containingApp(_ host: URL) -> URL? {
+        let parts = host.standardizedFileURL.pathComponents
+        guard parts.count >= 5, parts[parts.count - 2] == "LoginItems", parts[parts.count - 3] == "Library",
+              parts[parts.count - 4] == "Contents" else { return nil }
+        let app = host.standardizedFileURL.deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        guard app.pathExtension == "app", FileManager.default.fileExists(atPath: app.path) else { return nil }
+        return app
     }
     @objc func startOS() { if !anyUpdateBusy { vm.start() } }
     @objc func stopOS() { if !anyUpdateBusy { vm.stop() } }

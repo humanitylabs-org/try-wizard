@@ -3,7 +3,7 @@
 : "${WIZARD_QA_ANTHROPIC_KEY:?set WIZARD_QA_ANTHROPIC_KEY: setup connects Claude with it (Start free is gone, try-wizard#208)}"
 export WIZARD_QA_ANTHROPIC_KEY
 # Fresh-install acceptance on a real Mac (Thales), WizardOS 0.2 stack:
-#   wipe WizardOS + prefs -> install Wizard.app from the DMG -> "On this Mac" -> "Keep files in ~/Wizard?" ->
+#   wipe WizardOS + prefs -> install Wizard.app from the DMG -> "Install on this Mac" (files in ~/Wizard) ->
 #   download WizardOS from a feed (local http server with the built image: the real download + SHA-256 path) ->
 #   WizardOS boots -> onboarding page in the window -> name + Claude key + wake-up check -> first chat (opened through
 #   the wizard-shell app, as Wizard UX does) -> wait for the agent's reply. Prints every timing.
@@ -67,10 +67,9 @@ else
   open "$APP"
 fi
 sleep 3
-bash "$HERE/qa.sh" choose-this-mac; sleep 2
-echo "prompt: $(state)"; snap 1-files-folder-prompt; sleep 1
-echo "== Use ~/Wizard (t0)"
-T0=$(now); bash "$HERE/qa.sh" files-folder
+echo "welcome: $(state)"; snap 1-welcome; sleep 1
+echo "== Install on this Mac (t0): ~/Wizard is used without a folder screen (Jan, 21 Dec 2026)"
+T0=$(now); bash "$HERE/qa.sh" choose-this-mac
 seen=""
 while :; do
   s=$(state); [ "$s" != "$seen" ] && { echo "$(since $T0)s $s"; seen="$s"; }

@@ -53,8 +53,10 @@ mkdir -p "$AS"; touch "$AS/dev-shell"
 defaults delete org.humanitylabs.wizard.mvp >/dev/null 2>&1 || true
 defaults write org.humanitylabs.wizard.mvp QAHooks -bool true
 open "$APP"; sleep 3
+# The QA folder is saved before Install, since a first install no longer shows a folder screen.
+mkdir -p "$AS/qa-media"; printf '{"explicit":true,"path":"%s"}' "$AS/qa-media" > "$AS/files-folder.json"
 bash "$HERE/qa.sh" choose-this-mac-offline
-sleep 2; /tmp/wizard-mvp-qa-post "files-folder $AS/qa-media"
+sleep 2
 # Wait for the feed-unavailable screen, not merely for an elapsed delay.
 for i in $(seq 1 60); do
   /tmp/wizard-mvp-qa-post state; sleep 1

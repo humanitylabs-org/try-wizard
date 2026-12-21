@@ -108,20 +108,44 @@ enum WizardInstallLocation {
         return true
     }
 
-    // MARK: One copy only: a drag into /Applications retires the old ~/Applications copy (Miguel, 18 Dec 2026)
+    // MARK: One copy only (Miguel, 18 Dec 2026; Jan, 21 Dec 2026)
     //
     // Since 0.8.87 the DMG is the classic drag-to-Applications window (the app is Developer ID signed, notarized and
     // stapled, so /Applications starts it). Installs from before live in ~/Applications (the Install WizardOS package
-    // and aiwizards.com/mac put them there). Two copies would fight: Spotlight and Launchpad offer both, and the Host of
-    // one blocks the other ("another candidate's Host is running"). So the first launch from /Applications moves the
-    // ~/Applications copies to the Trash (Put Back still works), after asking anything still running from them to quit
-    // normally. A copy there that is NEWER than this one is opened instead, so older code never runs on newer data.
+    // and aiwizards.com/mac put them there), and a Mac that tried the October private MVP may still have
+    // /Applications/Wizard MVP.app (build 1, same bundle id). Two copies fight: Spotlight, Launchpad, the Dock and Launch
+    // Services may open the old one (Jan opened a fresh 0.8.90 DMG and got the October MVP's old download screen),
+    // and the Host of one blocks the other ("another candidate's Host is running"). So every launch from /Applications
+    // OR ~/Applications moves every OLDER copy with this bundle id in either folder, under either name, to the Trash
+    // (Put Back still works), after asking anything still running from them (their window, their Wizard Host) to quit
+    // normally. A copy that is NEWER than this one is opened instead, so older code never runs on newer data. Copies
+    // anywhere else (Downloads, a mounted DMG, a developer's dist/, a translocated path) are never touched.
 
-    /// The names an install may have left in ~/Applications (Wizard MVP.app: updated from before 0.8.0).
+    /// The names an install may have left (Wizard MVP.app: the October MVP and updates from before 0.8.0).
+    /// Uninstall (ResetPlan.appNames) removes the same names from the same two folders.
     static let homeCopyNames = ["WizardOS.app", "Wizard MVP.app"]
 
-    static func homeCopyCandidates(home: URL) -> [URL] {
-        homeCopyNames.map { home.appendingPathComponent("Applications", isDirectory: true).appendingPathComponent($0, isDirectory: true) }
+    static let systemApplications = URL(fileURLWithPath: "/Applications", isDirectory: true)
+
+    /// The two Applications folders a copy may be retired from: /Applications and ~/Applications.
+    static func applicationsFolders(home: URL, systemApplications: URL = systemApplications) -> [URL] {
+        [systemApplications, home.appendingPathComponent("Applications", isDirectory: true)]
+    }
+
+    /// The Applications folder `bundle` sits directly in, nil for anywhere else (a subfolder, Downloads, a DMG,
+    /// a translocated copy, the Trash).
+    static func applicationsFolder(of bundle: URL, home: URL, systemApplications: URL = systemApplications) -> URL? {
+        let parent = bundle.standardizedFileURL.deletingLastPathComponent().path
+        return applicationsFolders(home: home, systemApplications: systemApplications)
+            .first { $0.standardizedFileURL.path == parent }
+    }
+
+    /// Every place an older copy may sit under a known name (the caller adds what Launch Services knows, filtered by
+    /// `applicationsFolder(of:)`, and keeps only bundles with this app's bundle id).
+    static func homeCopyCandidates(home: URL, systemApplications: URL = systemApplications) -> [URL] {
+        applicationsFolders(home: home, systemApplications: systemApplications).flatMap { dir in
+            homeCopyNames.map { dir.appendingPathComponent($0, isDirectory: true) }
+        }
     }
 
     struct HomeCopyFacts: Equatable {
@@ -130,18 +154,18 @@ enum WizardInstallLocation {
         var home: URL
         /// This copy's CFBundleVersion.
         var build: Int
-        /// WizardOS copies found in ~/Applications (same bundle id) and their builds.
+        /// WizardOS copies found (same bundle id) and their builds; copies outside the Applications folders are ignored.
         var copies: [URL: Int]
         var updatePhase: String?
-        var systemApplications = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        var systemApplications = WizardInstallLocation.systemApplications
     }
 
     enum HomeCopyDecision: Equatable {
         /// Nothing to do.
         case keep
-        /// ~/Applications has a newer WizardOS: open that one instead of this older copy.
+        /// A newer WizardOS (or the same build in /Applications) exists: open that one instead of this copy.
         case open(URL)
-        /// Move these copies to the Trash (oldest path order), once nothing runs from them.
+        /// Move these copies to the Trash (path order), once nothing runs from them.
         case retire([URL])
     }
 
@@ -151,17 +175,46 @@ enum WizardInstallLocation {
     }
 
     static func homeCopies(_ f: HomeCopyFacts) -> HomeCopyDecision {
-        guard runsFromSystemApplications(f.bundle, systemApplications: f.systemApplications) else { return .keep }
+        // Only a copy that lives in /Applications or ~/Applications retires anything.
+        guard applicationsFolder(of: f.bundle, home: f.home, systemApplications: f.systemApplications) != nil else { return .keep }
         // An app update half way points at a copy; leave every copy alone until it is done.
         guard !updateInFlightPhases.contains(f.updatePhase ?? "") else { return .keep }
         let mine = f.bundle.standardizedFileURL.path
-        let others = f.copies.filter { $0.key.standardizedFileURL.path != mine }
+        let others = f.copies.filter {
+            $0.key.standardizedFileURL.path != mine
+                && applicationsFolder(of: $0.key, home: f.home, systemApplications: f.systemApplications) != nil
+        }
         guard !others.isEmpty else { return .keep }
         if let newest = others.max(by: { $0.value == $1.value ? $0.key.path > $1.key.path : $0.value < $1.value }),
            newest.value > f.build {
             return .open(newest.key)
         }
+        // Same build in both folders: the /Applications copy (the DMG drag) is the one that stays.
+        if !runsFromSystemApplications(f.bundle, systemApplications: f.systemApplications),
+           let twin = others.filter({ $0.value == f.build && runsFromSystemApplications($0.key, systemApplications: f.systemApplications) })
+               .map(\.key).sorted(by: { $0.path < $1.path }).first {
+            return .open(twin)
+        }
         return .retire(others.keys.sorted { $0.path < $1.path })
+    }
+
+    /// The WizardOS.app that contains a Wizard Host (`<app>.app/Contents/Library/LoginItems/Wizard Host.app`), so the
+    /// Host's Open Wizard opens its own app, never whichever copy Launch Services picks by bundle id. nil when the
+    /// Host doesn't sit inside an app (then the caller falls back to Launch Services).
+    static func containingApp(ofHost host: URL) -> URL? {
+        let parts = host.standardizedFileURL.pathComponents
+        guard parts.count >= 5, parts[parts.count - 2] == "LoginItems", parts[parts.count - 3] == "Library",
+              parts[parts.count - 4] == "Contents" else { return nil }
+        let app = host.standardizedFileURL.deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return app.pathExtension == "app" ? app : nil
+    }
+
+    /// A running WizardOS or Wizard Host whose bundle is in the Trash or gone from disk (an old copy already retired
+    /// while it ran, e.g. an October MVP Host started at login). It blocks this copy's Host, so it is asked to quit.
+    static func isStaleRunner(_ path: URL?, home: URL, exists: (String) -> Bool) -> Bool {
+        guard let p = path?.standardizedFileURL.path else { return false }
+        return p.hasPrefix(home.standardizedFileURL.path + "/.Trash/") || p.contains("/.Trashes/") || !exists(p)
     }
 
     /// Gatekeeper may run a quarantined copy in /Applications from a translocated, read-only path (it does when the
