@@ -533,17 +533,25 @@ if ! fmw_until 120 5 shell_up; then
   else result panes FAIL "Wizard UX's desktop shell never came up in the window, so no pane could open: $PUP"; fi
 else
   PANES_OK=yes; PDETAIL=""; mkdir -p "$EV/panes"
+  # The window read its app list before Messages and the Store app were installed: read it again first.
+  apps_read() { [ "$(pane_eval refresh -)" = done ]; }
+  fmw_until 30 2 apps_read || echo "panes: the window's app list was not read again within 30 s"
   for PANE in importer phone messenger "$STORE_APP"; do   # the onboarding's own order, then the Store app
     qa frames-clear
     PO=$(pane_eval open "$PANE")
+    if [ "$PO" = not-installed ]; then fmw_until 20 2 apps_read; sleep 2; PO=$(pane_eval open "$PANE"); fi   # once more, read again
     if [ "$PO" = opening ]; then
       for _ in $(seq 1 12); do   # up to about 24 s: 20 s for its ready signal, then the frame's load+3s report
         sleep 2; pane_eval status "$PANE" > "$EV/panes/$PANE-status.json"
         python3 -c "import json,sys;d=json.load(open(sys.argv[1]));sys.exit(0 if d.get('readyMs') is not None and d.get('ms',0)>4000 else 1)" "$EV/panes/$PANE-status.json" 2>/dev/null && break
       done
       sleep 3; pane_eval status "$PANE" > "$EV/panes/$PANE-status.json"
-      rm -f "$EV/panes/$PANE-frames.json"; qa "frames $EV/panes/$PANE-frames.json"
-      for _ in $(seq 1 10); do [ -s "$EV/panes/$PANE-frames.json" ] && break; sleep 0.5; done   # a build without the hook writes none
+      # The app writes its report to /tmp like every other QA file: writing into the runner's folder on Thales blocked
+      # the app's main thread in open() (Thales run 51375299960: app-hang in WizardQAFrames.write, every later probe
+      # unanswered). The check moves it into the evidence folder itself.
+      PFR="/tmp/fmc-pane-$PANE-frames.json"; rm -f "$PFR" "$EV/panes/$PANE-frames.json"; qa "frames $PFR"
+      for _ in $(seq 1 10); do [ -s "$PFR" ] && break; sleep 0.5; done   # a build without the hook writes none
+      [ -s "$PFR" ] && mv -f "$PFR" "$EV/panes/$PANE-frames.json"
       PV=$(python3 "$PANES_PY" judge "$PANE" "$EV/panes/$PANE-status.json" "$EV/panes/$PANE-frames.json")
     elif [ -z "$PO" ]; then PV="TEST-FAULT $PANE: the window's QA hook did not answer the pane probe"
     else PV="FAIL $PANE: the pane could not be opened ($PO)"; fi
