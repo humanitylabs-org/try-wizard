@@ -22,7 +22,7 @@ as it is.
 
 `.github/workflows/fresh-mac.yml` sets a Wizard.app up like a new owner's Mac on Thales, end to end:
 `next/mac/tools/fresh-mac-check.sh` (steps install, boot, guest, name, brain, phone, chat, store, install-app,
-messenger). Guest-side scenarios for the same flow are `next/guest/fresh-guest-scenarios/` (`fresh-guest.yml`).
+messenger, panes). Guest-side scenarios for the same flow are `next/guest/fresh-guest-scenarios/` (`fresh-guest.yml`).
 
 - **Once a day** (05:23 UTC) on the newest tester build: the newest `mac-beta` DMG and the `os-beta` disk.
 - **On demand:** Actions > Fresh Mac check > Run workflow on main, with `pr=<n>`, `dmg_url=<published DMG>`, or nothing
@@ -73,6 +73,20 @@ messenger). Guest-side scenarios for the same flow are `next/guest/fresh-guest-s
   Thales, allow WizardOS once in System Settings > Privacy & Security > Files & Folders (Removable Volumes) or Full
   Disk Access. The diagnose file also lists the data home's disk (`diskutil info`) and the privacy (TCC) log lines,
   and the display is woken first so a prompt shows in the screen picture.
+- **Every setup pane opens styled and alive** (try-wizard#468, step `panes`). Robert's fresh Mac (Mac 0.8.91) drew the
+  Importer and Messages panes as unstyled, dead HTML while this check passed: it never opened a pane, and every other
+  pane test runs in Chromium, which doesn't have WebKit's sandboxed-frame CSP bug. Now the check opens Importer,
+  Importer, the phone steps, Messages (the onboarding's own order) and the Store app it installed (`STORE_APP`) in the
+  real window (`next/mac/tools/fresh-mac-panes.js` through the QA hook's `eval`, Wizard UX's desktop host `openApp`, the
+  onboarding's own `openPhonePane()` as its phone step opens it) and fails a pane that logs a CSP refusal of its own
+  files, has an unstyled body (the browser's serif font, or one of its own stylesheets not loaded), or whose scripts
+  did not run within 20 s: no WizardApp ready signal and none of its own script files ran inside the frame (the phone
+  steps are a shell page that sends no ready signal) (`next/mac/tools/fresh-mac-panes.py`). A sandboxed frame is another
+  origin to the main frame, so what the pane itself logged, drew and ran comes from the app's QA-only frame report
+  (`qa frames <file>`, App/WizardQAFrames.swift: on
+  only with QAHooks, its own content world, it only records). An app build older than that report is judged by the
+  ready signal alone, and the detail says so. Evidence: `9-pane-<pane>.png` and `panes/<pane>-status.json` /
+  `-frames.json`. `tests/test-fresh-mac-panes.py` runs the probe and the frame report in a real WKWebView on macOS CI.
 - **Boot waits for the disk.** Setup shows in the window within seconds (the page the app carries) while the disk still
   downloads and boots, so `/wizard/health` gets the rest of the 40-minute boot budget.
 

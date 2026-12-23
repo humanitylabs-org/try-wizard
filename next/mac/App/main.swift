@@ -1253,6 +1253,8 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         cfg.userContentController.addUserScript(WKUserScript(source: WizardDockApps.portJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         // Music and Podcasts in Now Playing (try-wizard#142, on for everyone).
         WizardNowPlayingCenter.install(into: cfg.userContentController)
+        // QA hooks only (the Fresh Mac check, try-wizard#468): what each app pane itself shows; nothing on an owner's Mac.
+        WizardQAFrames.install(into: cfg.userContentController)
         // Connect brain's Claude/ChatGPT sign-in opens in a window of this app and its code is filled in
         // (App/WizardSignIn.swift, NativeBridge "signin."); the setup page looks for this flag.
         cfg.userContentController.addUserScript(WKUserScript(source: "window.wizardSignInWindow = 1", injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -3386,6 +3388,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 try? s.write(toFile: "/tmp/wizard-mvp-qa-eval.txt", atomically: true, encoding: .utf8)
             }
         case "snapshot": snapshot(to: arg.isEmpty ? "/tmp/wizard-mvp-qa.png" : arg)
+        // What each app pane reported about itself (App/WizardQAFrames.swift, try-wizard#468).
+        case "frames": WizardQAFrames.shared.write(to: arg.isEmpty ? "/tmp/wizard-mvp-qa-frames.json" : arg)
+        case "frames-clear": WizardQAFrames.shared.clear()
         case "search": WizardSearch.shared.show(); if !arg.isEmpty { WizardSearch.shared.field.stringValue = arg; WizardSearch.shared.filter() }
         case "search-open": WizardSearch.shared.openSelected()
         case "search-snapshot":
