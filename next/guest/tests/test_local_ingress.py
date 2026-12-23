@@ -368,6 +368,62 @@ class AppPages(unittest.TestCase):
    finally:
     process.terminate();process.communicate(timeout=5)
     for s in (shell,store,app,files):s.shutdown();s.server_close()
+class CspSelf(http.server.BaseHTTPRequestHandler):
+ # An app page as Messages and the Importer send it: a CSP that names 'self' (and one answer with no CSP at all).
+ POLICY="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; frame-ancestors 'self'"
+ def do_GET(self):
+  self.send_response(200)
+  if not self.path.endswith('/none'):self.send_header('Content-Security-Policy',self.POLICY)
+  self.end_headers();self.wfile.write(b'ok')
+ def log_message(self,*args):pass
+class WindowCsp(unittest.TestCase):
+ @unittest.skipUnless(pathlib.Path(NGINX).exists(),'nginx not installed')
+ def test_window_names_its_own_address_beside_every_self(self):
+  # A fresh Mac's Importer and Messages panes drew unstyled, dead HTML (Robert, 0.3.901): the app frames are sandboxed
+  # (opaque origin) and WebKit matches CSP 'self' against that opaque origin, so every same-origin style and script
+  # was refused. The window's door now puts its own address beside each 'self'; nothing else in the policy changes.
+  m=load_routes()
+  with tempfile.TemporaryDirectory() as td:
+   root=pathlib.Path(td);run=root/'run'
+   shell=serve();store=serve()
+   app=http.server.ThreadingHTTPServer(('127.0.0.1',0),CspSelf);threading.Thread(target=app.serve_forever,daemon=True).start()
+   with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+   apps=root/'apps.json';apps.write_text(json.dumps({'apps':[{'id':'messenger','view':{'url':f'http://127.0.0.1:{app.server_port}/'}}]}))
+   m.OUT=run;m.SHELL_COMPOSE=[];m.shell_port=lambda:shell.server_port;m.tailscale_json=lambda *a:{};m.APPS_JSON=apps
+   m.main()
+   for name in ('routes.conf','owner.conf','shell-owner.conf','shell.conf'):
+    p=run/name;p.write_text(p.read_text().replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
+     .replace('/run/wizard-local-proxy/',f'{run}/').replace('http://127.0.0.1:7791',f'http://127.0.0.1:{store.server_port}'))
+   (root/'owner.inc').write_text(OWNER_INC.read_text().replace('/run/wizard-local-proxy/',f'{run}/'))
+   (root/'nginx.conf').write_text(CONFIG.read_text().replace('/run/wizard-local-proxy.pid',str(root/'nginx.pid')).replace('user root root;','')
+    .replace('/run/wizard-local-proxy/',f'{run}/').replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
+    .replace('127.0.0.1:8924',f'127.0.0.1:{port}').replace('127.0.0.1:8798',f'127.0.0.1:{shell.server_port}'))
+   process=subprocess.Popen([NGINX,'-p',td,'-c',str(root/'nginx.conf'),'-g','daemon off;'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+   try:
+    for _ in range(80):
+     try:
+      with socket.create_connection(('127.0.0.1',port),timeout=.1):break
+     except OSError:time.sleep(.05)
+    class UnixHTTP(http.client.HTTPConnection):
+     def connect(self):
+      self.sock=socket.socket(socket.AF_UNIX);self.sock.connect(str(run/'window.sock'))
+    def window(path):
+     c=UnixHTTP('localhost',timeout=2);c.request('GET',path,headers={'Host':'127.0.0.1:48023'});r=c.getresponse();r.read();c.close()
+     return r
+    w="'self' http://127.0.0.1:48023"
+    r=window('/messenger/app.css')
+    self.assertEqual(r.status,200)
+    self.assertEqual(r.getheader('Content-Security-Policy'),
+     f"default-src {w}; script-src {w}; style-src {w}; img-src {w} data: blob:; frame-ancestors {w}")
+    self.assertEqual(len(r.msg.get_all('Content-Security-Policy')),1)   # replaced, never a second policy beside it
+    self.assertIsNone(window('/messenger/none').getheader('Content-Security-Policy'))   # no policy: none added
+   finally:
+    process.terminate();process.communicate(timeout=5)
+    for s in (shell,store,app):s.shutdown();s.server_close()
+  # The policy pattern itself: an address already present is not added twice, and quotes-only 'none' is untouched.
+  conf=CONFIG.read_text()
+  self.assertIn("proxy_hide_header Content-Security-Policy;",conf)
+  self.assertIn("add_header Content-Security-Policy $wz_csp16 always;",conf)
 class AppWaits(unittest.TestCase):
  APPS={'apps':[{'id':'messenger','name':'Messenger','status':'installing','view':{'url':'http://127.0.0.1:9245/'}},
   {'id':'files','name':'Files','status':'error','view':{'url':'http://127.0.0.1:8794/files/'}},
