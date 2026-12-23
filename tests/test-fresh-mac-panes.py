@@ -46,14 +46,14 @@ def judge(pane, status, frames):
 
 def status(ready: 'int | None' = 1800, **kw):
     return dict({'found': True, 'how': 'openApp messenger', 'appId': 'messenger', 'src': APP,
-                 'sandbox': 'allow-scripts allow-forms allow-downloads', 'ms': 6000, 'readyMs': ready,
+                 'sandbox': 'allow-scripts allow-forms allow-downloads', 'openedAt': 1000, 'ms': 6000, 'readyMs': ready,
                  'readyHow': 'boundary-ready'}, **kw)
 
 
-def report(font, loaded, violations=(), href=APP):
-    return {'why': 'load+3s', 'href': href, 'frameURL': href, 'mainFrame': False, 'readyState': 'complete', 'font': font,
-            'links': [{'href': APP + 'app.css', 'loaded': loaded}], 'sheets': [APP + 'app.css'] if loaded else [],
-            'violations': list(violations)}
+def report(font, loaded, violations=(), href=APP, scripts=(), frame_url=None):
+    return {'why': 'load+3s', 'href': href, 'frameURL': frame_url or href, 'mainFrame': False, 'readyState': 'complete',
+            'font': font, 'links': [{'href': APP + 'app.css', 'loaded': loaded}], 'sheets': [APP + 'app.css'] if loaded else [],
+            'violations': list(violations), 'scripts': list(scripts)}
 
 
 # What 0.8.91's Messages pane reported: its own app.css and app.js refused, the body in the browser's serif.
@@ -89,10 +89,34 @@ class Judge(unittest.TestCase):
         self.assertTrue(judge('importer', status(), other).startswith('PASS '))
 
     def test_a_pane_served_from_another_folder_is_still_judged_by_its_own_report(self):
-        moved = {'reports': [report('Times', False, REFUSED, href='http://127.0.0.1:48023/apps/messenger/index.html')]}
+        # Asked for at /messenger/ (the frame's request), answered from another folder: still this pane's report.
+        moved = {'reports': [report('Times', False, REFUSED, href='http://127.0.0.1:48023/apps/messenger/index.html',
+                                    frame_url=APP)]}
         out = judge('messenger', status(), moved)
         self.assertIn('CSP refused its own files', out)
         self.assertIn('unstyled: body font is the browser default (Times)', out)
+        # Another frame's report on the same origin (another open window reloading) is never judged as this pane.
+        other = {'reports': [report('Times', False, REFUSED, href='http://127.0.0.1:48023/wizard-notes/')]}
+        out = judge('messenger', status(), other)
+        self.assertTrue(out.startswith('PASS ') and 'the frame sent no report' in out, out)
+
+    def test_a_pane_with_no_ready_signal_whose_own_scripts_ran_is_ready(self):
+        # The tester's WebKit run (PR #469): the phone steps, a shell page, came back sandboxed, sent no ready signal the
+        # main frame could see, and drew its steps. Its own frame report shows its scripts ran: it is ready.
+        src = 'http://127.0.0.1:48023/wizard-os-home/phone/'
+        ran = [{'src': 'http://127.0.0.1:48023/wizard-os-home/core/phone-banner.js', 'ran': True, 'at': 1000 + 2400}]
+        phone = status(src=src, appId='wizard-phone-steps', readyMs=None, readyHow='', ms=24000)
+        out = judge('phone', phone, {'reports': [report('system-ui', True, href=src, scripts=ran)]})
+        self.assertTrue(out.startswith('PASS phone (/wizard-os-home/phone/): ready in 2.4 s (its own scripts ran, '
+                                       'seen inside the frame)'), out)
+        self.assertIn('the phone steps (a shell page) opened sandboxed (allow-scripts allow-forms allow-downloads)', out)
+        # Its scripts refused (error events only), or run only after 20 s, or another site's script: not ready.
+        refused = [dict(ran[0], ran=False)]
+        late = [dict(ran[0], at=1000 + 21000)]
+        cdn = [dict(ran[0], src='https://cdn.example/x.js')]
+        for scripts in (refused, late, cdn, []):
+            out = judge('phone', phone, {'reports': [report('system-ui', True, href=src, scripts=scripts)]})
+            self.assertTrue(out.startswith('FAIL ') and 'its scripts did not run within 20 s' in out, (scripts, out))
 
     def test_a_kit_link_the_page_disabled_itself_is_not_unstyled(self):
         # The tester's real WebKit run (PR #469): inside Wizard, core/app-client.js swapKit disables the app's bundled
@@ -147,12 +171,13 @@ const phoneDoc = { URL: 'http://127.0.0.1:48023/phone/', readyState: 'complete',
   querySelector: s => s === '[data-phone-steps]' ? { children: [1, 2] } : null,
   querySelectorAll: () => [{ href: 'http://127.0.0.1:48023/core/base.css', sheet: {} }], styleSheets: [{ href: 'http://127.0.0.1:48023/core/base.css' }] };
 const window = { innerWidth: 1120, WizDesktop: { host }, WizBrowserBoundary: { enabled: true },
-  WosChatOnboarding: { openPhonePane() { const f = frame('/phone/?another=1', null, phoneDoc); f.contentWindow.getComputedStyle = () => ({ fontFamily: 'system-ui' }); iframes.push(f); } },
+  WosChatOnboarding: { openPhonePane(...a) { out.phoneArgs = a.length; const f = frame('/phone/', null, phoneDoc); f.contentWindow.getComputedStyle = () => ({ fontFamily: 'system-ui' });
+    iframes.push(f); wins.push({ id: 'w' + wins.length + 'phone', appId: 'wizard-phone-steps', f }); } },
   addEventListener: (t, fn) => listeners.win.push([t, fn]) };
-const document = { addEventListener: (t, fn) => listeners.doc.push([t, fn]), querySelectorAll: () => iframes.slice() };
+const document = { addEventListener: (t, fn) => listeners.doc.push([t, fn]), querySelectorAll: () => iframes.slice(), querySelector: () => null };
 const ctx = vm.createContext({ window, document, Date: { now: () => clock }, JSON, Array, Set, String, Error });
-const ev = (cmd, pane) => vm.runInContext('(' + probe + ')(' + JSON.stringify(cmd) + ', ' + JSON.stringify(pane) + ')', ctx);
 const out = {};
+const ev = (cmd, pane) => vm.runInContext('(' + probe + ')(' + JSON.stringify(cmd) + ', ' + JSON.stringify(pane) + ')', ctx);
 out.ready = ev('ready', '-');
 out.open = ev('open', 'messenger');
 clock += 1500;
@@ -168,7 +193,11 @@ out.phone = ev('open', 'phone');
 clock += 2000;
 out.phoneStatus = JSON.parse(ev('status', 'phone'));
 out.close = ev('close', 'messenger');
+out.phoneAgain = ev('open', 'phone');   // an open phone pane is closed through the host first, then opened as the onboarding does
+out.phoneWins = host.windows().filter(w => w.appId === 'wizard-phone-steps').length;
 out.left = host.windows().map(w => w.appId);
+out.phoneClose = ev('close', 'phone');
+out.leftAfterPhone = host.windows().map(w => w.appId);
 console.log(JSON.stringify(out));
 '''
 
@@ -191,8 +220,11 @@ class Probe(unittest.TestCase):
         self.assertEqual(o['phone'], 'opening')
         ps = o['phoneStatus']
         self.assertEqual((ps['found'], ps['sameOrigin'], ps['scriptsRan'], ps['font'], ps['readyHow']), (True, True, True, 'system-ui', 'drew itself'))
+        self.assertEqual((ps['appId'], o['phoneArgs']), ('wizard-phone-steps', 0))   # as the onboarding's phone step opens it
         self.assertEqual(o['close'], 'closed')
-        self.assertEqual(o['left'], ['wizard-notes'])
+        self.assertEqual((o['phoneAgain'], o['phoneWins']), ('opening', 1))
+        self.assertEqual(o['left'], ['wizard-notes', 'wizard-phone-steps'])
+        self.assertEqual((o['phoneClose'], o['leftAfterPhone']), ('closed', ['wizard-notes']))
 
 
 def panes_step():
@@ -303,7 +335,8 @@ class AppPage(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         me = f'http://127.0.0.1:{self.port}'
-        csp = {'refused': "default-src 'none'", 'self': "default-src 'self'", 'fixed': f"default-src 'self' {me}"}
+        csp = {'refused': "default-src 'none'", 'self': "default-src 'self'", 'fixed': f"default-src 'self' {me}",
+               'quiet': f"default-src 'self' {me}"}
         parts = self.path.strip('/').split('/')
         if self.path == '/':
             return self.send(SHELL, 'text/html')
@@ -313,13 +346,14 @@ class AppPage(http.server.BaseHTTPRequestHandler):
                 return self.send('body { font-family: -apple-system, Helvetica, sans-serif; }', 'text/css', csp[parts[0]])
             if name == 'kit.css':
                 return self.send('body { color: #222; }', 'text/css', csp[parts[0]])
+            if name == 'app.js' and parts[0] == 'quiet':   # a page that runs but sends no ready signal (the phone steps)
+                return self.send("document.body.dataset.drawn = '1';", 'text/javascript', csp[parts[0]])
             if name == 'app.js':   # like core/app-client.js swapKit: the bundled kit copy is switched off, then ready
                 return self.send("document.querySelector('link[href=\"kit.css\"]').disabled = true;\n"
                                  "parent.postMessage({ type: 'wizard:boundary', version: 1, op: 'ready' }, '*');",
                                  'text/javascript', csp[parts[0]])
             return self.send('<!doctype html><link rel="stylesheet" href="kit.css"><link rel="stylesheet" href="app.css">'
-                             '<script src="app.js"></script>'
-                             '<body>Opening your messages…</body>', 'text/html', csp[parts[0]])
+                             '<body>Opening your messages…<script src="app.js"></script></body>', 'text/html', csp[parts[0]])
         self.send_response(404); self.end_headers()
 
 
@@ -333,7 +367,7 @@ window.WizDesktop = { host: {
   windows: () => wins.map(w => ({ id: w.id, appId: w.appId })),
   frame: id => (wins.find(w => w.id === id) || {}).f || null,
   close: id => { const i = wins.findIndex(w => w.id === id); if (i >= 0) { wins[i].f.remove(); wins.splice(i, 1); } return true; },
-  openApp: id => { if (!['refused', 'self', 'fixed'].includes(id)) return false;
+  openApp: id => { if (!['refused', 'self', 'fixed', 'quiet'].includes(id)) return false;
     const f = document.createElement('iframe'); f.setAttribute('sandbox', 'allow-scripts allow-forms allow-downloads');
     f.src = '/' + id + '/'; f.style.cssText = 'width:600px;height:400px'; document.body.appendChild(f);
     wins.push({ id: 'w-' + id, appId: id, f }); return true; } } };
@@ -382,6 +416,11 @@ class RealWebKit(unittest.TestCase):
         v = self.pane('fixed')
         self.assertTrue(v.startswith('PASS fixed (/fixed/): ready in '), v)
         self.assertIn('no CSP refusal', v)
+
+    def test_a_pane_that_runs_but_sends_no_ready_signal_passes_on_its_own_scripts(self):
+        v = self.pane('quiet')
+        self.assertTrue(v.startswith('PASS quiet (/quiet/): ready in '), v)
+        self.assertIn('(its own scripts ran, seen inside the frame)', v)
 
     def test_self_only_matches_this_webkit(self):
         # What 0.8.91 served. On a WebKit with bug 316847 (Robert's Mac) it fails like `refused`; a WebKit without the

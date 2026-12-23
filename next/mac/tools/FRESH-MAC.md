@@ -76,12 +76,14 @@ messenger, panes). Guest-side scenarios for the same flow are `next/guest/fresh-
 - **Every setup pane opens styled and alive** (try-wizard#468, step `panes`). Robert's fresh Mac (Mac 0.8.91) drew the
   Importer and Messages panes as unstyled, dead HTML while this check passed: it never opened a pane, and every other
   pane test runs in Chromium, which doesn't have WebKit's sandboxed-frame CSP bug. Now the check opens Importer,
-  Messages, the phone steps and the Store app it installed (`STORE_APP`) in the real window
-  (`next/mac/tools/fresh-mac-panes.js` through the QA hook's `eval`, Wizard UX's desktop host `openApp`, the onboarding's
-  phone pane) and fails a pane that logs a CSP refusal of its own files, has an unstyled body (the browser's serif
-  font, or one of its own stylesheets not loaded), or sends no WizardApp ready signal within 20 s
-  (`next/mac/tools/fresh-mac-panes.py`). A sandboxed app frame is another origin to the main frame, so what the pane
-  itself logged and drew comes from the app's QA-only frame report (`qa frames <file>`, App/WizardQAFrames.swift: on
+  Importer, the phone steps, Messages (the onboarding's own order) and the Store app it installed (`STORE_APP`) in the
+  real window (`next/mac/tools/fresh-mac-panes.js` through the QA hook's `eval`, Wizard UX's desktop host `openApp`, the
+  onboarding's own `openPhonePane()` as its phone step opens it) and fails a pane that logs a CSP refusal of its own
+  files, has an unstyled body (the browser's serif font, or one of its own stylesheets not loaded), or whose scripts
+  did not run within 20 s: no WizardApp ready signal and none of its own script files ran inside the frame (the phone
+  steps are a shell page that sends no ready signal) (`next/mac/tools/fresh-mac-panes.py`). A sandboxed frame is another
+  origin to the main frame, so what the pane itself logged, drew and ran comes from the app's QA-only frame report
+  (`qa frames <file>`, App/WizardQAFrames.swift: on
   only with QAHooks, its own content world, it only records). An app build older than that report is judged by the
   ready signal alone, and the detail says so. Evidence: `9-pane-<pane>.png` and `panes/<pane>-status.json` /
   `-frames.json`. `tests/test-fresh-mac-panes.py` runs the probe and the frame report in a real WKWebView on macOS CI.

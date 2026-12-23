@@ -8,7 +8,8 @@ when the pane
   - logs a CSP refusal ("Refused to load") for its own origin,
   - has an unstyled body (the computed font is the browser's serif default, or one of its own stylesheets did not
     load / is missing from document.styleSheets; a link the page disabled itself does not count), or
-  - has not run its scripts within 20 s (no WizardApp ready signal).
+  - has not run its scripts within 20 s: no WizardApp ready signal, and none of its own script files ran by its frame
+    report (a shell page such as the phone steps sends no ready signal; sandboxed it is opaque to the main frame).
 
   fresh-mac-panes.py judge <pane> <status.json> <frames.json>
 
@@ -42,14 +43,24 @@ def path_dir(url):
 
 
 def pane_reports(src, frames):
-    """The frame reports of this pane's document: same origin and inside its folder, never the main frame. An app that
-    answers from another folder (a redirect) has none there: then every other same-origin frame report since this
-    pane opened (the check clears the reports before each pane) is its own."""
+    """The frame reports of this pane's document, never the main frame: same origin, and its address or the address
+    the frame was asked for inside the pane's folder (the check clears the reports before each pane)."""
     o, d = origin(src), path_dir(src)
-    sub = [r for r in (frames or {}).get('reports') or [] if not r.get('mainFrame')]
-    href = lambda r: r.get('href') or r.get('frameURL') or ''
-    inside = [r for r in sub if origin(href(r)) == o and urlsplit(href(r)).path.startswith(d)]
-    return inside or [r for r in sub if origin(href(r)) == o]
+    inside = lambda u: origin(u) == o and urlsplit(u).path.startswith(d)
+    return [r for r in (frames or {}).get('reports') or [] if not r.get('mainFrame')
+            and (inside(r.get('href') or '') or inside(r.get('frameURL') or ''))]
+
+
+def scripts_ran(src, reports, opened_at):
+    """When the pane's own script files ran, by its frame report (ms after the open), or None. A shell page such as the
+    phone steps sends no ready signal of its own, and a sandboxed one is opaque to the main frame: what ran is seen
+    inside the frame."""
+    o = origin(src)
+    ran = [s for r in reports for s in r.get('scripts') or [] if s.get('ran') and origin(s.get('src')) == o]
+    if not ran:
+        return None
+    first = min(float(s.get('at') or 0) for s in ran)
+    return max(0, first - float(opened_at)) if opened_at else 0
 
 
 def own_refusals(src, violations):
@@ -104,15 +115,23 @@ def judge(pane, status, frames):
     if last is None:
         notes.append('no frame report from this app build (refusals and styles not seen inside the frame)'
                      if frames is None else 'the frame sent no report')
-    ready = status.get('readyMs')
+    ready, how = status.get('readyMs'), status.get('readyHow') or 'ready'
+    if ready is None or ready > READY_LIMIT_MS:
+        ran = scripts_ran(src, reports, status.get('openedAt'))
+        if ran is not None and ran <= READY_LIMIT_MS:
+            ready, how = ran, 'its own scripts ran, seen inside the frame'
     if ready is None or ready > READY_LIMIT_MS:
         problems.append(f"its scripts did not run within {READY_LIMIT_MS // 1000} s (no WizardApp ready signal after "
                         f"{round((status.get('ms') or 0) / 1000, 1)} s)")
+    sandboxed = (f"the phone steps (a shell page) opened sandboxed ({status.get('sandbox')})"
+                 if pane == 'phone' and status.get('sandbox') is not None else '')
+    if sandboxed:
+        notes.append(sandboxed)
     where = urlsplit(src).path or src
     if problems:
-        return 'FAIL', f'{pane} ({where}): ' + '; '.join(problems)
+        return 'FAIL', f'{pane} ({where}): ' + '; '.join(problems + ([sandboxed] if sandboxed else []))
     font = (last or status).get('font') or '?'
-    detail = f"{pane} ({where}): ready in {round(ready / 1000, 1)} s ({status.get('readyHow') or 'ready'}), font {font[:40]}"
+    detail = f"{pane} ({where}): ready in {round(ready / 1000, 1)} s ({how}), font {font[:40]}"
     if refused == [] and last is not None:
         detail += ', no CSP refusal'
     if notes:

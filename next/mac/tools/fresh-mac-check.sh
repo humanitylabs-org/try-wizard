@@ -523,7 +523,8 @@ fmw_until 300 10 shows_installed messenger && result messenger PASS "Messenger i
 # while this check passed: it never opened a pane). fresh-mac-panes.js opens a pane through the window's QA hook and
 # watches for the app's ready signal; the app's own frame report (`qa frames`, App/WizardQAFrames.swift) says what the
 # pane itself logged and drew; fresh-mac-panes.py judges both. A pane fails on a CSP refusal of its own files, an
-# unstyled body, or no ready signal within 20 s. One picture per pane: 9-pane-<pane>.png.
+# unstyled body, or scripts that did not run within 20 s (no ready signal and none of its own script files ran inside
+# the frame). One picture per pane: 9-pane-<pane>.png.
 PANES_JS="$HERE/tools/fresh-mac-panes.js"; PANES_PY="$HERE/tools/fresh-mac-panes.py"
 pane_eval() { qa_eval "($(grep -v '^ *//' "$PANES_JS"))('$1', '$2')" 20; }   # <cmd> <pane>: the probe's answer
 shell_up() { PUP=$(pane_eval ready -); [[ "$PUP" == *'"host":true'* ]]; }
@@ -532,7 +533,7 @@ if ! fmw_until 120 5 shell_up; then
   else result panes FAIL "Wizard UX's desktop shell never came up in the window, so no pane could open: $PUP"; fi
 else
   PANES_OK=yes; PDETAIL=""; mkdir -p "$EV/panes"
-  for PANE in importer messenger phone "$STORE_APP"; do
+  for PANE in importer phone messenger "$STORE_APP"; do   # the onboarding's own order, then the Store app
     qa frames-clear
     PO=$(pane_eval open "$PANE")
     if [ "$PO" = opening ]; then
@@ -541,7 +542,8 @@ else
         python3 -c "import json,sys;d=json.load(open(sys.argv[1]));sys.exit(0 if d.get('readyMs') is not None and d.get('ms',0)>4000 else 1)" "$EV/panes/$PANE-status.json" 2>/dev/null && break
       done
       sleep 3; pane_eval status "$PANE" > "$EV/panes/$PANE-status.json"
-      rm -f "$EV/panes/$PANE-frames.json"; qa "frames $EV/panes/$PANE-frames.json"; sleep 1
+      rm -f "$EV/panes/$PANE-frames.json"; qa "frames $EV/panes/$PANE-frames.json"
+      for _ in $(seq 1 10); do [ -s "$EV/panes/$PANE-frames.json" ] && break; sleep 0.5; done   # a build without the hook writes none
       PV=$(python3 "$PANES_PY" judge "$PANE" "$EV/panes/$PANE-status.json" "$EV/panes/$PANE-frames.json")
     elif [ -z "$PO" ]; then PV="TEST-FAULT $PANE: the window's QA hook did not answer the pane probe"
     else PV="FAIL $PANE: the pane could not be opened ($PO)"; fi
