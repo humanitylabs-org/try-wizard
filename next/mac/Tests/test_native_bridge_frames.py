@@ -15,7 +15,10 @@ MAIN = Path(__file__).resolve().parents[1] / 'App/main.swift'
 # The one reviewed exception (try-wizard#142): Now Playing's own handler + an every-frame script that stays idle outside
 # Music and Podcasts (on for every Mac). Its receiver admits frames through Shared/NowPlaying.swift.
 NOW_PLAYING = Path(__file__).resolve().parents[1] / 'App/WizardNowPlaying.swift'
-OTHER_APP = [p for p in sorted(MAIN.parent.glob('*.swift')) if p not in (MAIN, NOW_PLAYING)]
+# The QA-only exception (try-wizard#468): the Fresh Mac check's frame report, installed only while QAHooks is on, in its
+# own content world, with a handler that only records (no native power).
+QA_FRAMES = Path(__file__).resolve().parents[1] / 'App/WizardQAFrames.swift'
+OTHER_APP = [p for p in sorted(MAIN.parent.glob('*.swift')) if p not in (MAIN, NOW_PLAYING, QA_FRAMES)]
 
 
 def between(source: str, start: str, end: str) -> str:
@@ -51,6 +54,21 @@ class NativeBridgeFrameTests(unittest.TestCase):
         receive = between(np, 'didReceive message: WKScriptMessage) {', '\n    }')
         self.assertIn('Rule.admit(', receive)
         self.assertIn('owner.isWizardAppAddress(message.frameInfo.securityOrigin)', receive)
+
+    def test_qa_frame_report_is_qa_only_and_powerless(self):
+        qa = QA_FRAMES.read_text()
+        install = between(qa, 'static func install(into controller: WKUserContentController) {', '\n    }')
+        guard = 'guard UserDefaults.standard.bool(forKey: "QAHooks") else { return }'
+        self.assertIn(guard, install)
+        self.assertLess(install.index(guard), install.index('controller.add('))   # nothing installed without QA hooks
+        self.assertEqual(len(re.findall(r'controller\.add\(', qa)), 1)
+        self.assertIn('controller.add(shared, contentWorld: world, name: name)', install)
+        self.assertIn('forMainFrameOnly: false, in: world', install)
+        self.assertIn('WKContentWorld.world(name: "wizardQAFrames")', install)
+        self.assertNotIn('addScriptMessageHandler', qa)
+        receive = between(qa, 'didReceive message: WKScriptMessage) {', '\n    }')
+        self.assertNotRegex(receive, r'owner|NativeBridge|handler\(|evaluateJavaScript|reply')   # it only records
+        self.assertEqual(self.src.count('WizardQAFrames.install(into: cfg.userContentController)'), 1)
 
     def test_injected_scripts_are_main_frame_only(self):
         scripts = re.findall(r'WKUserScript\(([^)]*)\)', self.src)

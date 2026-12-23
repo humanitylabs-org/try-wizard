@@ -36,6 +36,8 @@
 #   store      the window's App Store lists apps from the App Index
 #   install-app one Store app installs (App Manager, as the Store's Get does) and shows as installed in the window
 #   messenger  Messenger is installed on the fresh Wizard
+#   panes      each setup pane (Importer, Messages, the phone steps) and the installed Store app opens in the window
+#              styled and running: no CSP refusal of its own files, not unstyled, ready signal within 20 s (#468)
 # Exit 0 PASS: every non-advisory step passed. 1 FAIL: a step failed. 2 BLOCKED: nothing failed, but a step could not be
 # tried for a reason outside the change (no brain key on this runner, or macOS waiting for a disk permission nobody on
 # the runner can give: the data home on an external disk, try-wizard#404). 3 TEST-FAULT: nothing failed in the product, but
@@ -172,7 +174,7 @@ finish() {
 import json, sys, time
 res, ev, advisory, t0 = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
 rows = [json.loads(l) for l in open(res) if l.strip()]
-order = ['install', 'boot', 'guest', 'name', 'brain', 'phone', 'chat', 'store', 'install-app', 'messenger']
+order = ['install', 'boot', 'guest', 'name', 'brain', 'phone', 'chat', 'store', 'install-app', 'messenger', 'panes']
 by = {r['step']: r for r in rows}
 for s in order:
     by.setdefault(s, {'step': s, 'verdict': 'NOT RUN', 'detail': 'an earlier step stopped the check'})
@@ -509,5 +511,47 @@ fi
 # ---- messenger ----
 fmw_until 300 10 shows_installed messenger && result messenger PASS "Messenger is installed on the fresh Wizard" \
   || not_installed messenger "Messenger is not installed on the fresh Wizard after 5 min (installed: ${IDS:-nothing})"
+# ---- panes ----
+# Each setup pane opened in the real Mac window, plus one ordinary installed app (try-wizard#468: Robert's fresh Mac drew
+# the Importer and Messages panes as unstyled, dead HTML, WebKit refusing each app's own files in its sandboxed frame,
+# while this check passed: it never opened a pane). fresh-mac-panes.js opens a pane through the window's QA hook and
+# watches for the app's ready signal; the app's own frame report (`qa frames`, App/WizardQAFrames.swift) says what the
+# pane itself logged and drew; fresh-mac-panes.py judges both. A pane fails on a CSP refusal of its own files, an
+# unstyled body, or no ready signal within 20 s. One picture per pane: 9-pane-<pane>.png.
+PANES_JS="$HERE/tools/fresh-mac-panes.js"; PANES_PY="$HERE/tools/fresh-mac-panes.py"
+QA_EVAL=${QA_EVAL:-/tmp/wizard-mvp-qa-eval.txt}   # where the window's QA hook writes an eval's answer
+pane_eval() {   # pane_eval <cmd> <pane>: the probe's answer (empty when the window's QA hook did not answer)
+  rm -f "$QA_EVAL"
+  qa "eval ($(grep -v '^ *//' "$PANES_JS"))('$1', '$2')"
+  local a=""; for _ in $(seq 1 20); do a=$(cat "$QA_EVAL" 2>/dev/null); [ -n "$a" ] && break; sleep 0.3; done
+  printf '%s' "$a"
+}
+shell_up() { PUP=$(pane_eval ready -); [[ "$PUP" == *'"host":true'* ]]; }
+if ! fmw_until 120 5 shell_up; then
+  if [ -z "$PUP" ]; then result panes TEST-FAULT "the window's QA hook did not answer the pane probe"
+  else result panes FAIL "Wizard UX's desktop shell never came up in the window, so no pane could open: $PUP"; fi
+else
+  PANES_OK=yes; PDETAIL=""; mkdir -p "$EV/panes"
+  for PANE in importer messenger phone "$STORE_APP"; do
+    qa frames-clear
+    PO=$(pane_eval open "$PANE")
+    if [ "$PO" = opening ]; then
+      for _ in $(seq 1 12); do   # up to about 24 s: 20 s for its ready signal, then the frame's load+3s report
+        sleep 2; pane_eval status "$PANE" > "$EV/panes/$PANE-status.json"
+        python3 -c "import json,sys;d=json.load(open(sys.argv[1]));sys.exit(0 if d.get('readyMs') is not None and d.get('ms',0)>4000 else 1)" "$EV/panes/$PANE-status.json" 2>/dev/null && break
+      done
+      sleep 3; pane_eval status "$PANE" > "$EV/panes/$PANE-status.json"
+      rm -f "$EV/panes/$PANE-frames.json"; qa "frames $EV/panes/$PANE-frames.json"; sleep 1
+      PV=$(python3 "$PANES_PY" judge "$PANE" "$EV/panes/$PANE-status.json" "$EV/panes/$PANE-frames.json")
+    elif [ -z "$PO" ]; then PV="TEST-FAULT $PANE: the window's QA hook did not answer the pane probe"
+    else PV="FAIL $PANE: the pane could not be opened ($PO)"; fi
+    snap "9-pane-$PANE"
+    echo "pane $PV"
+    case "$PV" in PASS*) ;; TEST-FAULT*) [ "$PANES_OK" = yes ] && PANES_OK=fault;; *) PANES_OK=no;; esac
+    case "$PV" in PASS*) PDETAIL="$PDETAIL${PDETAIL:+ | }$PV";; *) PDETAIL="$PV${PDETAIL:+ | }$PDETAIL";; esac   # failures first
+    pane_eval close "$PANE" >/dev/null
+  done
+  case "$PANES_OK" in yes) result panes PASS "$PDETAIL";; fault) result panes TEST-FAULT "$PDETAIL";; *) result panes FAIL "$PDETAIL";; esac
+fi
 snap 8-end
 finish
