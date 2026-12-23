@@ -75,7 +75,7 @@
     // A same-origin pane (the shell's own pages, e.g. the phone steps): the main frame can look inside it.
     out.sameOrigin = true; out.readyState = doc.readyState; out.href = doc.URL;
     try { out.font = doc.body ? win.getComputedStyle(doc.body).fontFamily : ''; } catch (e) { out.font = ''; }
-    try { out.links = Array.from(doc.querySelectorAll('link[rel~="stylesheet"]')).map(l => ({ href: l.href, loaded: !!l.sheet })); } catch (e) { out.links = []; }
+    try { out.links = Array.from(doc.querySelectorAll('link[rel~="stylesheet"]')).map(l => ({ href: l.href, loaded: !!l.sheet, disabled: !!l.disabled })); } catch (e) { out.links = []; }
     try { out.sheets = Array.from(doc.styleSheets).map(s => s.href || 'inline'); } catch (e) { out.sheets = []; }
     // Its scripts ran: the phone steps drew themselves (core/phone-banner.js), or an app page has its WizardApp.
     let ran = false;

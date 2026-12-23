@@ -136,10 +136,16 @@ guest() { bash "$HERE/qa-guest.sh" "$1"; }
 # Is the setup field <id> shown in the window? Asks the page through the app's QA hook (qa.sh eval). 0 shown, 1 not,
 # 2 can't tell; a JavaScript error or no answer from the hook counts in QA_FAULTS (a test-side problem).
 QA_FAULTS=0
+QA_EVAL=${QA_EVAL:-/tmp/wizard-mvp-qa-eval.txt}   # where the window's QA hook writes an eval's answer
+# qa_eval <js> [tries]: the window's answer to one eval in its main frame (empty when the QA hook did not answer within
+# tries x 0.3 s, default 10).
+qa_eval() {
+  rm -f "$QA_EVAL"; qa "eval $1"
+  local a="" i; for ((i = 0; i < ${2:-10}; i++)); do a=$(cat "$QA_EVAL" 2>/dev/null); [ -n "$a" ] && break; sleep 0.3; done
+  printf '%s' "$a"
+}
 fmc_field() {
-  rm -f /tmp/wizard-mvp-qa-eval.txt
-  qa "eval (()=>{const e=document.getElementById('$1');return !!(e&&e.offsetParent!==null)})()"
-  local a=""; for _ in 1 2 3 4 5 6 7 8 9 10; do a=$(cat /tmp/wizard-mvp-qa-eval.txt 2>/dev/null); [ -n "$a" ] && break; sleep 0.3; done
+  local a; a=$(qa_eval "(()=>{const e=document.getElementById('$1');return !!(e&&e.offsetParent!==null)})()")
   case "$a" in 1|true) return 0;; 0|false) return 1;; esac
   QA_FAULTS=$((QA_FAULTS + 1)); return 2
 }
@@ -519,13 +525,7 @@ fmw_until 300 10 shows_installed messenger && result messenger PASS "Messenger i
 # pane itself logged and drew; fresh-mac-panes.py judges both. A pane fails on a CSP refusal of its own files, an
 # unstyled body, or no ready signal within 20 s. One picture per pane: 9-pane-<pane>.png.
 PANES_JS="$HERE/tools/fresh-mac-panes.js"; PANES_PY="$HERE/tools/fresh-mac-panes.py"
-QA_EVAL=${QA_EVAL:-/tmp/wizard-mvp-qa-eval.txt}   # where the window's QA hook writes an eval's answer
-pane_eval() {   # pane_eval <cmd> <pane>: the probe's answer (empty when the window's QA hook did not answer)
-  rm -f "$QA_EVAL"
-  qa "eval ($(grep -v '^ *//' "$PANES_JS"))('$1', '$2')"
-  local a=""; for _ in $(seq 1 20); do a=$(cat "$QA_EVAL" 2>/dev/null); [ -n "$a" ] && break; sleep 0.3; done
-  printf '%s' "$a"
-}
+pane_eval() { qa_eval "($(grep -v '^ *//' "$PANES_JS"))('$1', '$2')" 20; }   # <cmd> <pane>: the probe's answer
 shell_up() { PUP=$(pane_eval ready -); [[ "$PUP" == *'"host":true'* ]]; }
 if ! fmw_until 120 5 shell_up; then
   if [ -z "$PUP" ]; then result panes TEST-FAULT "the window's QA hook did not answer the pane probe"

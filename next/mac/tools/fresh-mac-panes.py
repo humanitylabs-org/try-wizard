@@ -7,7 +7,7 @@ address, WebKit bug 316847; fixed in Mac 0.8.92, #467). The check opens each pan
 when the pane
   - logs a CSP refusal ("Refused to load") for its own origin,
   - has an unstyled body (the computed font is the browser's serif default, or one of its own stylesheets did not
-    load / is missing from document.styleSheets), or
+    load / is missing from document.styleSheets; a link the page disabled itself does not count), or
   - has not run its scripts within 20 s (no WizardApp ready signal).
 
   fresh-mac-panes.py judge <pane> <status.json> <frames.json>
@@ -42,15 +42,14 @@ def path_dir(url):
 
 
 def pane_reports(src, frames):
-    """The frame reports of this pane's document: same origin and inside its folder, never the main frame."""
+    """The frame reports of this pane's document: same origin and inside its folder, never the main frame. An app that
+    answers from another folder (a redirect) has none there: then every other same-origin frame report since this
+    pane opened (the check clears the reports before each pane) is its own."""
     o, d = origin(src), path_dir(src)
-    out = []
-    for r in (frames or {}).get('reports') or []:
-        href = r.get('href') or r.get('frameURL') or ''
-        if r.get('mainFrame') or origin(href) != o or not urlsplit(href).path.startswith(d):
-            continue
-        out.append(r)
-    return out
+    sub = [r for r in (frames or {}).get('reports') or [] if not r.get('mainFrame')]
+    href = lambda r: r.get('href') or r.get('frameURL') or ''
+    inside = [r for r in sub if origin(href(r)) == o and urlsplit(href(r)).path.startswith(d)]
+    return inside or [r for r in sub if origin(href(r)) == o]
 
 
 def own_refusals(src, violations):
@@ -67,7 +66,10 @@ def own_refusals(src, violations):
 
 def unstyled(font, links, sheets, src):
     o = origin(src)
-    own_links = [l for l in links or [] if origin(l.get('href')) == o]
+    # A link the page switched off itself is not a stylesheet that failed: inside Wizard, core/app-client.js (swapKit)
+    # disables an app's bundled copy of the kit (wizard-ui.css) for the shell's live one, and a disabled link has no
+    # sheet and is not in document.styleSheets.
+    own_links = [l for l in links or [] if origin(l.get('href')) == o and not l.get('disabled')]
     missing = [l['href'] for l in own_links if not l.get('loaded')]
     loaded = set(sheets or [])
     missing += [l['href'] for l in own_links if l.get('loaded') and sheets is not None and l['href'] not in loaded

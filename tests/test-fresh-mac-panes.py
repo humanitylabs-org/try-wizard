@@ -88,6 +88,24 @@ class Judge(unittest.TestCase):
         other = {'reports': [report('system-ui', True, [{'blocked': 'https://cdn.example/x.js', 'directive': 'script-src'}])]}
         self.assertTrue(judge('importer', status(), other).startswith('PASS '))
 
+    def test_a_pane_served_from_another_folder_is_still_judged_by_its_own_report(self):
+        moved = {'reports': [report('Times', False, REFUSED, href='http://127.0.0.1:48023/apps/messenger/index.html')]}
+        out = judge('messenger', status(), moved)
+        self.assertIn('CSP refused its own files', out)
+        self.assertIn('unstyled: body font is the browser default (Times)', out)
+
+    def test_a_kit_link_the_page_disabled_itself_is_not_unstyled(self):
+        # The tester's real WebKit run (PR #469): inside Wizard, core/app-client.js swapKit disables the app's bundled
+        # wizard-ui.css for the shell's live one; a disabled link has no sheet and is not in document.styleSheets.
+        r = report('ui-sans-serif, system-ui', True)
+        r['links'].insert(0, {'href': 'http://127.0.0.1:48023/importer/wizard-ui.css', 'loaded': False, 'disabled': True})
+        out = judge('importer', status(src='http://127.0.0.1:48023/importer/'), {'reports': [dict(r, href='http://127.0.0.1:48023/importer/')]})
+        self.assertTrue(out.startswith('PASS importer (/importer/): ready in 1.8 s'), out)
+        # The same link not loaded and not disabled is still a missing stylesheet.
+        r['links'][0]['disabled'] = False
+        out = judge('importer', status(src='http://127.0.0.1:48023/importer/'), {'reports': [dict(r, href='http://127.0.0.1:48023/importer/')]})
+        self.assertIn('its own stylesheet did not load: http://127.0.0.1:48023/importer/wizard-ui.css', out)
+
     def test_an_app_build_without_the_frame_report_is_judged_by_its_ready_signal(self):
         # 0.8.91 has no frame report: its dead panes never send the ready signal, so they still fail.
         out = judge('messenger', status(ready=None, ms=24000), None)
@@ -178,10 +196,12 @@ class Probe(unittest.TestCase):
 
 
 def panes_step():
+    """The check's qa_eval helper and its panes step, exactly as fresh-mac-check.sh has them."""
     src = CHECK.read_text()
+    h = re.search(r'^QA_EVAL=.*?^qa_eval\(\) \{.*?^\}\n', src, re.S | re.M)
     m = re.search(r'^# ---- panes ----\n(.*?)^snap 8-end\n', src, re.S | re.M)
-    assert m, 'panes step not found in fresh-mac-check.sh'
-    return m.group(1)
+    assert h and m, 'qa_eval or the panes step not found in fresh-mac-check.sh'
+    return h.group(0) + m.group(1)
 
 
 class CheckStep(unittest.TestCase):
@@ -291,10 +311,14 @@ class AppPage(http.server.BaseHTTPRequestHandler):
             name = parts[1] if len(parts) > 1 else ''
             if name == 'app.css':
                 return self.send('body { font-family: -apple-system, Helvetica, sans-serif; }', 'text/css', csp[parts[0]])
-            if name == 'app.js':
-                return self.send("parent.postMessage({ type: 'wizard:boundary', version: 1, op: 'ready' }, '*');",
+            if name == 'kit.css':
+                return self.send('body { color: #222; }', 'text/css', csp[parts[0]])
+            if name == 'app.js':   # like core/app-client.js swapKit: the bundled kit copy is switched off, then ready
+                return self.send("document.querySelector('link[href=\"kit.css\"]').disabled = true;\n"
+                                 "parent.postMessage({ type: 'wizard:boundary', version: 1, op: 'ready' }, '*');",
                                  'text/javascript', csp[parts[0]])
-            return self.send('<!doctype html><link rel="stylesheet" href="app.css"><script src="app.js"></script>'
+            return self.send('<!doctype html><link rel="stylesheet" href="kit.css"><link rel="stylesheet" href="app.css">'
+                             '<script src="app.js"></script>'
                              '<body>Opening your messages…</body>', 'text/html', csp[parts[0]])
         self.send_response(404); self.end_headers()
 

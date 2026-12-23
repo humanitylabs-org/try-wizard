@@ -9,7 +9,7 @@ import WebKit
 /// `eval` runs in the main frame only, and a sandboxed app frame is another origin to it, so it can't see that. This
 /// script runs in every frame, in its own content world (pages never see it or its handler), and reports only what a
 /// person would see: the frame's address, the CSP refusals it logged, the body's computed font, and which of its own
-/// stylesheets loaded. The handler carries no native power: it keeps the last reports for `qa frames <file>`.
+/// stylesheets loaded (and which the page switched off itself: Wizard UX disables an app's bundled kit copy). The handler carries no native power: it keeps the last reports for `qa frames <file>`.
 @MainActor
 final class WizardQAFrames: NSObject, WKScriptMessageHandler {
     static let name = "wizardQAFrame"
@@ -52,7 +52,7 @@ final class WizardQAFrames: NSObject, WKScriptMessageHandler {
         let font = '', sheets = [], links = [];
         try { if (document.body) font = getComputedStyle(document.body).fontFamily || ''; } catch (e) {}
         try { sheets = Array.from(document.styleSheets).slice(0, 60).map(s => s.href || 'inline'); } catch (e) {}
-        try { links = Array.from(document.querySelectorAll('link[rel~="stylesheet"]')).slice(0, 60).map(l => ({ href: l.href, loaded: !!l.sheet })); } catch (e) {}
+        try { links = Array.from(document.querySelectorAll('link[rel~="stylesheet"]')).slice(0, 60).map(l => ({ href: l.href, loaded: !!l.sheet, disabled: !!l.disabled })); } catch (e) {}
         try {
           window.webkit.messageHandlers.wizardQAFrame.postMessage(JSON.stringify({ why, href: String(location.href).slice(0, 2048),
             readyState: document.readyState, font: font.slice(0, 200), sheets, links, violations: violations.slice(0, 60), at: Date.now() }));
