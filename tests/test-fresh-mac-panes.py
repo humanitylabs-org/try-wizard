@@ -170,15 +170,24 @@ const host = { windows: () => wins.map(w => ({ id: w.id, appId: w.appId })), fra
 const phoneDoc = { URL: 'http://127.0.0.1:48023/phone/', readyState: 'complete', body: {},
   querySelector: s => s === '[data-phone-steps]' ? { children: [1, 2] } : null,
   querySelectorAll: () => [{ href: 'http://127.0.0.1:48023/core/base.css', sheet: {} }], styleSheets: [{ href: 'http://127.0.0.1:48023/core/base.css' }] };
+let refreshed = null;
 const window = { innerWidth: 1120, WizDesktop: { host }, WizBrowserBoundary: { enabled: true },
+  WizCore: { refreshApps: () => new Promise(r => { refreshed = r; }) },
   WosChatOnboarding: { openPhonePane(...a) { out.phoneArgs = a.length; const f = frame('/phone/', null, phoneDoc); f.contentWindow.getComputedStyle = () => ({ fontFamily: 'system-ui' });
     iframes.push(f); wins.push({ id: 'w' + wins.length + 'phone', appId: 'wizard-phone-steps', f }); } },
   addEventListener: (t, fn) => listeners.win.push([t, fn]) };
 const document = { addEventListener: (t, fn) => listeners.doc.push([t, fn]), querySelectorAll: () => iframes.slice(), querySelector: () => null };
 const ctx = vm.createContext({ window, document, Date: { now: () => clock }, JSON, Array, Set, String, Error });
 const out = {};
+(async () => {
 const ev = (cmd, pane) => vm.runInContext('(' + probe + ')(' + JSON.stringify(cmd) + ', ' + JSON.stringify(pane) + ')', ctx);
 out.ready = ev('ready', '-');
+// The window read its app list before the check installed the Store app: read again before any pane opens.
+out.refresh1 = ev('refresh', '-');
+out.refresh2 = ev('refresh', '-');
+refreshed(true);
+await new Promise(r => setTimeout(r, 0));
+out.refresh3 = ev('refresh', '-');
 out.open = ev('open', 'messenger');
 clock += 1500;
 // the app's own script answered: the shell raises wizard:boundary-ready on its frame
@@ -199,6 +208,7 @@ out.left = host.windows().map(w => w.appId);
 out.phoneClose = ev('close', 'phone');
 out.leftAfterPhone = host.windows().map(w => w.appId);
 console.log(JSON.stringify(out));
+})();
 '''
 
 
@@ -209,6 +219,7 @@ class Probe(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         o = json.loads(p.stdout)
         self.assertEqual(json.loads(o['ready']), {'host': True, 'onboarding': True, 'width': 1120, 'boundary': True})
+        self.assertEqual((o['refresh1'], o['refresh2'], o['refresh3']), ('pending', 'pending', 'done'))
         self.assertEqual(o['open'], 'opening')
         s = o['status']
         self.assertEqual((s['found'], s['appId'], s['readyMs'], s['readyHow'], s['ms']), (True, 'messenger', 1500, 'boundary-ready', 4500))
@@ -264,6 +275,9 @@ if not cmd.startswith('eval ') or not m: sys.exit()
 c, pane = m.groups()
 if c != 'ready': open(answers + '.last', 'w').write(pane)
 v = a['ready'] if c == 'ready' else a.get(c, {{}}).get(pane, '')
+if isinstance(v, list):   # answers in turn: the n-th ask gets the n-th answer, then the last one
+    n = a.setdefault('_asked', {{}}).get(c + pane, 0); a['_asked'][c + pane] = n + 1; json.dump(a, open(answers, 'w'))
+    v = v[min(n, len(v) - 1)]
 open(out, 'w').write(v if isinstance(v, str) else json.dumps(v))
 PY
 }}
@@ -281,7 +295,7 @@ PY
         for k in broken:
             st[k] = status(src=f'http://127.0.0.1:48023/{k}/', readyMs=None, ms=24000)
             fr[k] = {'reports': [report('Times', False, href=f'http://127.0.0.1:48023/{k}/')]}
-        return {'ready': '{"host":true}', 'open': ok, 'status': st, 'close': {k: 'closed' for k in ok}, 'frames': fr}
+        return {'ready': '{"host":true}', 'refresh': {'-': 'done'}, 'open': ok, 'status': st, 'close': {k: 'closed' for k in ok}, 'frames': fr}
 
     def test_every_pane_passes_with_a_picture_each(self):
         p, pics, saved = self.run_step(self.answers())
@@ -309,6 +323,16 @@ PY
         a = self.answers(); a['ready'] = ''
         line = [l for l in self.run_step(a)[0].stdout.splitlines() if l.startswith('RESULT panes ')][0]
         self.assertEqual(line, "RESULT panes TEST-FAULT the window's QA hook did not answer the pane probe")
+
+    def test_an_app_the_window_does_not_know_yet_is_opened_after_reading_the_list_again(self):
+        # Thales run 51365548069: Messages and the Store app were installed after the window read its app list, so the
+        # host answered not-installed for both. The step reads the list again and opens once more.
+        a = self.answers(); a['open']['messenger'] = 'not-installed'
+        line = [l for l in self.run_step(a)[0].stdout.splitlines() if l.startswith('RESULT panes ')][0]
+        self.assertIn('FAIL messenger: the pane could not be opened (not-installed)', line)   # still unknown: a real fail
+        a = self.answers(); a['open']['messenger'] = ['not-installed', 'opening']   # known once the list is read again
+        line = [l for l in self.run_step(a)[0].stdout.splitlines() if l.startswith('RESULT panes ')][0]
+        self.assertTrue(line.startswith('RESULT panes PASS ') and '| PASS messenger ' in line, line)
 
     def test_panes_is_a_step_of_the_verdict(self):
         src = CHECK.read_text()

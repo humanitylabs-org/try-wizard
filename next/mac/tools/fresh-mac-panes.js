@@ -3,6 +3,9 @@
 // Wizard UX's main frame and answers synchronously with a string (WKWebView's evaluateJavaScript can't wait on a
 // promise), so the check opens a pane once and then asks for its status until it is ready or 20 s have passed.
 //   ready            the shell's desktop host is up: {"host":bool,"onboarding":bool,"boundary":bool,"width":n}
+//   refresh          reads the box's app list again (WizCore.refreshApps): 'pending' until it is read, then 'done'. The
+//                    window loaded its list before the check installed Messages and the Store app, so without it the
+//                    host doesn't know them yet (Thales run 51365548069: both 'not-installed').
 //   open <pane>      importer, messenger, any installed app id, or phone (the phone steps, a shell page):
 //                    'opening' | 'not-installed' | 'no-host' | 'no-onboarding'
 //   status <pane>    JSON: found, src, sandbox, openedAt, readyMs (the app's WizardApp ready signal since the open, or
@@ -34,6 +37,16 @@
   if (cmd === 'ready') {
     return JSON.stringify({ host: !!host, onboarding: !!W.WosChatOnboarding, width: W.innerWidth,
       boundary: !!(W.WizBrowserBoundary && W.WizBrowserBoundary.enabled) });
+  }
+  if (cmd === 'refresh') {
+    const C = W.WizCore;
+    if (!C || typeof C.refreshApps !== 'function') return 'done';
+    if (!P.refresh) {
+      const r = P.refresh = { done: false };
+      Promise.resolve(C.refreshApps()).catch(() => {}).then(() => { r.done = true; });
+    }
+    if (!P.refresh.done) return 'pending';
+    P.refresh = null; return 'done';
   }
   if (cmd === 'open') {
     const p = P.panes[pane] = { openedAt: now(), how: '', appId: '' };
