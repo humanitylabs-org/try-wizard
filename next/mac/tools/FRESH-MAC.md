@@ -86,7 +86,8 @@ messenger, panes). Guest-side scenarios for the same flow are `next/guest/fresh-
   (`qa frames <file>`, App/WizardQAFrames.swift: on
   only with QAHooks, its own content world, it only records). An app build older than that report is judged by the
   ready signal alone, and the detail says so. The step first has the window read its app list again (`WizCore.refreshApps`): the
-  window read it before Messages and the Store app were installed, and its host doesn't open an app it doesn't know. Evidence: `9-pane-<pane>.png` and `panes/<pane>-status.json` /
+  window read it before Messages and the Store app were installed, and its host doesn't open an app it doesn't know. The
+  app writes each frame report to `/tmp` and the check moves it (writing into the runner's folder hung the app on Thales). Evidence: `9-pane-<pane>.png` and `panes/<pane>-status.json` /
   `-frames.json`. `tests/test-fresh-mac-panes.py` runs the probe and the frame report in a real WKWebView on macOS CI.
 - **Boot waits for the disk.** Setup shows in the window within seconds (the page the app carries) while the disk still
   downloads and boots, so `/wizard/health` gets the rest of the 40-minute boot budget.

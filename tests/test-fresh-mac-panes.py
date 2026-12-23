@@ -268,7 +268,9 @@ cmd, answers, out = sys.argv[1:4]
 a = json.load(open(answers))
 if cmd.startswith('frames '):
     pane = open(answers + '.last').read()
-    if pane in a.get('frames', {{}}): open(cmd.split(' ', 1)[1], 'w').write(json.dumps(a['frames'][pane]))
+    path = cmd.split(' ', 1)[1]
+    if path.startswith('{ev}'): sys.exit()   # Thales: the app hangs writing into the runner's folder (run 51375299960)
+    if pane in a.get('frames', {{}}): open(path, 'w').write(json.dumps(a['frames'][pane]))
     sys.exit()
 m = re.search(r"\\('(\\w+)', '([\\w-]+)'\\)$", cmd)
 if not cmd.startswith('eval ') or not m: sys.exit()
