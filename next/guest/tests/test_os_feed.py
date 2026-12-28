@@ -504,6 +504,30 @@ class OSFeed(unittest.TestCase):
         self.assertEqual((r.returncode, v, w), (0, '', ''), r.stderr + r.stdout)
         self.assertIn('newest For testers release is unreadable', r.stdout)
 
+    def test_the_relayed_manual_run_decides_again_when_it_starts(self):
+        # The repository_dispatch run relays to workflow_dispatch version=next wizardos=<hint> testers_cut=true.
+        self.put('wizardos-stable', b'0.3.700\n')
+        self.put('os-beta/latest.json', json.dumps({'version': '0.6.4', 'wizardosRelease': '0.3.702'}).encode())
+        for v in ('0.3.703', '0.3.705'):
+            self.put(f'{v}.json', b'{}')
+        self.put('latest', b'0.3.705\n')
+        run = lambda hint, version='next', event='workflow_dispatch': self.run_feed(  # noqa: E731
+            'plan', '--event', event, '--nightly', self.NIGHTLY, '--version', version, '--wizardos', hint,
+            '--testers-cut', 'true')
+        out = self.dir / 'output'
+        r = run('0.3.703')   # a newer cut landed while it waited: the newest is built
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('version=0.6.5\nwizardos=0.3.705\n', out.read_text())
+        out.unlink()
+        self.put('os-beta/latest.json', json.dumps({'version': '0.6.5', 'wizardosRelease': '0.3.705'}).encode())
+        r = run('0.3.705')   # an earlier run already built it: nothing
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('version=\nwizardos=\n', out.read_text())
+        for version, event in (('', 'workflow_dispatch'), ('0.7.0', 'workflow_dispatch'), ('next', 'schedule')):
+            r = run('0.3.705', version, event)
+            self.assertEqual(r.returncode, 1, (version, event, r.stdout))
+            self.assertIn('needs a manual run with version next', r.stderr)
+
     def test_other_dispatches_and_events_keep_their_plan(self):
         self.put('wizardos-stable', b'0.3.700\n')
         self.put('0.3.705.json', b'{}')
@@ -594,8 +618,8 @@ class Workflow(unittest.TestCase):
         text = WORKFLOW.read_text()
         self.assertIn('types: [wizardos-stable-moved, wizardos-testers-cut]', text)
         # Its own concurrency group: never queued behind an hour-long disk build.
-        self.assertIn("github.event_name == 'repository_dispatch' && github.event.action == 'wizardos-stable-moved' "
-                      "&& 'wizardos-mac-disk-promote' || 'wizardos-mac-disk'", text)
+        self.assertIn("github.event_name == 'repository_dispatch' && (github.event.action == 'wizardos-stable-moved' "
+                      "&& 'wizardos-mac-disk-promote' || 'wizardos-mac-disk-relay') || 'wizardos-mac-disk'", text)
         self.assertIn('EXPECT_STABLE: ${{ github.event.client_payload.stable }}', text)
         self.assertIn('--expect-stable "$EXPECT_STABLE"', text)
         # The candidate input reaches the plan, the build (os.sh WIZARD_RELEASE), the release check and the publish.
@@ -618,6 +642,17 @@ class Workflow(unittest.TestCase):
         self.assertIn('DISPATCH: ${{ github.event.action }}', plan)
         self.assertIn('RELEASE: ${{ github.event.client_payload.release }}', plan)
         self.assertIn('--dispatch "${DISPATCH:-}" --release "${RELEASE:-}"', plan)
+        # The Thales guard refuses repository_dispatch jobs: that run relays to a workflow_dispatch run instead.
+        relay = text.split('\n  relay:\n', 1)[1].split('\n  build:\n', 1)[0]
+        self.assertIn("if: github.event_name == 'repository_dispatch' && needs.plan.outputs.version != ''", relay)
+        self.assertIn('actions: write', relay)
+        self.assertIn('runs-on: ubuntu-latest', relay)
+        self.assertIn('gh workflow run os-image.yml -R "$GITHUB_REPOSITORY" --ref main -f version=next '
+                      '-f wizardos="$WIZARDOS" \\\n            -f testers_cut=true', relay)
+        build = text.split('\n  build:\n', 1)[1].split('\n  publish:\n', 1)[0]
+        self.assertIn("github.event_name != 'repository_dispatch'", build)
+        self.assertIn('--testers-cut "${TESTERS_CUT:-false}"', plan)
+        self.assertIn("'wizardos-mac-disk-relay'", conc)
         # The payload reaches the shell only as an environment variable, never interpolated into a script.
         for block in text.split('run: |')[1:]:
             script = block.split('\n      - ', 1)[0].split('\n  ', 1)[0]

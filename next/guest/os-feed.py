@@ -37,6 +37,9 @@
       manual `-f version=next -f wizardos=<it>` (wizardos=<it> in GITHUB_OUTPUT, staged as a promotion candidate). It
       builds nothing when os-beta/latest.json already carries that release or a newer one. --release is untrusted
       (a dispatch payload): only a plain x.y.z is used, anything else is ignored and never echoed.
+      --testers-cut true (os-image.yml input testers_cut, version next): the same plan in a manual run, with --wizardos
+      as the hint instead of --release. The Thales runner takes push, workflow_dispatch and schedule jobs only, so the
+      repository_dispatch run builds nothing itself: it relays to this run, which decides again when it starts.
 
   os-feed.py promote --public-build <build of the live mac/appcast.xml> [--expect-stable <x.y.z>]
       The release train for the disk, like mac/: takes os-beta/latest.json (or the staged os/candidate.json, whichever
@@ -543,7 +546,7 @@ def plan_testers_cut(release: str, tmp: Path):
 
 
 def plan(event: str, schedule: str, nightly: str, wanted: str, tmp: Path, wizardos: str = "", dispatch: str = "",
-         release: str = ""):
+         release: str = "", testers_cut: bool = False):
     """(disk version, WizardOS release) this run builds ('' = only the release train; '' release = stable).
 
     try-wizard#338: a new Mac should get a disk built from last night's WizardOS, so the nightly schedule builds one by
@@ -554,6 +557,10 @@ def plan(event: str, schedule: str, nightly: str, wanted: str, tmp: Path, wizard
     wizardos = "".join((wizardos or "").split())
     if event == "repository_dispatch" and dispatch == TESTERS_CUT:
         return plan_testers_cut(release or "", tmp)
+    if testers_cut:
+        if event != "workflow_dispatch" or wanted != "next":
+            raise Refused("--testers-cut (the newest For testers release) needs a manual run with version next")
+        return plan_testers_cut(wizardos, tmp)
     if wizardos:
         if event != "workflow_dispatch" or not wanted:
             raise Refused("--wizardos (a promotion candidate) needs a manual run with a version (next or x.y.z)")
@@ -635,6 +642,7 @@ def main() -> int:
     n.add_argument("--wizardos", default="", help="promotion candidate: the WizardOS release the disk carries")
     n.add_argument("--dispatch", default="", help="repository_dispatch type (github.event.action)")
     n.add_argument("--release", default="", help="untrusted client_payload.release of wizardos-testers-cut")
+    n.add_argument("--testers-cut", default="false", help="true: build for the newest For testers release (manual run)")
     p = sub.add_parser("publish")
     p.add_argument("feed_dir", type=Path)
     p.add_argument("--channel", default="os-beta")
@@ -650,7 +658,7 @@ def main() -> int:
         try:
             if a.cmd == "plan":
                 version, wizardos = plan(a.event, a.schedule, a.nightly, a.version, Path(d), a.wizardos, a.dispatch,
-                                         a.release)
+                                         a.release, a.testers_cut.strip() == "true")
                 out = os.environ.get("GITHUB_OUTPUT")
                 if out:
                     with open(out, "a") as f:

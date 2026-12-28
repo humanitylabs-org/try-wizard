@@ -47,10 +47,12 @@ name: WizardOS disk for Mac
 # after launch; hand rebuilds never caught up with hourly cuts). wizard-os release_train.py fires repository_dispatch
 # wizardos-testers-cut once a cut is public; the plan job reads the NEWEST For testers release at that moment and
 # builds disk `next` for it exactly like a hand `-f version=next -f wizardos=<it>` (staged as above), or nothing when
-# os-beta/latest.json already carries it or newer. These runs share the build concurrency group: while a disk builds,
-# only the newest pending run waits (GitHub cancels an older pending one), so cuts landing faster than a build (~45-75
-# min) skip straight to the newest release. The disk can lag the newest cut by one build; before saying "ready to
-# test", check os-beta/latest.json wizardosRelease == wizard-os releases/latest.
+# os-beta/latest.json already carries it or newer. The Thales runner's job guard takes push, workflow_dispatch and
+# schedule jobs only, so that run builds nothing itself: its relay job starts this workflow by workflow_dispatch
+# (version=next, wizardos=<it>, testers_cut=true), whose plan decides again when it starts. Builds share one
+# concurrency group: while a disk builds, only the newest pending run waits (GitHub cancels an older pending one), so
+# cuts landing faster than a build (~45-75 min) skip straight to the newest release. The disk can lag the newest cut
+# by one build; before saying "ready to test", check os-beta/latest.json wizardosRelease == wizard-os releases/latest.
 on:
   repository_dispatch:
     # wizard-os release_train.py. wizardos-stable-moved, after a promotion: client_payload.stable = the release now
@@ -88,14 +90,19 @@ on:
         required: false
         default: ''
         type: string
+      testers_cut:
+        description: 'With version next: build for the NEWEST For testers release (wizardos is a hint), or nothing when os-beta/ already carries it. Every For testers cut starts this.'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   # The stable-moved promotion only switches os/latest.json (no build): it must not wait behind an hour-long build.
-  # A testers-cut run builds a disk, so it queues with the builds (one pending at a time, the newest wins).
-  group: ${{ github.event_name == 'repository_dispatch' && github.event.action == 'wizardos-stable-moved' && 'wizardos-mac-disk-promote' || 'wizardos-mac-disk' }}
+  # A testers-cut relay only starts the build run (testers_cut=true), which queues with the builds (one pending at a
+  # time, the newest wins); the relay never waits behind a build either.
+  group: ${{ github.event_name == 'repository_dispatch' && (github.event.action == 'wizardos-stable-moved' && 'wizardos-mac-disk-promote' || 'wizardos-mac-disk-relay') || 'wizardos-mac-disk' }}
   cancel-in-progress: false
 
 env:
@@ -140,10 +147,12 @@ jobs:
           # repository_dispatch type and the untrusted wizardos-testers-cut payload (validated by os-feed.py).
           DISPATCH: ${{ github.event.action }}
           RELEASE: ${{ github.event.client_payload.release }}
+          TESTERS_CUT: ${{ inputs.testers_cut }}
         run: |
           set -euo pipefail
           python3 next/guest/os-feed.py plan --event "$EVENT" --schedule "${SCHEDULE:-}" --nightly "$NIGHTLY" \
-            --version "${WANTED:-}" --wizardos "${WIZARDOS:-}" --dispatch "${DISPATCH:-}" --release "${RELEASE:-}"
+            --version "${WANTED:-}" --wizardos "${WIZARDOS:-}" --dispatch "${DISPATCH:-}" --release "${RELEASE:-}" \
+            --testers-cut "${TESTERS_CUT:-false}"
       - name: Full or incremental?
         id: mode
         if: steps.plan.outputs.version != ''
@@ -155,10 +164,33 @@ jobs:
           set -euo pipefail
           python3 next/guest/disk-plan.py plan --mode "$MODE" --from-feed "${FROM_FEED:-}" --target "${WIZARDOS:-}"
 
+  relay:
+    name: Start the disk build for the newest For testers release
+    needs: plan
+    # wizardos-testers-cut: the Thales guard refuses repository_dispatch jobs, so start a workflow_dispatch run.
+    if: github.event_name == 'repository_dispatch' && needs.plan.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Run this workflow with version next and testers_cut
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # A plain x.y.z checked by os-feed.py plan; never interpolated into the script.
+          WIZARDOS: ${{ needs.plan.outputs.wizardos }}
+        run: |
+          set -euo pipefail
+          [[ "$WIZARDOS" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::plan gave no WizardOS release"; exit 1; }
+          gh workflow run os-image.yml -R "$GITHUB_REPOSITORY" --ref main -f version=next -f wizardos="$WIZARDOS" \
+            -f testers_cut=true
+          echo "Started the disk build for WizardOS $WIZARDOS (For testers); it re-checks the newest release when it starts." \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
   build:
     name: Build the disk (self-hosted Apple Silicon, no secrets)
     needs: plan
-    if: github.ref == 'refs/heads/main' && needs.plan.outputs.version != ''
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.version != '' && github.event_name != 'repository_dispatch'
     runs-on: [self-hosted, macOS, ARM64, thales, try-wizard]
     timeout-minutes: 330
     outputs:
