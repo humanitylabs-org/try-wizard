@@ -42,10 +42,21 @@ name: WizardOS disk for Mac
 # workflow then runs only the train (own concurrency group, so a running disk build never delays it), waits for the
 # public stable pointer and switches os/latest.json to the staged disk within minutes. Scheduled runs build no disk
 # while a candidate waits (os-feed.py plan). The Mac's first-setup update stays as a safety net only.
+#
+# Every For testers cut rebuilds the disk (Miguel, 29 Dec 2026: a fresh install must never need a WizardOS update right
+# after launch; hand rebuilds never caught up with hourly cuts). wizard-os release_train.py fires repository_dispatch
+# wizardos-testers-cut once a cut is public; the plan job reads the NEWEST For testers release at that moment and
+# builds disk `next` for it exactly like a hand `-f version=next -f wizardos=<it>` (staged as above), or nothing when
+# os-beta/latest.json already carries it or newer. These runs share the build concurrency group: while a disk builds,
+# only the newest pending run waits (GitHub cancels an older pending one), so cuts landing faster than a build (~45-75
+# min) skip straight to the newest release. The disk can lag the newest cut by one build; before saying "ready to
+# test", check os-beta/latest.json wizardosRelease == wizard-os releases/latest.
 on:
   repository_dispatch:
-    # wizard-os release_train.py after a promotion: client_payload.stable = the release now For everyone.
-    types: [wizardos-stable-moved]
+    # wizard-os release_train.py. wizardos-stable-moved, after a promotion: client_payload.stable = the release now
+    # For everyone. wizardos-testers-cut, after every For testers cut: client_payload.release = the cut (untrusted:
+    # os-feed.py plan uses it only as a plain x.y.z that is already public).
+    types: [wizardos-stable-moved, wizardos-testers-cut]
   schedule:
     # The release train; builds a disk too when WizardOS stable is newer than the disks.
     - cron: '17 */6 * * *'
@@ -83,7 +94,8 @@ permissions:
 
 concurrency:
   # The stable-moved promotion only switches os/latest.json (no build): it must not wait behind an hour-long build.
-  group: ${{ github.event_name == 'repository_dispatch' && 'wizardos-mac-disk-promote' || 'wizardos-mac-disk' }}
+  # A testers-cut run builds a disk, so it queues with the builds (one pending at a time, the newest wins).
+  group: ${{ github.event_name == 'repository_dispatch' && github.event.action == 'wizardos-stable-moved' && 'wizardos-mac-disk-promote' || 'wizardos-mac-disk' }}
   cancel-in-progress: false
 
 env:
@@ -125,10 +137,13 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
           WANTED: ${{ inputs.version }}
           WIZARDOS: ${{ inputs.wizardos }}
+          # repository_dispatch type and the untrusted wizardos-testers-cut payload (validated by os-feed.py).
+          DISPATCH: ${{ github.event.action }}
+          RELEASE: ${{ github.event.client_payload.release }}
         run: |
           set -euo pipefail
           python3 next/guest/os-feed.py plan --event "$EVENT" --schedule "${SCHEDULE:-}" --nightly "$NIGHTLY" \
-            --version "${WANTED:-}" --wizardos "${WIZARDOS:-}"
+            --version "${WANTED:-}" --wizardos "${WIZARDOS:-}" --dispatch "${DISPATCH:-}" --release "${RELEASE:-}"
       - name: Full or incremental?
         id: mode
         if: steps.plan.outputs.version != ''
