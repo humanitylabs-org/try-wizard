@@ -63,6 +63,8 @@ let package = Package(
         .testTarget(name: "WizardSignInWindowTests", dependencies: ["WizardSignInWindow"], path: "Tests/SignInWindow"),
         .target(name: "WizardVMResources", path: "Shared", exclude: ["Shared.swift"], sources: ["VMResources.swift"]),
         .testTarget(name: "WizardVMResourcesTests", dependencies: ["WizardVMResources"], path: "Tests/VMResources"),
+        .target(name: "WizardInstallReady", path: "Shared", exclude: ["Shared.swift"], sources: ["InstallReady.swift"]),
+        .testTarget(name: "WizardInstallReadyTests", dependencies: ["WizardInstallReady"], path: "Tests/InstallReady"),
         .target(name: "WizardAlwaysOn", path: "Shared", exclude: ["Shared.swift"], sources: ["AlwaysOn.swift"]),
         .testTarget(name: "WizardAlwaysOnTests", dependencies: ["WizardAlwaysOn"], path: "Tests/AlwaysOn"),
         .target(name: "WizardOSUpdateVerdict", path: "Shared", exclude: ["Shared.swift"], sources: ["OSUpdateVerdict.swift"]),

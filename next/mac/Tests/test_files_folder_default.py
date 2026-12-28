@@ -62,17 +62,32 @@ class FilesFolderDefaultTests(unittest.TestCase):
         self.assertIn('func showFolderBlocked()', main)
 
     def test_welcome_screen(self):
-        """Jan's design: one primary Install button (Return), what happens next under it, Connect as a quiet footer."""
+        """Robert's onboarding (James-approved, 27 Dec 2026): what a Wizard is with an inline How it works link, one
+        lavender "Set up on this Mac" button (Return), Connect as an underlined link; the sizes moved to screen 02."""
         main = (MAC / 'App/main.swift').read_text()
+        copy = (MAC / 'Shared/InstallReady.swift').read_text()
         chooser = main[main.index('    func showChooser(sizeNote: String? = nil) {'):]
         chooser = chooser[:chooser.index('\n    }\n')]
-        self.assertIn('static let welcomeTitle = "Welcome to WizardOS"', main)
-        self.assertIn('"Your own AI assistant that lives on your Mac."', chooser)
-        self.assertIn('actions: [("Install on this Mac", #selector(chooseThisMac))]', chooser)
-        self.assertIn('note: "Next: WizardOS downloads and sets itself up.', chooser)
-        self.assertIn('installer.fetchSizeNote', chooser)
-        self.assertIn('footer: ("Already have a Wizard installed elsewhere?", ("Connect to it", #selector(chooseRemote)))', chooser)
-        for gone in ('Where should Wizard live?', 'On another computer…'):
+        self.assertIn('public static let welcomeTitle = "Welcome to WizardOS"', copy)
+        self.assertIn('static let welcomeTitle = WizardInstallReady.welcomeTitle', main)
+        self.assertIn('"Your Wizard is an AI assistant that lives in a private space on your Mac."', copy)
+        self.assertIn('"It only sees what you share."', copy)
+        self.assertIn('public static let howItWorks = "How it works"', copy)
+        self.assertIn('public static let setUpButton = "Set up on this Mac"', copy)
+        self.assertIn('public static let connectLink = "Connect to an existing Wizard"', copy)
+        self.assertIn('actions: [(WizardInstallReady.setUpButton, #selector(setUpOnThisMac))]', chooser)
+        self.assertIn('footer: ("", (WizardInstallReady.connectLink, #selector(chooseRemote)))', chooser)
+        self.assertIn('look: .onboarding', chooser)
+        self.assertNotIn('note:', chooser)
+        # Screen 02: the drive, the free space needed and the installed size, from the feed; then Install.
+        ready = main[main.index('    func showInstallReady(feed: OSInstaller.Feed? = nil) {'):]
+        ready = ready[:ready.index('\n    }\n')]
+        self.assertIn('public static let title = "Ready to install WizardOS"', copy)
+        self.assertIn('actions: [(WizardInstallReady.installButton, #selector(chooseThisMac))]', ready)
+        self.assertIn('installer.fetchFeed', ready)
+        self.assertIn('let need = WizardInstallReady.freeSpaceNeeded(install: install)', main)
+        for gone in ('Where should Wizard live?', 'On another computer…', 'Your own AI assistant that lives on your Mac.',
+                     'Already have a Wizard installed elsewhere?'):
             self.assertNotIn(gone, main)
         # The first action is the default (Return) button.
         self.assertIn('if i == 0 { b.keyEquivalent = "\\r" }', main)

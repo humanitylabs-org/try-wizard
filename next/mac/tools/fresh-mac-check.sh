@@ -564,4 +564,10 @@ else
   case "$PANES_OK" in yes) result panes PASS "$PDETAIL";; fault) result panes TEST-FAULT "$PDETAIL";; *) result panes FAIL "$PDETAIL";; esac
 fi
 snap 8-end
+# Robert's onboarding screens 01 and 02 (27 Dec 2026) as the window draws them, at his 1120x780. Evidence only, no
+# verdict; an older app without the install-ready-preview hook just snaps the welcome twice.
+qa "window-size 1120x780"; sleep 1
+qa chooser-preview; sleep 2; snap 10-onboarding-welcome
+qa install-ready-preview; sleep 6; snap 11-onboarding-install-ready
+qa reload; sleep 2
 finish

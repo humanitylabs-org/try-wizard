@@ -33,13 +33,14 @@ try:
  # Jan, 21 Dec 2026: the first screen is the welcome (one Install button, what happens next, Connect as a footer);
  # a first install uses ~/Wizard with no folder screen, which stays reachable from the Wizard menu (files-folder-preview).
  for size in ['900x660','380x538']:
-  qa('window-size '+size);qa('chooser-preview Uses about 6.4 GB, 1.1 GB to download.');time.sleep(.6);s=state()
+  qa('window-size '+size);qa('chooser-preview');time.sleep(.6);s=state()
+  # Robert's onboarding (27 Dec 2026): the sizes moved to "Ready to install WizardOS" (install-ready-preview).
   assert s['title']=='Welcome to WizardOS' and not s['overlayHidden'],s
-  assert s['subtitle']=='Your own AI assistant that lives on your Mac.',s
-  assert [b['title'] for b in s['overlayButtons']]==['Install on this Mac'],s
-  assert s['defaultButton']=='Install on this Mac',s
-  assert s['overlayNote'].startswith('Next: WizardOS downloads and sets itself up.') and 'Uses about 6.4 GB' in s['overlayNote'],s
-  assert s['overlayFooter']==['Already have a Wizard installed elsewhere?','Connect to it'],s
+  assert s['subtitle']=='Your Wizard is an AI assistant that lives in a private space on your Mac.',s
+  assert [b['title'] for b in s['overlayButtons']]==['Set up on this Mac'],s
+  assert s['defaultButton']=='Set up on this Mac',s
+  assert s['overlayNote']=='',s
+  assert s['overlayFooter']==['Connect to an existing Wizard'],s
   assert s['selectedFilesFolder']=='',s
   name=f'welcome-{size}.png';qa('snapshot '+str(E/name));time.sleep(.5)
   records.append({'size':size,'welcome':True,'state':s,'screenshot':name})

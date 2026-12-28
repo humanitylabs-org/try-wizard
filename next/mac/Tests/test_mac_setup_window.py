@@ -31,7 +31,7 @@ class MacSetupWindow(unittest.TestCase):
 
 
     def test_mac_window_screens_are_short(self) -> None:
-        for text in ("Your own AI assistant that lives on your Mac.",
+        for text in ("WizardInstallReady.welcomeLine1",
                      "Downloading \\(WizardOSName.text). This happens once.",
                      "Starting \\(WizardOSName.text). If macOS asks about a folder, click Allow."):
             self.assertIn(text, MAC)

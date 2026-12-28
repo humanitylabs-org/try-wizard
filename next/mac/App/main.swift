@@ -114,12 +114,17 @@ final class OSInstaller: NSObject {
 
     /// Read the feed only to say how much space WizardOS needs (shown before anything downloads).
     func fetchSizeNote(_ done: @escaping (String?) -> Void) {
+        fetchFeed { done($0.map(Self.sizeNote)) }
+    }
+    func fetchFeed(_ done: @escaping (Feed?) -> Void) {
         var req = URLRequest(url: Store.osFeedURL); req.timeoutInterval = 6
         URLSession.shared.dataTask(with: req) { data, resp, _ in
             let f = data.flatMap { (resp as? HTTPURLResponse)?.statusCode == 200 ? try? JSONDecoder().decode(Feed.self, from: $0) : nil }
-            DispatchQueue.main.async { done(f.map(Self.sizeNote)) }
+            DispatchQueue.main.async { done(f) }
         }.resume()
     }
+    /// What the download itself weighs (the archive, or the sum of its parts); it stays on this Mac until unpacked.
+    static func archiveBytes(_ feed: Feed) -> Int64 { feed.bytes ?? (feed.parts ?? []).reduce(Int64(0)) { $0 + ($1.bytes ?? 0) } }
     /// Set while an install runs; cleared just before onDone fires.
     private(set) var busy = false
 
@@ -130,7 +135,8 @@ final class OSInstaller: NSObject {
     /// macOS extraction can allocate more than the Linux factory disk's used blocks.
     /// Full-stack QA needs at least 16 GiB available for staging and recovery.
     static func checkFreeSpace(install: Int64) throws {
-        let need = max(install + (1 << 30), 16 << 30)
+        // The same rule "Ready to install WizardOS" quotes before anything downloads (Shared/InstallReady.swift).
+        let need = WizardInstallReady.freeSpaceNeeded(install: install)
         // Check the volume receiving staging, including an explicitly relocated support directory.
         let destination = WizardShared.supportDir.resolvingSymlinksInPath()
         let probe = FileManager.default.fileExists(atPath: destination.path) ? destination : destination.deletingLastPathComponent()
@@ -356,8 +362,7 @@ final class OSInstaller: NSObject {
                 }
                 self.feedVersion = feed.version
                 self.onFeed?((try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:])
-                let partSum = (feed.parts ?? []).reduce(Int64(0)) { $0 + ($1.bytes ?? 0) }
-                let archiveBytes = feed.bytes ?? partSum
+                let archiveBytes = Self.archiveBytes(feed)
                 let version = feed.version.filter { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }
                 let folder = Self.downloads.appendingPathComponent(version.isEmpty ? "latest" : version, isDirectory: true)
                 do {
@@ -1213,6 +1218,12 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     let note = NSTextField(wrappingLabelWithString: "")
     var footer: NSStackView?
     var footerButton: NSButton?
+    /// Robert's onboarding screens 01 and 02 (27 Dec 2026): their gradient, the line ending in a link, the mark.
+    enum OverlayLook { case standard, onboarding }
+    let backdrop = WizardOnboardingBackdrop()
+    var linkRow: NSStackView?
+    private var stackCenterY: NSLayoutConstraint?
+    private var stackPreferredWidth: NSLayoutConstraint?
     var loadedAt: Date?
     let installer = OSInstaller()
     private let voiceBar = NSView()
@@ -1425,10 +1436,15 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         let document = NSView()
         document.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = document
+        backdrop.frame = overlay.bounds
+        backdrop.autoresizingMask = [.width, .height]
+        backdrop.isHidden = true
+        overlay.addSubview(backdrop)
         overlay.addSubview(scroll)
         document.addSubview(stack)
         let preferredWidth = stack.widthAnchor.constraint(equalToConstant: 460)
         preferredWidth.priority = .defaultLow
+        stackPreferredWidth = preferredWidth
         NSLayoutConstraint.activate([
             scroll.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: overlay.trailingAnchor),
@@ -1437,7 +1453,6 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
             document.heightAnchor.constraint(greaterThanOrEqualTo: scroll.contentView.heightAnchor),
             stack.centerXAnchor.constraint(equalTo: document.centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: document.centerYAnchor),
             stack.topAnchor.constraint(greaterThanOrEqualTo: document.topAnchor, constant: 24),
             stack.bottomAnchor.constraint(lessThanOrEqualTo: document.bottomAnchor, constant: -24),
             stack.widthAnchor.constraint(lessThanOrEqualTo: document.widthAnchor, constant: -48),
@@ -1445,21 +1460,67 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             title.widthAnchor.constraint(equalTo: stack.widthAnchor),
             subtitle.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
+        let centerY = stack.centerYAnchor.constraint(equalTo: document.centerYAnchor)
+        centerY.isActive = true
+        stackCenterY = centerY
     }
 
     func showOverlay(_ t: String, _ s: String, progress p: Double? = nil, spinning: Bool = true, actions: [(String, Selector)] = [],
-                     note noteText: String? = nil, footer footerSpec: (text: String, action: (String, Selector))? = nil) {
+                     note noteText: String? = nil, footer footerSpec: (text: String, action: (String, Selector))? = nil,
+                     look: OverlayLook = .standard, line: (text: String, link: (String, Selector))? = nil) {
         overlay.isHidden = false
+        let onboarding = look == .onboarding
+        backdrop.isHidden = !onboarding
+        backdrop.needsDisplay = true
+        // Robert's mockups sit 11 pt above the window's middle; the other screens stay centred.
+        stackCenterY?.constant = onboarding ? -11 : 0
+        // Wide enough for Robert's first line on one line (it is 548 pt in SF Pro 17).
+        stackPreferredWidth?.constant = onboarding ? 600 : 460
+        title.font = onboarding ? WizardOnboardingStyle.titleFont : .systemFont(ofSize: 24, weight: .semibold)
+        title.textColor = onboarding ? WizardOnboardingStyle.title : .white
         title.stringValue = t
-        subtitle.stringValue = s
+        if onboarding {
+            subtitle.font = WizardOnboardingStyle.bodyFont
+            subtitle.textColor = WizardOnboardingStyle.body
+            subtitle.attributedStringValue = WizardOnboardingStyle.body(s)
+        } else {
+            subtitle.font = .systemFont(ofSize: 14)
+            subtitle.textColor = NSColor(white: 0.72, alpha: 1)
+            subtitle.stringValue = s
+        }
+        stack.setCustomSpacing(onboarding ? 1 : 6, after: title)
+        stack.setCustomSpacing(onboarding ? 27.5 : NSStackView.useDefaultSpacing, after: subtitle)
+        linkRow?.removeFromSuperview(); linkRow = nil
+        if let line {
+            // A line of text that ends in an underlined link (Robert: "It only sees what you share. How it works").
+            let label = NSTextField(labelWithAttributedString: WizardOnboardingStyle.body(line.text))
+            let link = WizardLinkButton(line.link.0, font: WizardOnboardingStyle.bodyFont, underlineOffset: 4.2,
+                                        target: self, action: line.link.1)
+            let row = NSStackView(views: [label, link])
+            row.orientation = .horizontal
+            row.alignment = .firstBaseline
+            row.spacing = NSAttributedString(string: " ", attributes: [.font: WizardOnboardingStyle.bodyFont]).size().width
+            if let i = stack.arrangedSubviews.firstIndex(of: subtitle) { stack.insertArrangedSubview(row, at: i + 1) }
+            stack.setCustomSpacing(0, after: subtitle)
+            stack.setCustomSpacing(27.5, after: row)
+            linkRow = row
+        }
         progress.isHidden = !spinning
         if let p { progress.isIndeterminate = false; progress.doubleValue = p * 100 }
         else { progress.isIndeterminate = true; progress.startAnimation(nil) }
         buttons.forEach { $0.removeFromSuperview() }
         buttons = actions.enumerated().map { i, a in
-            let b = NSButton(title: a.0, target: self, action: a.1)
-            b.bezelStyle = .rounded
-            b.controlSize = .large
+            let b: NSButton
+            if onboarding {
+                // Robert's primary button: 300×32 pt, lavender with dark ink.
+                b = WizardPillButton(frame: .zero)
+                b.title = a.0; b.target = self; b.action = a.1
+                b.heightAnchor.constraint(equalToConstant: 32).isActive = true
+            } else {
+                b = NSButton(title: a.0, target: self, action: a.1)
+                b.bezelStyle = .rounded
+                b.controlSize = .large
+            }
             if i == 0 { b.keyEquivalent = "\r" }
             b.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
             stack.addArrangedSubview(b)
@@ -1479,7 +1540,18 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             if let last = buttons.last { stack.setCustomSpacing(8, after: last) }
             note.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
-        if let footerSpec {
+        if let footerSpec, onboarding {
+            // Robert: one underlined lavender link under the button, no label and no bezel.
+            let b = WizardLinkButton(footerSpec.action.0, font: WizardOnboardingStyle.linkFont, underlineOffset: 5.4,
+                                     target: self, action: footerSpec.action.1)
+            let f = NSStackView(views: footerSpec.text.isEmpty ? [b] : [NSTextField(wrappingLabelWithString: footerSpec.text), b])
+            f.orientation = .vertical
+            f.alignment = .centerX
+            f.spacing = 6
+            stack.addArrangedSubview(f)
+            if let prev = stack.arrangedSubviews.dropLast().last { stack.setCustomSpacing(17.5, after: prev) }
+            footer = f; footerButton = b
+        } else if let footerSpec {
             let label = NSTextField(wrappingLabelWithString: footerSpec.text)
             label.font = .systemFont(ofSize: 12)
             label.textColor = NSColor(white: 0.55, alpha: 1)
@@ -1733,28 +1805,81 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         }
     }
 
-    /// The first screen (Jan's design, 21 Dec 2026): one clear Install button with what happens next under it, and
-    /// connecting to an existing Wizard as a quiet footer. The files folder is ~/Wizard unless changed later from the
-    /// Wizard menu (Change Wizard Files Folder…), so there is no second screen.
-    static let welcomeTitle = "Welcome to WizardOS"
+    /// The first screen (Robert's onboarding, James-approved 27 Dec 2026; was Jan's of 21 Dec): what a Wizard is, with
+    /// an inline "How it works" link, one lavender "Set up on this Mac" button, and connecting to an existing Wizard as
+    /// an underlined link. The disk space and install details moved to the next screen, "Ready to install WizardOS".
+    /// The files folder is ~/Wizard unless changed later from the Wizard menu (Change Wizard Files Folder…).
+    static let welcomeTitle = WizardInstallReady.welcomeTitle
+    /// `sizeNote` is kept for the chooser-preview QA hook; the sizes are on screen 02 now.
     func showChooser(sizeNote: String? = nil) {
         clearLocalVoice()
-        let folder = (WizardShared.defaultFilesFolder.path as NSString).abbreviatingWithTildeInPath
         showOverlay(Self.welcomeTitle,
-                    "Your own AI assistant that lives on your Mac.",
+                    WizardInstallReady.welcomeLine1,
                     spinning: false,
-                    actions: [("Install on this Mac", #selector(chooseThisMac))],
-                    note: "Next: WizardOS downloads and sets itself up. Your files go in \(folder)."
-                        + (sizeNote.map { $0.isEmpty ? "" : "\n" + $0 } ?? ""),
-                    footer: ("Already have a Wizard installed elsewhere?", ("Connect to it", #selector(chooseRemote))))
-        // Say how much space WizardOS will take before anything downloads (only before this Mac's first install).
-        if sizeNote == nil && !WizardShared.osInstalled {
-            installer.fetchSizeNote { [weak self] note in
-                guard let self, let note, self.title.stringValue == Self.welcomeTitle, !self.overlay.isHidden else { return }
-                self.showChooser(sizeNote: note)
+                    actions: [(WizardInstallReady.setUpButton, #selector(setUpOnThisMac))],
+                    footer: ("", (WizardInstallReady.connectLink, #selector(chooseRemote))),
+                    look: .onboarding,
+                    line: (WizardInstallReady.welcomeLine2, (WizardInstallReady.howItWorks, #selector(openHowItWorks))))
+    }
+
+    @objc func openHowItWorks() {
+        if let url = URL(string: WizardInstallReady.howItWorksURL) { NSWorkspace.shared.open(url) }
+    }
+
+    /// "Set up on this Mac": the install screen when WizardOS isn't on this Mac yet, else straight on as before.
+    @objc func setUpOnThisMac() {
+        if WizardShared.osInstalled { chooseThisMac() } else { showInstallReady() }
+    }
+
+    /// Screen 02 (Robert): the drive WizardOS installs to, the free space it needs and what it uses once installed,
+    /// from the download feed (the numbers the installer checks), then Install, or Change location.
+    func showInstallReady(feed: OSInstaller.Feed? = nil) {
+        clearLocalVoice()
+        let drive = WizardInstallReady.driveName(of: WizardShared.supportDir) ?? "this Mac"
+        showOverlay(WizardInstallReady.title,
+                    WizardInstallReady.text(drive: drive, installBytes: feed?.totalInstallBytes,
+                                            downloadBytes: feed.map(OSInstaller.archiveBytes)),
+                    spinning: false,
+                    actions: [(WizardInstallReady.installButton, #selector(chooseThisMac))],
+                    footer: ("", (WizardInstallReady.changeLocation, #selector(changeInstallLocation))),
+                    look: .onboarding)
+        if feed == nil {
+            installer.fetchFeed { [weak self] f in
+                guard let self, let f, self.title.stringValue == WizardInstallReady.title, !self.overlay.isHidden else { return }
+                self.showInstallReady(feed: f)
             }
         }
     }
+
+    /// Change location: WizardOS (its disk and downloads) goes in a "Wizard MVP" folder where the owner picks, e.g. on
+    /// another drive. It is the app's DataHome, which the Host is started with (--wizard-data-home); only before the
+    /// first install, so nothing already installed moves.
+    @objc func changeInstallLocation() {
+        guard !WizardShared.osInstalled else { chooseThisMac(); return }
+        let panel = NSOpenPanel()
+        panel.message = "Choose where to install WizardOS"
+        panel.prompt = "Choose"
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+        panel.directoryURL = WizardShared.supportDir.deletingLastPathComponent()
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let standard = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(WizardInstallReady.folderName, isDirectory: true)
+        let home = url.lastPathComponent == WizardInstallReady.folderName ? url : url.appendingPathComponent(WizardInstallReady.folderName, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        } catch {
+            showOverlay("Couldn't use that location", error.localizedDescription, spinning: false,
+                        actions: [(WizardInstallReady.changeLocation, #selector(changeInstallLocation)), ("Back", #selector(backToInstallReady))])
+            return
+        }
+        if home.standardizedFileURL.path == standard.standardizedFileURL.path {
+            UserDefaults.standard.removeObject(forKey: "DataHome")
+        } else {
+            UserDefaults.standard.set(home.path, forKey: "DataHome")
+        }
+        showInstallReady()
+    }
+    @objc func backToInstallReady() { showInstallReady() }
 
     @objc func chooseThisMac() {
         var list = Store.backends.filter { $0.kind != .thisMac }
@@ -3362,6 +3487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "files-folder": controller.setFilesFolder(arg.isEmpty ? WizardShared.defaultFilesFolder : URL(fileURLWithPath: arg))
         case "files-folder-preview": controller.askFilesFolder(sizeNote: arg.isEmpty ? "" : arg)
         case "chooser-preview": controller.showChooser(sizeNote: arg)
+        case "install-ready-preview": controller.showInstallReady()
         case "click-footer-button": controller.footerButton?.performClick(nil)
         case "click-overlay-button":
             if let i = Int(arg), controller.buttons.indices.contains(i) { controller.buttons[i].performClick(nil) }
