@@ -88,6 +88,7 @@ class BrandTests(unittest.TestCase):
             ('Shared/BundleName.swift', '"Wizard MVP.app"'): 1,  # recognises the old .app name to rename it
             ('Shared/ResetPlan.swift', '"Wizard MVP.app"'): 1,   # Uninstall WizardOS removes the old .app too
             ('Shared/InstallLocation.swift', '"Wizard MVP.app"'): 1,  # a drag to /Applications retires the old .app
+            ('Shared/InstallReady.swift', '"Wizard MVP"'): 1,   # Change location: the same legacy data folder name
         }
         seen = {}
         bad = []
