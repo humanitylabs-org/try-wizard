@@ -443,6 +443,82 @@ class OSFeed(unittest.TestCase):
         r, v, w = self.plan_w('')
         self.assertEqual((r.returncode, w), (0, ''), r.stderr)
 
+    # Every For testers cut rebuilds the disk (Miguel, 29 Dec 2026): repository_dispatch wizardos-testers-cut.
+    def plan_cut(self, release, **env):
+        out = self.dir / 'output'
+        out.unlink(missing_ok=True)
+        r = self.run_feed('plan', '--event', 'repository_dispatch', '--schedule', '', '--nightly', self.NIGHTLY,
+                          '--version', '', '--wizardos', '', '--dispatch', 'wizardos-testers-cut', '--release', release,
+                          **env)
+        lines = out.read_text().splitlines() if out.exists() else []
+        get = lambda k: next((l.split('=', 1)[1] for l in lines if l.startswith(k + '=')), None)  # noqa: E731
+        return r, get('version'), get('wizardos')
+
+    def test_a_testers_cut_builds_the_next_disk_for_the_newest_testers_release(self):
+        self.put('wizardos-stable', b'0.3.700\n')
+        self.put('os-beta/latest.json', json.dumps({'version': '0.6.4', 'wizardosRelease': '0.3.702'}).encode())
+        for v in ('0.3.703', '0.3.705'):
+            self.put(f'{v}.json', b'{}')
+        # The mirror's releases/latest is newer than the payload (two cuts landed): the newest one is built.
+        self.put('latest', b'0.3.705\n')
+        r, v, w = self.plan_cut('0.3.703')
+        self.assertEqual((r.returncode, v, w), (0, '0.6.5', '0.3.705'), r.stderr + r.stdout)
+        self.assertIn('newest For testers release 0.3.705', r.stdout)
+        # The pointer is still cached on the older release: the dispatched one counts once its release file is public.
+        self.put('latest', b'0.3.702\n')
+        r, v, w = self.plan_cut('0.3.705')
+        self.assertEqual((r.returncode, v, w), (0, '0.6.5', '0.3.705'), r.stderr + r.stdout)
+        self.assertIn('latest pointer still reads 0.3.702', r.stdout)
+        # ...but never a dispatched release that is not public.
+        r, v, w = self.plan_cut('0.3.709')
+        self.assertEqual((r.returncode, v, w), (0, '', ''), r.stderr + r.stdout)
+        self.assertIn('not in the public release mirror', r.stdout)
+        self.assertIn('already carries WizardOS 0.3.702', r.stdout)
+
+    def test_a_testers_cut_builds_nothing_when_os_beta_already_carries_it_or_newer(self):
+        self.put('wizardos-stable', b'0.3.700\n')
+        self.put('0.3.705.json', b'{}')
+        self.put('latest', b'0.3.705\n')
+        for have in ('0.3.705', '0.3.706'):
+            self.put('os-beta/latest.json', json.dumps({'version': '0.6.4', 'wizardosRelease': have}).encode())
+            r, v, w = self.plan_cut('0.3.705')
+            self.assertEqual((r.returncode, v, w), (0, '', ''), r.stderr + r.stdout)
+            self.assertIn(f'already carries WizardOS {have}', r.stdout)
+
+    def test_a_testers_cut_payload_is_untrusted(self):
+        self.put('wizardos-stable', b'0.3.700\n')
+        self.put('os-beta/latest.json', json.dumps({'version': '0.6.4', 'wizardosRelease': '0.3.701'}).encode())
+        self.put('0.3.702.json', b'{}')
+        self.put('latest', b'0.3.702\n')
+        for bad in ('$(id)', '0.3.999; rm -rf /', '0.3.999\n::warning::x', '{"a": 1}', '../../0.3.1', '０.３.９'):
+            r, v, w = self.plan_cut(bad)
+            self.assertEqual((r.returncode, v, w), (0, '0.6.5', '0.3.702'), (bad, r.stderr + r.stdout))
+            self.assertIn('Ignoring the dispatched release', r.stdout)
+            self.assertNotIn(bad, r.stdout + r.stderr)
+        # No payload at all: the mirror decides.
+        r, v, w = self.plan_cut('')
+        self.assertEqual((r.returncode, v, w), (0, '0.6.5', '0.3.702'), r.stderr + r.stdout)
+        # Neither the pointer nor a usable payload reads: nothing is built, nothing fails.
+        self.put('latest', b'<html>')
+        r, v, w = self.plan_cut('nope')
+        self.assertEqual((r.returncode, v, w), (0, '', ''), r.stderr + r.stdout)
+        self.assertIn('newest For testers release is unreadable', r.stdout)
+
+    def test_other_dispatches_and_events_keep_their_plan(self):
+        self.put('wizardos-stable', b'0.3.700\n')
+        self.put('0.3.705.json', b'{}')
+        self.put('latest', b'0.3.705\n')
+        # wizardos-stable-moved only runs the train, payload or not.
+        out = self.dir / 'output'
+        r = self.run_feed('plan', '--event', 'repository_dispatch', '--nightly', self.NIGHTLY,
+                          '--dispatch', 'wizardos-stable-moved', '--release', '0.3.705')
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn('version=\n', out.read_text())
+        self.assertIn('only the release train', r.stdout)
+        # A manual run without a version still builds nothing.
+        r, v = self.plan('workflow_dispatch', '')
+        self.assertEqual((r.returncode, v), (0, ''), r.stderr)
+
     def test_scheduled_runs_build_no_disk_while_a_candidate_waits(self):
         self.put('os-beta/latest.json', json.dumps({'version': '0.4.0', 'wizardosRelease': '0.3.690'}).encode())
         self.put('wizardos-stable', b'0.3.700\n')
@@ -516,9 +592,10 @@ class Workflow(unittest.TestCase):
 
     def test_a_promotion_switches_os_within_minutes_of_stable_moving(self):
         text = WORKFLOW.read_text()
-        self.assertIn('types: [wizardos-stable-moved]', text)
+        self.assertIn('types: [wizardos-stable-moved, wizardos-testers-cut]', text)
         # Its own concurrency group: never queued behind an hour-long disk build.
-        self.assertIn("github.event_name == 'repository_dispatch' && 'wizardos-mac-disk-promote'", text)
+        self.assertIn("github.event_name == 'repository_dispatch' && github.event.action == 'wizardos-stable-moved' "
+                      "&& 'wizardos-mac-disk-promote' || 'wizardos-mac-disk'", text)
         self.assertIn('EXPECT_STABLE: ${{ github.event.client_payload.stable }}', text)
         self.assertIn('--expect-stable "$EXPECT_STABLE"', text)
         # The candidate input reaches the plan, the build (os.sh WIZARD_RELEASE), the release check and the publish.
@@ -529,6 +606,22 @@ class Workflow(unittest.TestCase):
         self.assertIn('${CANDIDATE:+--candidate}', text)
         build = (GUEST / 'build-image.sh').read_text()
         self.assertIn("printf 'export WIZARD_RELEASE=%s\\n' \"$WIZARD_RELEASE\" >> \"$WORK/g/provision.env\"", build)
+
+
+    def test_every_testers_cut_queues_a_disk_build_with_an_untrusted_payload(self):
+        text = WORKFLOW.read_text()
+        # Builds share one group and never cancel a running build: only the newest pending run waits.
+        conc = text.split('\nconcurrency:\n', 1)[1].split('\n\n', 1)[0]
+        self.assertIn("|| 'wizardos-mac-disk'", conc)
+        self.assertIn('cancel-in-progress: false', conc)
+        plan = text.split('\n  plan:\n', 1)[1].split('\n  build:\n', 1)[0]
+        self.assertIn('DISPATCH: ${{ github.event.action }}', plan)
+        self.assertIn('RELEASE: ${{ github.event.client_payload.release }}', plan)
+        self.assertIn('--dispatch "${DISPATCH:-}" --release "${RELEASE:-}"', plan)
+        # The payload reaches the shell only as an environment variable, never interpolated into a script.
+        for block in text.split('run: |')[1:]:
+            script = block.split('\n      - ', 1)[0].split('\n  ', 1)[0]
+            self.assertNotIn('client_payload', script)
 
 
 class BootTest(unittest.TestCase):

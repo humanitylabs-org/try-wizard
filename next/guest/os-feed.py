@@ -19,7 +19,7 @@
       For everyone and never needs a WizardOS update at first setup (Miguel, 11 Dec 2026).
 
   os-feed.py plan --event <github event> [--schedule <cron>] --nightly <cron> [--version <x.y.z|next>]
-                  [--wizardos <x.y.z>]
+                  [--wizardos <x.y.z>] [--dispatch <repository_dispatch type> --release <client_payload.release>]
       Which disk this run builds (try-wizard#338), written as version=<x.y.z or empty> to GITHUB_OUTPUT. The nightly
       schedule and a manual `next` take the next free version: one above os/ and os-beta/latest.json, skipping any
       version already published on os/, os-beta/ or os-dryrun/. A typed version must be 0.6.0+ and unpublished.
@@ -30,6 +30,13 @@
       public mirror and not older than stable); written as wizardos=<x.y.z> to GITHUB_OUTPUT. While a fresh candidate
       above stable is staged (os/candidate.json, under CANDIDATE_HOURS old), scheduled runs build no disk: a nightly
       disk from the older stable would take os/ past the candidate's disk version and strand it.
+      --dispatch wizardos-testers-cut (wizard-os release_train after every For testers cut; Miguel, 29 Dec 2026: a
+      fresh install must never need a WizardOS update right after launch): builds disk `next` for the NEWEST For
+      testers release, read at plan time (the public mirror's releases/latest, WIZARDOS_LATEST_URL, or the dispatched
+      --release when the cached pointer still names an older one and that release is already public), exactly like a
+      manual `-f version=next -f wizardos=<it>` (wizardos=<it> in GITHUB_OUTPUT, staged as a promotion candidate). It
+      builds nothing when os-beta/latest.json already carries that release or a newer one. --release is untrusted
+      (a dispatch payload): only a plain x.y.z is used, anything else is ignored and never echoed.
 
   os-feed.py promote --public-build <build of the live mac/appcast.xml> [--expect-stable <x.y.z>]
       The release train for the disk, like mac/: takes os-beta/latest.json (or the staged os/candidate.json, whichever
@@ -76,6 +83,10 @@ PARALLEL = max(1, int(os.environ.get("PARALLEL", "4")))
 # was dropped or never came.
 CANDIDATE_HOURS = float(os.environ.get("CANDIDATE_HOURS", "48"))
 CANDIDATE = "os/candidate.json"
+# WizardOS releases/latest (For testers), in the same public mirror as releases/stable.
+LATEST_URL = os.environ.get("WIZARDOS_LATEST_URL", STABLE_URL.rsplit("/", 1)[0] + "/latest")
+# repository_dispatch from wizard-os release_train.py after every For testers cut (client_payload.release).
+TESTERS_CUT = "wizardos-testers-cut"
 # promote --expect-stable: how long to wait for the public stable pointer to show the promoted release.
 STABLE_WAIT = int(os.environ.get("STABLE_WAIT", "600"))
 
@@ -487,14 +498,62 @@ def check_wizardos(wizardos: str, tmp: Path) -> str:
     return stable
 
 
-def plan(event: str, schedule: str, nightly: str, wanted: str, tmp: Path, wizardos: str = "") -> str:
-    """Which disk this run builds ('' = only the release train).
+def newest_testers(release: str, tmp: Path) -> str:
+    """The newest For testers release: the public mirror's releases/latest, or the dispatched <release> when the
+    pointer (raw.githubusercontent caches ~5 min) still names an older one and <release>.json is already public.
+    '' when neither reads. <release> is untrusted: only a plain x.y.z is used, and it is never echoed."""
+    out = tmp / "wizardos-latest-now"
+    code = fetch("", out, url=LATEST_URL)
+    latest = out.read_text().strip() if code == 200 else ""
+    newest = latest if re.fullmatch(r"\d+\.\d+\.\d+", latest) else ""
+    if not newest:
+        say(f"Could not read WizardOS For testers from {LATEST_URL} (HTTP {code or 'none'}).")
+    if release and not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", release):
+        say("Ignoring the dispatched release: not a WizardOS version (x.y.z).")
+        release = ""
+    if release and (not newest or version_tuple(release) > version_tuple(newest)):
+        code = fetch("", tmp / "wizardos-dispatched.json", url=STABLE_URL.rsplit("/", 1)[0] + f"/{release}.json")
+        if code == 200:
+            say(f"The dispatched For testers release {release} is public; the latest pointer still reads "
+                f"{newest or 'nothing'}.")
+            newest = release
+        else:
+            say(f"The dispatched release {release} is not in the public release mirror (HTTP {code}).")
+    return newest
+
+
+def plan_testers_cut(release: str, tmp: Path):
+    """repository_dispatch wizardos-testers-cut: (disk version, WizardOS release) for the newest For testers release,
+    or ('', '') when os-beta/latest.json already carries it (or newer) or no release reads."""
+    newest = newest_testers(release, tmp)
+    if not newest:
+        say("No disk to build in this run: the newest For testers release is unreadable.")
+        return "", ""
+    beta, _ = fetch_json("os-beta/latest.json", tmp)
+    have = str((beta or {}).get("wizardosRelease") or "")
+    if re.fullmatch(r"\d+\.\d+\.\d+", have) and version_tuple(have) >= version_tuple(newest):
+        say(f"No disk to build in this run: os-beta/latest.json (disk {(beta or {}).get('version')}) already carries "
+            f"WizardOS {have}; the newest For testers release is {newest}.")
+        return "", ""
+    stable = check_wizardos(newest, tmp)
+    version = next_version(tmp)
+    say(f"For testers cut: building WizardOS disk {version} for Mac with the newest For testers release {newest} "
+        f"(os-beta/ carries {have or 'no release'}, For everyone is {stable}); staged like a promotion candidate.")
+    return version, newest
+
+
+def plan(event: str, schedule: str, nightly: str, wanted: str, tmp: Path, wizardos: str = "", dispatch: str = "",
+         release: str = ""):
+    """(disk version, WizardOS release) this run builds ('' = only the release train; '' release = stable).
 
     try-wizard#338: a new Mac should get a disk built from last night's WizardOS, so the nightly schedule builds one by
     itself with the next free version. A manual run builds the version typed in, or the next free one for `next`.
-    The other schedule (every 6 hours) only runs the train."""
+    The other schedule (every 6 hours) only runs the train. Every For testers cut (repository_dispatch
+    wizardos-testers-cut) builds one for the newest testers release."""
     wanted = "".join((wanted or "").split())
     wizardos = "".join((wizardos or "").split())
+    if event == "repository_dispatch" and dispatch == TESTERS_CUT:
+        return plan_testers_cut(release or "", tmp)
     if wizardos:
         if event != "workflow_dispatch" or not wanted:
             raise Refused("--wizardos (a promotion candidate) needs a manual run with a version (next or x.y.z)")
@@ -507,7 +566,7 @@ def plan(event: str, schedule: str, nightly: str, wanted: str, tmp: Path, wizard
         if held:
             say(f"No disk to build in this run: promotion candidate disk {held[1]} (WizardOS {held[0]}) is staged "
                 f"and waits for For everyone; only the release train.")
-            return ""
+            return "", ""
     if event == "workflow_dispatch" and wanted and wanted != "next":
         if version_tuple(wanted) < (0, 6, 0):
             raise Refused("disk versions start at 0.6.0 (the app treats 0.3.0 and 0.4.0 as the October disks)")
@@ -515,21 +574,21 @@ def plan(event: str, schedule: str, nightly: str, wanted: str, tmp: Path, wizard
         if held:
             raise Refused(f"{held[0]}/{wanted}/ is already published: pick a new version (or type next)")
         say(f"Building WizardOS disk {wanted} for Mac (typed in).")
-        return wanted
+        return wanted, wizardos
     if (event == "workflow_dispatch" and wanted == "next") or (event == "schedule" and schedule == nightly):
         version = next_version(tmp)
         say(f"Building WizardOS disk {version} for Mac from today's WizardOS "
             f"({'nightly' if event == 'schedule' else 'next free version'}).")
-        return version
+        return version, wizardos
     if event == "schedule":
         behind = disk_behind_stable(tmp)
         if behind:
             version = next_version(tmp)
             say(f"Building WizardOS disk {version} for Mac: WizardOS stable is {behind[0]}, the disks carry "
                 f"{behind[1] or 'no release'} (a new Mac should not need an update at first setup).")
-            return version
+            return version, wizardos
     say("No disk to build in this run: only the release train.")
-    return ""
+    return "", ""
 
 
 def disk_behind_stable(tmp: Path):
@@ -574,6 +633,8 @@ def main() -> int:
     n.add_argument("--nightly", required=True, help="the cron line of the nightly build")
     n.add_argument("--version", default="")
     n.add_argument("--wizardos", default="", help="promotion candidate: the WizardOS release the disk carries")
+    n.add_argument("--dispatch", default="", help="repository_dispatch type (github.event.action)")
+    n.add_argument("--release", default="", help="untrusted client_payload.release of wizardos-testers-cut")
     p = sub.add_parser("publish")
     p.add_argument("feed_dir", type=Path)
     p.add_argument("--channel", default="os-beta")
@@ -588,12 +649,13 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as d:
         try:
             if a.cmd == "plan":
-                version = plan(a.event, a.schedule, a.nightly, a.version, Path(d), a.wizardos)
+                version, wizardos = plan(a.event, a.schedule, a.nightly, a.version, Path(d), a.wizardos, a.dispatch,
+                                         a.release)
                 out = os.environ.get("GITHUB_OUTPUT")
                 if out:
                     with open(out, "a") as f:
                         f.write(f"version={version}\n")
-                        f.write(f"wizardos={''.join(a.wizardos.split()) if version else ''}\n")
+                        f.write(f"wizardos={wizardos if version else ''}\n")
             elif a.cmd == "publish":
                 pb = a.public_build.strip()
                 if pb and not pb.isdigit():
