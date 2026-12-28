@@ -20,7 +20,8 @@ enum WizardOnboardingStyle {
     static let bodyFont = NSFont.systemFont(ofSize: 17)
     static let bodyLineHeight: CGFloat = 23
     static let buttonFont = NSFont.systemFont(ofSize: 14, weight: .medium)
-    static let linkFont = NSFont.systemFont(ofSize: 14)
+    /// 14.5 pt: SF Pro at 14 drew Robert's links 6 % narrower than his mockup (measured on a real Mac).
+    static let linkFont = NSFont.systemFont(ofSize: 14.5)
 
     static func body(_ text: String, color: NSColor = body) -> NSAttributedString {
         let p = NSMutableParagraphStyle()
@@ -31,24 +32,29 @@ enum WizardOnboardingStyle {
     }
 }
 
-/// The gradient behind the onboarding screens: #0d0a19 with a purple glow from the top right and a faint blue one
-/// from the bottom left, as in the mockups.
+/// The gradient behind the onboarding screens, measured from the mockups: #0d0a19 with a purple glow (#160f2a) from the
+/// top right that fades out over about 500 pt, and a faint blue one (#0f1124) from the bottom left. Drawn with
+/// CGGradient in sRGB so it fades smoothly (an NSGradient mixing colour spaces drew hard-edged rings on a real Mac).
 final class WizardOnboardingBackdrop: NSView {
     override var isFlipped: Bool { true }
+    private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+    private static func c(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
+        CGColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255,
+                blue: CGFloat(hex & 0xff) / 255, alpha: alpha)
+    }
     override func draw(_ dirtyRect: NSRect) {
-        WizardOnboardingStyle.base.setFill()
-        bounds.fill()
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.setFillColor(Self.c(0x0d0a19))
+        ctx.fill(bounds)
         let w = bounds.width, h = bounds.height
-        if let g = NSGradient(colorsAndLocations: (WizardOnboardingStyle.glowTopRight, 0),
-                              (WizardOnboardingStyle.glowTopRight.blended(withFraction: 0.55, of: WizardOnboardingStyle.base) ?? WizardOnboardingStyle.base, 0.5),
-                              (WizardOnboardingStyle.base.withAlphaComponent(0), 1)) {
-            let r = max(w * 0.5, h * 0.62)
-            let c = NSPoint(x: w * 0.74, y: 0)
-            g.draw(fromCenter: c, radius: 0, toCenter: c, radius: r, options: [])
+        if let g = CGGradient(colorsSpace: Self.srgb, colors: [Self.c(0x160f2a), Self.c(0x160f2a, 0)] as CFArray, locations: [0, 1]) {
+            let c = CGPoint(x: w * 0.76, y: 0)
+            ctx.drawRadialGradient(g, startCenter: c, startRadius: 0, endCenter: c, endRadius: max(w * 0.45, 420), options: [])
         }
-        if let g = NSGradient(colors: [WizardOnboardingStyle.glowBottomLeft, WizardOnboardingStyle.base.withAlphaComponent(0)]) {
-            let c = NSPoint(x: 0, y: h)
-            g.draw(fromCenter: c, radius: 0, toCenter: c, radius: max(w * 0.36, 300), options: [])
+        if let g = CGGradient(colorsSpace: Self.srgb, colors: [Self.c(0x0f1124), Self.c(0x0f1124), Self.c(0x0f1124, 0)] as CFArray,
+                              locations: [0, 0.3, 1]) {
+            let c = CGPoint(x: 0, y: h)
+            ctx.drawRadialGradient(g, startCenter: c, startRadius: 0, endCenter: c, endRadius: max(w * 0.41, 380), options: [])
         }
     }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
