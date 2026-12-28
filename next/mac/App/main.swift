@@ -1542,7 +1542,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         }
         if let footerSpec, onboarding {
             // Robert: one underlined lavender link under the button, no label and no bezel.
-            let b = WizardLinkButton(footerSpec.action.0, font: WizardOnboardingStyle.linkFont, underlineOffset: 5.4,
+            let b = WizardLinkButton(footerSpec.action.0, font: WizardOnboardingStyle.linkFont, underlineOffset: 4.4,
                                      target: self, action: footerSpec.action.1)
             let f = NSStackView(views: footerSpec.text.isEmpty ? [b] : [NSTextField(wrappingLabelWithString: footerSpec.text), b])
             f.orientation = .vertical
