@@ -44,8 +44,14 @@ public enum WizardInstallReady {
     public static func driveName(of url: URL) -> String? {
         var probe = url.resolvingSymlinksInPath()
         while !FileManager.default.fileExists(atPath: probe.path), probe.path != "/" { probe = probe.deletingLastPathComponent() }
-        let values = try? probe.resourceValues(forKeys: [.volumeLocalizedNameKey, .volumeNameKey])
-        let name = values?.volumeLocalizedName ?? values?.volumeName
+        var values = try? probe.resourceValues(forKeys: [.volumeLocalizedNameKey, .volumeNameKey, .volumeURLKey])
+        // The home folder is on the startup disk's Data volume ("Macintosh HD - Data"); Finder calls it the startup
+        // disk ("Macintosh HD"), so say that.
+        if values?.volume?.path == "/System/Volumes/Data" {
+            values = try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeLocalizedNameKey, .volumeNameKey, .volumeURLKey])
+        }
+        var name = values?.volumeLocalizedName ?? values?.volumeName
+        if let n = name, n.hasSuffix(" - Data") { name = String(n.dropLast(" - Data".count)) }
         return (name?.isEmpty ?? true) ? nil : name
     }
 }
