@@ -431,6 +431,7 @@ class SecureCookie(http.server.BaseHTTPRequestHandler):
   self.send_response(200)
   self.send_header('Set-Cookie','wizard_messenger_session=abc; Path=/; HttpOnly; SameSite=Strict; Secure')
   self.send_header('Set-Cookie','other=1; Secure; Path=/')
+  self.send_header('Set-Cookie','__Host-own=1; Path=/; Secure')
   self.end_headers();self.wfile.write((self.headers.get('Cookie') or '').encode())
  def log_message(self,*args):pass
 class WindowCookies(unittest.TestCase):
@@ -470,7 +471,8 @@ class WindowCookies(unittest.TestCase):
      return r,b
     r,body=window('/messenger/api/view/session')
     self.assertEqual(r.status,200)
-    self.assertEqual(r.msg.get_all('Set-Cookie'),['wizard_messenger_session=abc; Path=/; HttpOnly; SameSite=Strict','other=1; Path=/'])
+    self.assertEqual(r.msg.get_all('Set-Cookie'),['wizard_messenger_session=abc; Path=/; HttpOnly; SameSite=Strict','other=1; Path=/',
+     '__Host-own=1; Path=/; Secure'])   # a browser refuses this name without the flag, so it stays
     self.assertEqual(body,b'wizard_messenger_session=abc')   # the cookie still reaches the app
    finally:
     process.terminate();process.communicate(timeout=5)
@@ -478,7 +480,7 @@ class WindowCookies(unittest.TestCase):
   # Both window servers (127.0.0.1:48023 and the isolated app origin localhost:48023) drop it; the guest-loopback-only
   # shell server (the onboarding server, not a browser) is left as it was.
   conf=CONFIG.read_text()
-  self.assertEqual(conf.count('proxy_cookie_flags ~ nosecure;'),2)
+  self.assertEqual(conf.count('proxy_cookie_flags "~^(?!__(?:Host|Secure)-)" nosecure;'),2)
 class AppWaits(unittest.TestCase):
  APPS={'apps':[{'id':'messenger','name':'Messenger','status':'installing','view':{'url':'http://127.0.0.1:9245/'}},
   {'id':'files','name':'Files','status':'error','view':{'url':'http://127.0.0.1:8794/files/'}},
