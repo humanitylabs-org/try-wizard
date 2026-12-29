@@ -424,6 +424,63 @@ class WindowCsp(unittest.TestCase):
   conf=CONFIG.read_text()
   self.assertIn("proxy_hide_header Content-Security-Policy;",conf)
   self.assertIn("add_header Content-Security-Policy $wz_csp16 always;",conf)
+class SecureCookie(http.server.BaseHTTPRequestHandler):
+ # An app's session cookie as Messages sets it (wizard-messenger web.py: HttpOnly; SameSite=Strict; Secure), and the
+ # cookie header the next request brings back.
+ def do_GET(self):
+  self.send_response(200)
+  self.send_header('Set-Cookie','wizard_messenger_session=abc; Path=/; HttpOnly; SameSite=Strict; Secure')
+  self.send_header('Set-Cookie','other=1; Secure; Path=/')
+  self.send_header('Set-Cookie','__Host-own=1; Path=/; Secure')
+  self.end_headers();self.wfile.write((self.headers.get('Cookie') or '').encode())
+ def log_message(self,*args):pass
+class WindowCookies(unittest.TestCase):
+ @unittest.skipUnless(pathlib.Path(NGINX).exists(),'nginx not installed')
+ def test_window_cookies_are_kept_on_its_plain_http_address(self):
+  # A fresh Mac on macOS 15 (WebKit before macOS 26) drops a Secure cookie set on http://127.0.0.1: Messages answered
+  # the first call (the box vouches for the owner), lost its session cookie, and every later call was signed out, so
+  # onboarding's Messages pane said "Couldn't reach Messages. Tap Try again." for good. The window is plain http on the
+  # Mac's own loopback, where Secure protects nothing, so its door drops only that flag; HttpOnly and SameSite stay.
+  m=load_routes()
+  with tempfile.TemporaryDirectory() as td:
+   root=pathlib.Path(td);run=root/'run'
+   shell=serve();store=serve()
+   app=http.server.ThreadingHTTPServer(('127.0.0.1',0),SecureCookie);threading.Thread(target=app.serve_forever,daemon=True).start()
+   with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+   apps=root/'apps.json';apps.write_text(json.dumps({'apps':[{'id':'messenger','view':{'url':f'http://127.0.0.1:{app.server_port}/'}}]}))
+   m.OUT=run;m.SHELL_COMPOSE=[];m.shell_port=lambda:shell.server_port;m.tailscale_json=lambda *a:{};m.APPS_JSON=apps
+   m.main()
+   for name in ('routes.conf','owner.conf','shell-owner.conf','shell.conf'):
+    p=run/name;p.write_text(p.read_text().replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
+     .replace('/run/wizard-local-proxy/',f'{run}/').replace('http://127.0.0.1:7791',f'http://127.0.0.1:{store.server_port}'))
+   (root/'owner.inc').write_text(OWNER_INC.read_text().replace('/run/wizard-local-proxy/',f'{run}/'))
+   (root/'nginx.conf').write_text(CONFIG.read_text().replace('/run/wizard-local-proxy.pid',str(root/'nginx.pid')).replace('user root root;','')
+    .replace('/run/wizard-local-proxy/',f'{run}/').replace('/opt/wizard/local-proxy-owner.inc',str(root/'owner.inc'))
+    .replace('127.0.0.1:8924',f'127.0.0.1:{port}').replace('127.0.0.1:8798',f'127.0.0.1:{shell.server_port}'))
+   process=subprocess.Popen([NGINX,'-p',td,'-c',str(root/'nginx.conf'),'-g','daemon off;'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+   try:
+    for _ in range(80):
+     try:
+      with socket.create_connection(('127.0.0.1',port),timeout=.1):break
+     except OSError:time.sleep(.05)
+    class UnixHTTP(http.client.HTTPConnection):
+     def connect(self):
+      self.sock=socket.socket(socket.AF_UNIX);self.sock.connect(str(run/'window.sock'))
+    def window(path,host='127.0.0.1:48023'):
+     c=UnixHTTP('localhost',timeout=2);c.request('GET',path,headers={'Host':host,'Cookie':'wizard_messenger_session=abc'});r=c.getresponse();b=r.read();c.close()
+     return r,b
+    r,body=window('/messenger/api/view/session')
+    self.assertEqual(r.status,200)
+    self.assertEqual(r.msg.get_all('Set-Cookie'),['wizard_messenger_session=abc; Path=/; HttpOnly; SameSite=Strict','other=1; Path=/',
+     '__Host-own=1; Path=/; Secure'])   # a browser refuses this name without the flag, so it stays
+    self.assertEqual(body,b'wizard_messenger_session=abc')   # the cookie still reaches the app
+   finally:
+    process.terminate();process.communicate(timeout=5)
+    for s in (shell,store,app):s.shutdown();s.server_close()
+  # Both window servers (127.0.0.1:48023 and the isolated app origin localhost:48023) drop it; the guest-loopback-only
+  # shell server (the onboarding server, not a browser) is left as it was.
+  conf=CONFIG.read_text()
+  self.assertEqual(conf.count('proxy_cookie_flags "~^(?!__(?:Host|Secure)-)" nosecure;'),2)
 class AppWaits(unittest.TestCase):
  APPS={'apps':[{'id':'messenger','name':'Messenger','status':'installing','view':{'url':'http://127.0.0.1:9245/'}},
   {'id':'files','name':'Files','status':'error','view':{'url':'http://127.0.0.1:8794/files/'}},
