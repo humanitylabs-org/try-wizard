@@ -2780,6 +2780,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     /// Tells Wizard UX where the window buttons are (see WizardTitleBarInset), on every Wizard page (try-wizard#319).
     func publishTitleBarInset() {
         guard isTrustedDocument, let window else { return }
+        placeWindowButtons()
         let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap { window.standardWindowButton($0) }
             .filter { !$0.isHidden }
         let frames = buttons.map { $0.convert($0.bounds, to: nil) }
@@ -2790,10 +2791,26 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                                              windowHeight: window.frame.height, pageZoom: web.pageZoom, fullScreen: fullScreen)
         web.evaluateJavaScript(WizardTitleBarInset.script(left: left, top: top))
     }
+    private let windowButtons = WizardWindowButtons()
+    /// Centres the window buttons in the page's top bar (Shared/WindowButtons.swift). Under a native notice above the page there is no bar at the window's top.
+    @discardableResult
+    func placeWindowButtons() -> Bool {
+        guard let window, let content = window.contentView else { return false }
+        let atTop = web.convert(web.bounds, to: nil).maxY >= content.convert(content.bounds, to: nil).maxY - 1
+        return windowButtons.place(in: window, bar: atTop ? windowButtons.barHeight * web.pageZoom : 0)
+    }
+    /// Full screen starts from macOS's own title bar.
+    func restoreWindowButtons() {
+        if let window { windowButtons.place(in: window, bar: 0) }
+    }
     /// The page's title-bar report (CSS px, see WizardDragRegions); only the top header may move the window.
     func updateDragRegions(_ params: [String: Any]) {
         guard let regions = WizardDragRegions.parse(params) else { return }
         dragView.regions = regions
+        windowButtons.report(regions.header.height) { [weak self] in
+            if self?.placeWindowButtons() == true { self?.publishTitleBarInset() }
+        }
+        if placeWindowButtons() { publishTitleBarInset() }
     }
 }
 
@@ -3268,6 +3285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Closing the window keeps Wizard in the menu bar (Wizard key, search, meeting detection keep working).
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func windowDidResize(_ notification: Notification) {
+        controller.placeWindowButtons()   // at once: AppKit puts them back while it lays the title bar out
         DispatchQueue.main.async { [weak self] in
             guard let self, self.controller.isTrustedDocument else { return }
             self.controller.web.evaluateJavaScript("window.dispatchEvent(new Event('resize'))")
@@ -3275,6 +3293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     func windowDidEnterFullScreen(_ notification: Notification) { controller.publishTitleBarInset() }
+    func windowWillEnterFullScreen(_ notification: Notification) { controller.restoreWindowButtons() }
     func windowDidExitFullScreen(_ notification: Notification) { controller.publishTitleBarInset() }
     func windowWillClose(_ notification: Notification) {
         // An app's own window (try-wizard#147) keeps WizardOS in the Dock and in ⌘Tab.
