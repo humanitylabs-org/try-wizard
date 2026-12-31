@@ -26,8 +26,8 @@ def block(src, start, end):
 class DragRegionsWiring(unittest.TestCase):
     def test_hit_test_asks_the_shared_rule_with_the_page_zoom(self):
         hit = block(MAIN, 'override func hitTest(_ point: NSPoint)', 'override func mouseDown')
-        self.assertIn('WizardDragRegions.inWindowButtons(p)', hit)
-        self.assertIn('WizardDragRegions.drags(regions, at: p, pageZoom: owner.web.pageZoom, viewSize: bounds.size)', hit)
+        self.assertIn('if p.x < buttonCorner.width && p.y < buttonCorner.height { return nil }', hit)
+        self.assertRegex(hit, r'WizardDragRegions\.drags\(regions, at: p, pageZoom: owner\.web\.pageZoom, viewSize: bounds\.size,\s+buttons: buttonCorner\)')
         self.assertNotIn('controls.contains', hit, 'the old unscaled check is gone')
 
     def test_the_injected_script_is_the_shared_one(self):

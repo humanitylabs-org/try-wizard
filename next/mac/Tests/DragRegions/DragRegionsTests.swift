@@ -40,6 +40,24 @@ final class DragRegionsTests: XCTestCase {
         XCTAssertTrue(D.drags(whole, at: CGPoint(x: 120, y: 14), pageZoom: 1, viewSize: view))
     }
 
+    func testTheButtonCornerFollowsButtonsInAZoomedBar() {
+        // try-wizard#483: at 150% the bar is 66 pt and the centred close button reaches down to 41 pt: a click there
+        // closes the window, it must not start a drag.
+        let whole = D.Regions(header: CGRect(x: 0, y: 0, width: 1440, height: 44), controls: [])
+        let corner = D.buttonCorner(reaching: 79, 41)
+        XCTAssertTrue(D.drags(whole, at: CGPoint(x: 32, y: 38), pageZoom: 1.5, viewSize: view))
+        XCTAssertFalse(D.drags(whole, at: CGPoint(x: 32, y: 38), pageZoom: 1.5, viewSize: view, buttons: corner))
+        XCTAssertTrue(D.drags(whole, at: CGPoint(x: 32, y: 60), pageZoom: 1.5, viewSize: view, buttons: corner))
+        XCTAssertEqual(D.buttonCorner(reaching: 61, 21), D.buttonCorner, "never smaller than macOS's own")
+    }
+
+    func testAPageWithoutABarSaysSo() {
+        let strip: [String: Any] = ["header": [0.0, 0.0, 1440.0, 28.0], "controls": [Any]()]
+        XCTAssertEqual(D.parse(strip)?.hasBar, true)
+        XCTAssertEqual(D.parse(strip.merging(["bar": false]) { $1 })?.hasBar, false)
+        XCTAssertTrue(D.script.contains("bar:!!bar"))
+    }
+
     func testNoVisibleBarMeansNothingDrags() {
         // A full-screen chat: the page reports an empty bar, so every click goes to the page.
         let none = D.Regions(header: .zero, controls: [])

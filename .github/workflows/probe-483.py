@@ -61,13 +61,15 @@ def use(tag):
     x = f[0] + f[2] * 0.55 + 20
     mouse('click', x, f[1] + 34 * Z[0] - 6); mouse('click', x, f[1] + 4 * Z[0] + 5)
     clicks = js('qaClicks'); js("document.getElementById('qa').remove()")
-    bx = f[0] + f[2] * 0.45
+    spot = lambda: float(js("(function(){var b=document.querySelector('#bar').getBoundingClientRect(),best=0,run=0,at=0;for(var x=b.left+4;x<Math.min(b.right,innerWidth)-4;x+=4){var ok=document.elementsFromPoint(x,b.height/2).every(function(e){return !e.closest('button,a,input,[role=button],[tabindex]')});run=ok?run+1:0;if(run>best){best=run;at=x-run*2}}return at})()") or 300) * Z[0]
+    bx = f[0] + spot()
     mouse('drag', bx, f[1] + h / 2, 60, 40); g = frame(); moved = (g[0] - f[0], g[1] - f[1])
     mouse('double', bx + 60, f[1] + 40 + h / 2); time.sleep(1); z = frame()
-    mouse('double', z[0] + z[2] * 0.45, z[1] + h / 2); time.sleep(1); y = frame()
+    mouse('double', z[0] + spot(), z[1] + h / 2); time.sleep(1); y = frame()
     say('  %s: page clicks=%s drag moved=%s double-click size %s -> %s -> %s' % (tag, clicks, moved, g[2:], z[2:], y[2:]))
     c = centres(); f = frame()
     mouse('move', f[0] + c[0][0], f[1] + c[0][1]); shot('%s-hover-%s' % (T[0], tag.replace(' ', '-')))
+    say('    window', f, 'buttons', c); shot('%s-click-%s' % (T[0], tag.replace(' ', '-')), 2000, 2000)
     mouse('click', f[0] + c[1][0], f[1] + c[1][1] + 4); time.sleep(1.5); m = ax('get value of attribute "AXMinimized" of window 1'); back()
     ax('set value of attribute "AXMinimized" of window 1 to false'); time.sleep(1.5)
     after_min = centres(); f = frame()
@@ -116,13 +118,13 @@ def scenario(tag):
     ax('set value of attribute "AXFullScreen" of window 1 to false'); time.sleep(4); line('left full screen'); shot(tag + '-3-left-fullscreen')
     use('after full screen')
     qa('update-check'); time.sleep(1); n = 0
-    while not (state().get('updateNotice') or {}).get('visible') and n < 60: n += 1; time.sleep(1)
+    while not (state().get('updateNotice') or {}).get('visible') and n < 240: n += 1; time.sleep(1)
     line('update card %s' % (state().get('updateNotice') or {}).get('visible')); shot(tag + '-4-update-card', 1200, 300)
     qa('connect ' + URL + 'plain.html'); time.sleep(5); line('page without a bar'); shot(tag + '-5-plain')
     qa('connect ' + URL); time.sleep(6); line('back on Wizard')
     qa('chooser-preview'); time.sleep(1.5); say('  chooser screen', centres(), state().get('title')); shot(tag + '-6-chooser')
     qa('reload'); time.sleep(6); line('back on Wizard')
-    qa('connect http://127.0.0.1:9/'); time.sleep(5); say("  can't reach", centres(), state().get('title')); shot(tag + '-7-cant-reach')
+    qa('connect http://127.0.0.1:48999/'); time.sleep(9); say("  can't reach", centres(), state().get('title')); shot(tag + '-7-cant-reach')
     qa('connect ' + URL); time.sleep(6); line('back on Wizard')
     qa('update-quit'); time.sleep(3); sh('kill', PID[0]); PID[0] = ''; time.sleep(2)
 say(sh('sw_vers').stdout.replace('\n', ' '))

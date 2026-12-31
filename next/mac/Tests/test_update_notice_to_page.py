@@ -33,7 +33,7 @@ class NoticeToPage(unittest.TestCase):
         self.assertIn("App/WizardUpdateCard.swift", (MAC / "build.sh").read_text())
 
     def test_the_apps_own_screens_make_room_for_the_card(self):
-        self.assertIn("overlay.onCover = { card.pageCovered = $0 }", MAIN)
+        self.assertIn("overlay.onCover = { [weak self] in card.pageCovered = $0;", MAIN)
         self.assertIn("self?.stackTop?.constant = max(24, bottom + 12)", MAIN)
 
     def test_card_shows_only_while_no_page_claims_it(self):
