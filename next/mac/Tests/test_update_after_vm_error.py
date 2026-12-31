@@ -24,10 +24,6 @@ class UpdateAfterVMErrorTests(unittest.TestCase):
         src = (MAC / 'Host/main.swift').read_text()
         self.assertRegex(src, r'if self\.vm\.state == \.stopped \|\| self\.vm\.state == \.notInstalled \|\| self\.vm\.state == \.error \|\|[^\n]*stopWhenIdle\(nil\)')
 
-    def test_later_button_cannot_stretch_across_the_bar(self):
-        src = (MAC / 'App/WizardUpdater.swift').read_text()
-        self.assertRegex(src, r'later\.widthAnchor\.constraint\(lessThanOrEqualToConstant: \d+\)\.isActive = true')
-
 
 if __name__ == '__main__':
     sys.exit(0 if unittest.main(exit=False).result.wasSuccessful() else 1)

@@ -2,23 +2,14 @@ import AppKit
 import Sparkle
 import Darwin
 
-/// The window is always dark (darkAqua), but a CGColor taken once from a dynamic NSColor resolves against the
-/// Mac's own appearance. In Light Mode the bar was painted white behind the window's white text, so update and
-/// upgrade messages were invisible. Resolve the colour whenever the bar draws, under its own appearance.
-final class NoticeBarView: NSView {
-    override var wantsUpdateLayer: Bool { true }
-    override func updateLayer() { layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor }
-}
-
 /// Sparkle owns signature validation, download, atomic replacement and relaunch.
-/// Wizard owns the top notice, explicit restart choice and local Host shutdown lease.
+/// Wizard owns the notice (App/WizardUpdateCard.swift), explicit restart choice and local Host shutdown lease.
 @MainActor final class WizardUpdater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
     static let shared = WizardUpdater()
-    let view = NoticeBarView()
-    let label = NSTextField(wrappingLabelWithString: "")
-    let action = NSButton(title: "Update and restart", target: nil, action: nil)
-    let later = NSButton(title: "Later", target: nil, action: nil)
-    var height: NSLayoutConstraint!
+    let view = WizardUpdateCard()
+    var label: NSTextField { view.label }
+    var action: NSButton { view.action }
+    var later: NSButton { view.later }
     private var updater: SPUUpdater!
     private var ready: ((SPUUserUpdateChoice) -> Void)?
     private var cancel: (() -> Void)?
@@ -54,28 +45,10 @@ final class NoticeBarView: NSView {
     /// guest upgrades, so the overlay is the only large surface the owner sees.
     var onActivationStatus: (String, Bool) -> Void = { _, _ in }
 
-    func attach(to root: NSView) -> NSView {
-        view.translatesAutoresizingMaskIntoConstraints = false
-        view.wantsLayer = true
-        root.addSubview(view)
-        height = view.heightAnchor.constraint(equalToConstant: 0)
-        NSLayoutConstraint.activate([view.leadingAnchor.constraint(equalTo: root.leadingAnchor), view.trailingAnchor.constraint(equalTo: root.trailingAnchor), view.topAnchor.constraint(equalTo: root.topAnchor), height])
-        label.font = .systemFont(ofSize: 12); label.maximumNumberOfLines = 3
-        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        // The label takes the spare width; the buttons keep their natural size (Later used to stretch across the bar).
-        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        for button in [action, later] {
-            button.setContentHuggingPriority(.required, for: .horizontal)
-            button.setContentCompressionResistancePriority(.required, for: .horizontal)
-        }
-        // Belt and braces: Later never grows past a normal button, whatever the label does.
-        later.widthAnchor.constraint(lessThanOrEqualToConstant: 110).isActive = true
+    func attach(to root: NSView) {
         action.target = self; action.action = #selector(updateAndRestart)
         later.target = self; later.action = #selector(laterPressed)
-        for control in [label, action, later] { control.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(control) }
-        NSLayoutConstraint.activate([label.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14), label.topAnchor.constraint(equalTo: view.topAnchor, constant: 30), label.trailingAnchor.constraint(equalTo: action.leadingAnchor, constant: -8), action.centerYAnchor.constraint(equalTo: label.centerYAnchor), action.trailingAnchor.constraint(equalTo: later.leadingAnchor, constant: -6), later.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12), later.centerYAnchor.constraint(equalTo: label.centerYAnchor)])
-        view.isHidden = true
-        return view
+        view.attach(to: root)
     }
     func start() {
         do {
@@ -273,27 +246,28 @@ final class NoticeBarView: NSView {
         if updater.canCheckForUpdates { updater.checkForUpdates() }
     }
     // Later also stops a waiting update from asking again (waitThenRetry): the owner presses Update and restart anew.
-    @objc private func hideNotice() { noticeOn = false; applyNotice(); publishStatus(); waitToken = UUID(); waitingSince = nil }
+    @objc private func hideNotice() { noticeOn = false; publishStatus(); waitToken = UUID(); waitingSince = nil }
 
     // MARK: The notice as a page notification (Jan, 7 Dec 2026)
     // The trusted Wizard page shows this notice as a macOS-style notification (wizard-ux core/notify.js) once it says
-    // so with `updates.notices`; the native bar then stays hidden. Every page load starts without that claim
-    // (`pageLoadStarted`), so the setup page, an error page or an older shell still get the bar.
-    private(set) var noticeOn = false
-    var pageNotices = false { didSet { if pageNotices != oldValue { applyNotice() } } }
-    private func applyNotice() {
-        let shown = noticeOn && !pageNotices
-        view.isHidden = !shown; height?.constant = shown ? 94 : 0
+    // so with `updates.notices`; the native card then stays hidden. Every page load starts without that claim
+    // (`pageLoadStarted`), so the setup page, an error page or an older shell still get the card.
+    private(set) var noticeOn: Bool {
+        get { view.noticeOn }
+        set { view.noticeOn = newValue }
     }
-    func pageLoadStarted() { pageNotices = false }
-    /// What the bar would show now, for the page; nil when the bar has nothing to say.
+    var pageNotices: Bool {
+        get { view.pageNotices }
+        set { view.pageNotices = newValue }
+    }
+    /// What the card would show now, for the page; nil when the card has nothing to say.
     var notice: [String: Any]? {
         guard noticeOn else { return nil }
         return ["text": message, "state": phase,
                 "button": action.isHidden ? NSNull() : action.title as Any, "buttonEnabled": action.isEnabled && !action.isHidden,
                 "later": !later.isHidden, "laterEnabled": later.isEnabled]
     }
-    /// The notification's own button: exactly the bar's, with all its guards.
+    /// The notification's own button: exactly the card's, with all its guards.
     func actionFromPage() -> [String: Any] {
         guard noticeOn, !action.isHidden, action.isEnabled else { return status }
         updateAndRestart(); return status
@@ -302,7 +276,7 @@ final class NoticeBarView: NSView {
         guard noticeOn, !later.isHidden, later.isEnabled else { return status }
         laterPressed(); return status
     }
-    /// The notification's ×: Later when the bar offers it, otherwise the notice goes away until there is news.
+    /// The notification's ×: Later when the card offers it, otherwise the notice goes away until there is news.
     func dismissFromPage() -> [String: Any] {
         if noticeOn, !later.isHidden, later.isEnabled { laterPressed() } else if noticeOn, !preparing { hideNotice() }
         return status
@@ -324,13 +298,13 @@ final class NoticeBarView: NSView {
     private var installingOnQuit = false
     private var quitAsked = false
     /// The update is ready: remember since when (the same build keeps its time, a newer one starts over). True when an
-    /// unexpired Later keeps the bar hidden.
+    /// unexpired Later keeps the card hidden.
     private func noteReady() -> Bool {
         let record = WizardReadyUpdate.ready(readyRecord, build: version, critical: incomingCritical, now: WizardUpdateDeadlines.now)
         saveReady(record)
         return WizardReadyUpdate.staysHidden(record, now: WizardUpdateDeadlines.now)
     }
-    /// Once a minute: a Later that ran out brings the bar back, once (not on every check).
+    /// Once a minute: a Later that ran out brings the card back, once (not on every check).
     private func watchLater() {
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
             MainActor.assumeIsolated { WizardUpdater.shared.laterTick() }
@@ -407,7 +381,7 @@ final class NoticeBarView: NSView {
     }
     /// Called on every local start after the legacy and fresh-install checks. True while the update runs (the
     /// window waits; onGuestFinished calls begin() again). With the Host already running, something recording, or
-    /// a try that already failed, Wizard starts as usual and the bar offers "Finish updating Wizard".
+    /// a try that already failed, Wizard starts as usual and the card offers "Finish updating Wizard".
     func admitBundledGuestUpdate() -> Bool {
         guard Store.active?.kind == .thisMac, WizardShared.osInstalled else { return false }
         if activatingGuest { return true }
@@ -425,7 +399,7 @@ final class NoticeBarView: NSView {
         if phase == "failed", noticeOn, !message.isEmpty { show("guest-pending", "\(message) \(text).", button: "Finish updating"); return }
         show("guest-pending", text, button: "Finish updating")
     }
-    /// The bar's Finish updating: never during a recording or an unfinished chat; the Host stops WizardOS only when
+    /// The card's Finish updating: never during a recording or an unfinished chat; the Host stops WizardOS only when
     /// nothing runs there (the same prepare-update an in-app update uses), then the update runs.
     func finishBundledGuestUpdate() {
         guard !preparing, !activatingGuest, Store.active?.kind == .thisMac, WizardShared.osInstalled else { return }
@@ -475,7 +449,7 @@ final class NoticeBarView: NSView {
         guard Date() < deadline else { bundledStopRefused("\(WizardOSName.text) didn't confirm it stopped"); return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.waitForBundledStop(nonce, release, deadline) }
     }
-    /// Nothing changed on the disk: Wizard carries on as it was and the bar keeps the offer.
+    /// Nothing changed on the disk: Wizard carries on as it was and the card keeps the offer.
     private func bundledStopRefused(_ reason: String) {
         try? FileManager.default.removeItem(at: WizardUpdate.request)
         preparing = false; onFreeze(false)
@@ -571,7 +545,6 @@ final class NoticeBarView: NSView {
         // quiet: the state is recorded (ui.json, status) but no banner shows. A fresh Mac's first setup has its own
         // single progress bar on the setup page; a banner over it only added noise (Miguel, 7 Dec). A quiet state is
         // no notice, so a page that shows notifications (try-wizard#335) gets none either.
-        noticeOn = !quiet; applyNotice()
         action.title = button ?? (retry ? "Retry" : "Update and restart")
         action.isEnabled = button != nil && !preparing || retry || ready != nil && !preparing
         // Offer the button only when it can do something (a ready update, a retry, finishing an update), not greyed
@@ -579,6 +552,7 @@ final class NoticeBarView: NSView {
         action.isHidden = !(button != nil || retry || ready != nil)
         later.isEnabled = !preparing
         later.isHidden = !WizardReadyUpdate.showsLater(critical: incomingCritical, phase: state)   // try-wizard#128
+        noticeOn = !quiet
         try? WizardUpdate.write(snapshot, WizardUpdate.dir.appendingPathComponent("ui.json"))
         // Good news needs no answer: let it go by itself unless something newer replaced it.
         let token = UUID(); noticeToken = token
@@ -807,12 +781,12 @@ final class NoticeBarView: NSView {
     }
     private func publishStatus() {
         let current = status
-        // Download progress moves the bar on every chunk; the page hears only real changes (progress in 1% steps).
+        // Download progress moves the card on every chunk; the page hears only real changes (progress in 1% steps).
         guard let data = try? JSONSerialization.data(withJSONObject: current, options: [.sortedKeys]), data != lastStatus else { return }
         lastStatus = data
         onStatus(current)
     }
-    /// The hourly check finds the same release again: after Later the bar stays away (the page still says manual);
+    /// The hourly check finds the same release again: after Later the card stays away (the page still says manual);
     /// a check the owner asked for, or a different release, shows it again.
     private func rememberManual(_ item: SUAppcastItem, asked: Bool) {
         let link = item.infoURL?.absoluteString
@@ -856,7 +830,7 @@ final class NoticeBarView: NSView {
         checkForUpdates()
         DispatchQueue.main.async { done(self.status) }
     }
-    /// `updates.install`: the bar's Update and restart, with all its guards. Refuses at once, in plain words, when
+    /// `updates.install`: the card's Update and restart, with all its guards. Refuses at once, in plain words, when
     /// it can't start now; nothing is scheduled then.
     func installFromPage() -> [String: Any] {
         let finish = phase == "guest-pending" && ready == nil
@@ -891,7 +865,7 @@ final class NoticeBarView: NSView {
         handoverActive = true
         stepNativeHost()
     }
-    /// Retry from the bar or the window. False when no update handover is waiting for one.
+    /// Retry from the card or the window. False when no update handover is waiting for one.
     @discardableResult func retryHostHandover() -> Bool {
         guard !handoverBuild.isEmpty, phase == "host-recovery" || handoverActive else { return false }
         show("activating", "Starting \(WizardOSName.text)…")
