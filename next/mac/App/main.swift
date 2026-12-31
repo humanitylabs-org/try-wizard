@@ -1207,7 +1207,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     let dragView = WizardDragView()
     private var dragMonitor: Any?
     private(set) var qaMedia: [[String: Any]] = []
-    let overlay = NSView()
+    let overlay = WizardScreenOverlay()
     let title = NSTextField(wrappingLabelWithString: "")
     let subtitle = NSTextField(wrappingLabelWithString: "")
     let progress = NSProgressIndicator()
@@ -1223,6 +1223,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     let backdrop = WizardOnboardingBackdrop()
     var linkRow: NSStackView?
     private var stackCenterY: NSLayoutConstraint?
+    private var stackTop: NSLayoutConstraint?
     private var stackPreferredWidth: NSLayoutConstraint?
     var loadedAt: Date?
     let installer = OSInstaller()
@@ -1309,7 +1310,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             let updater = WizardUpdater.shared
             switch method {
             case "updates.status": reply(updater.status)
-            // The page shows the bar's notice as a notification (wizard-ux core/notify.js): the bar steps aside.
+            // The page shows the notice as a notification (wizard-ux core/notify.js): the update card steps aside.
             case "updates.notices": updater.pageNotices = (params["on"] as? Bool) == true; reply(updater.status)
             case "updates.action": reply(updater.actionFromPage())
             case "updates.later": reply(updater.laterFromPage())
@@ -1335,7 +1336,6 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         root.wantsLayer = true
         root.layer?.backgroundColor = window.backgroundColor.cgColor
         window.contentView = root
-        let updateNotice = WizardUpdater.shared.attach(to: root)
         voiceBar.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(voiceBar)
         voiceHeight = voiceBar.heightAnchor.constraint(equalToConstant: 0)
@@ -1372,7 +1372,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             root.addSubview(v)
             NSLayoutConstraint.activate([v.leadingAnchor.constraint(equalTo: root.leadingAnchor),
                                          v.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-                                         v.topAnchor.constraint(equalTo: updateNotice.bottomAnchor),
+                                         v.topAnchor.constraint(equalTo: root.topAnchor),
                                          v.bottomAnchor.constraint(equalTo: voiceBar.topAnchor)])
         }
         overlay.wantsLayer = true
@@ -1384,6 +1384,12 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                                      dragView.trailingAnchor.constraint(equalTo: web.trailingAnchor),
                                      dragView.topAnchor.constraint(equalTo: web.topAnchor),
                                      dragView.bottomAnchor.constraint(equalTo: web.bottomAnchor)])
+        // Last, so the update card lies over the page and the app's own screens (try-wizard#482).
+        let card = WizardUpdater.shared.view
+        overlay.onCover = { card.pageCovered = $0 }
+        card.pageCovered = !overlay.isHidden
+        card.onExtent = { [weak self] bottom in self?.stackTop?.constant = max(24, bottom + 12) }
+        WizardUpdater.shared.attach(to: root)
         // WKWebView / transparent native chrome can win ordinary view routing.
         // Intercept only this window's authenticated blank header mouseDown;
         // controls, desktop content and other windows retain normal AppKit input.
@@ -1445,6 +1451,12 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         let preferredWidth = stack.widthAnchor.constraint(equalToConstant: 460)
         preferredWidth.priority = .defaultLow
         stackPreferredWidth = preferredWidth
+        // The text stays centred, moves down only when it would reach under the update card, and scrolls only when it
+        // doesn't fit below that. Both priorities are under 500, so the text never resizes the window.
+        let stackTop = stack.topAnchor.constraint(greaterThanOrEqualTo: document.topAnchor, constant: 24)
+        self.stackTop = stackTop
+        let fits = document.heightAnchor.constraint(equalTo: scroll.contentView.heightAnchor)
+        fits.priority = NSLayoutConstraint.Priority(490)
         NSLayoutConstraint.activate([
             scroll.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: overlay.trailingAnchor),
@@ -1453,7 +1465,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
             document.heightAnchor.constraint(greaterThanOrEqualTo: scroll.contentView.heightAnchor),
             stack.centerXAnchor.constraint(equalTo: document.centerXAnchor),
-            stack.topAnchor.constraint(greaterThanOrEqualTo: document.topAnchor, constant: 24),
+            stackTop, fits,
             stack.bottomAnchor.constraint(lessThanOrEqualTo: document.bottomAnchor, constant: -24),
             stack.widthAnchor.constraint(lessThanOrEqualTo: document.widthAnchor, constant: -48),
             preferredWidth,
@@ -1461,6 +1473,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
             subtitle.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
         let centerY = stack.centerYAnchor.constraint(equalTo: document.centerYAnchor)
+        centerY.priority = NSLayoutConstraint.Priority(480)
         centerY.isActive = true
         stackCenterY = centerY
     }
@@ -2421,7 +2434,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView === web else { return }
         documentGeneration &+= 1
-        WizardUpdater.shared.pageLoadStarted()   // a new document shows the bar until it claims the notice again
+        WizardUpdater.shared.view.pageLoadStarted()   // a new document gets the update card unless it claims the notice too
         WizardNowPlayingCenter.shared.reset()
         // Setup keeps its window size; the Wizard it finishes on opens filling the screen, once (WizardWindowFill).
         let onSetup = web.url?.scheme == WizardEarlySetup.scheme || showsLocalSetup
@@ -2794,6 +2807,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     func updateDragRegions(_ params: [String: Any]) {
         guard let regions = WizardDragRegions.parse(params) else { return }
         dragView.regions = regions
+        WizardUpdater.shared.view.pageBarHeight = regions.header.maxY * web.pageZoom
     }
 }
 
@@ -3710,6 +3724,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                     "loadedAt": controller.loadedAt?.timeIntervalSince1970 ?? 0,
                                     "frame": NSStringFromRect(controller.window?.frame ?? .zero),
                                     "localVoice": controller.localVoiceQAState,
+                                    "updateNotice": WizardUpdater.shared.view.qaState,
+                                    "webTop": controller.web.superview.map { $0.bounds.maxY - controller.web.frame.maxY } ?? 0,
                                     "backends": Store.backends.map { $0.name }, "active": Store.activeIndex]
             if let d = try? JSONSerialization.data(withJSONObject: s, options: .prettyPrinted) {
                 try? d.write(to: URL(fileURLWithPath: "/tmp/wizard-mvp-qa-state.json"))
