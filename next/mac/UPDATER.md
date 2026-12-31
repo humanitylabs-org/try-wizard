@@ -4,7 +4,7 @@ This lane is not a release. Parent owns cohort integration, installation and pub
 
 ## Scope
 
-- Sparkle **2.10.0**, supported `SPUUpdater` + custom `SPUUserDriver`: automatic check/download, native top notice, progress, Later, explicit **Update and restart**, menu **Check for Updates…**.
+- Sparkle **2.10.0**, supported `SPUUpdater` + custom `SPUUserDriver`: automatic check/download, native notice card at the top right (`App/WizardUpdateCard.swift`; it never moves the page, and stays away while the page shows the notice), progress, Later, explicit **Update and restart**, menu **Check for Updates…**.
 - A downloaded archive and its complete appcast must both have Ed25519 signatures. `SURequireSignedFeed` and `SUVerifyUpdateBeforeExtraction` are enabled. No GitHub login, token or credential feature. Current private GitHub feed errors are visible; no URL is represented as anonymously usable until tested.
 - Release manifest binds positive monotonic build, release ID, arm64, minimum macOS, protocol/minimum peer, native App/Host code and named guest payload files. Native executable digests cover the Mach-O `__text` section, avoiding a self-referential whole-executable signature/manifest hash. Sparkle authenticates the **entire archive**; Apple codesign seals the complete bundle/resources.
 - Existing DataHome, backend preferences, persistent os directory, disk, stable MAC, selected files folder and native recording spool are retained. Native installation never seeds/replaces a factory disk.
@@ -90,14 +90,14 @@ launch):
   build} | null, progress: 0..1 | null, checkedAt: ms | null, waitingFor: "recording" | "work" | null, manual: {url} |
   null, error, channel}` (`phase` is one of idle, checking, current, downloading, verifying, ready, installing, manual,
   failed; `channel` stays null until wizard-os#720's `mac-beta`). `updates.check` is the menu's Check for Updates… and
-  answers the status. `updates.install` is the bar's Update and restart with all its guards and answers
+  answers the status. `updates.install` is the card's Update and restart with all its guards and answers
   `{started: true}` or `{started: false, reason}`. `updates.download` opens `manual.url` in the browser; only https
   pages on www.aiwizards.com or downloads.aiwizards.com ever open. Rules: `Shared/AppUpdateStatus.swift`.
-- Every change of the update bar reaches the trusted shell document as the window event `wizard:app-update` (same
+- Every change of the update card reaches the trusted shell document as the window event `wizard:app-update` (same
   object), never an app frame or another page.
 - An information-only appcast item (Sparkle `informationalUpdate`) is remembered in `updates/manual.json` until the
-  installed build reaches it. The bar says "Wizard for Mac <version> needs a new download" with Download and Later;
-  the hourly check doesn't bring the bar back after Later, a Check for Updates… does.
+  installed build reaches it. The card says "Wizard for Mac <version> needs a new download" with Download and Later;
+  the hourly check doesn't bring the card back after Later, a Check for Updates… does.
 
 Switch off: no `updates.` capability in `app.info`, no events, and an information-only item still shows "Update
 available but cannot be downloaded from this feed" as before.
@@ -124,7 +124,7 @@ On for every Mac since James's yes; the old `UpdateDeadlines` switch is gone and
 Rules in `Shared/ReadyUpdate.swift`.
 
 - **Later = until tomorrow.** Later stores `laterUntil` (now + 24 h) in `updates/ready.json`; a once-a-minute check
-  shows the ready bar again once when it passes (and after a relaunch the bar stays hidden until then).
+  shows the ready card again once when it passes (and after a relaunch the card stays hidden until then).
 - **Offer on quit after 3 days** (`WizardReadyUpdate.offerOnQuitAfter`). `ready.json` keeps `readySince` per build, so
   it survives relaunches and starts over when a newer build becomes ready. Quitting then shows "Wizard for Mac
   <version> is ready. Install it while quitting?" with Install and quit (default) / Quit without updating. Install and
@@ -134,7 +134,7 @@ Rules in `Shared/ReadyUpdate.swift`.
   after any update. A guard that says no is shown ("Wizard can't update now") and Wizard quits as before: the
   prepared install is cancelled (`.skip`, which per Sparkle doesn't skip the version), the old build stays.
 - **Critical releases.** `"critical": true` in `release/version.json` makes `tools/stage-release.py` add
-  `<sparkle:criticalUpdate/>` to the item; without the field the feed is byte-identical to before. The bar then has
+  `<sparkle:criticalUpdate/>` to the item; without the field the feed is byte-identical to before. The card then has
   no Later; Update and restart still waits for a recording or agent work. `ui.json` carries `critical`, and the
   page's update status (try-wizard#126) carries `"urgent": true` while that release downloads or waits, so Settings
   shows it as an important update (wizard-ux `web/core/os-updates.js`).

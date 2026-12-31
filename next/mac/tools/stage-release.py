@@ -56,7 +56,7 @@ def critical(version_file):
     """The optional `"critical": true` of next/mac/release/version.json (try-wizard#128), else False.
 
     A critical release is marked <sparkle:criticalUpdate/> in the feed; Wizard for Mac (switch UpdateDeadlines) then
-    shows its update bar without Later.
+    shows its update card without Later.
     """
     value = json.loads(pathlib.Path(version_file).read_text()).get('critical', False)
     assert value is True or value is False, 'critical must be true or false, not %r' % (value,)
