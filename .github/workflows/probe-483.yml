@@ -36,6 +36,7 @@ jobs:
       - name: Window test
         run: '[ ! -f next/mac/Tests/test_window_buttons.py ] || python3 next/mac/Tests/test_window_buttons.py'
       - name: Probe
+        if: always()
         run: python3 .github/workflows/probe-483.py "$RUNNER_TEMP" "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@v4
         if: always()

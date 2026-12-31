@@ -65,11 +65,11 @@ import AppKit
         let height = centred ? bar.rounded() : system.height
         container.frame = NSRect(x: container.frame.minX, y: frameView.bounds.height - height, width: container.frame.width, height: height)
         titleBar.frame = container.bounds
-        let margin = ((height - size) / 2).rounded()
+        let top = ((height - size) / 2).rounded()
         // A zoomed-out bar can be thinner than macOS's: the buttons then keep macOS's left margin, clear of the round corner.
-        let left = max(margin, system.origins[0].x)
+        let left = max(top, system.origins[0].x)
         for (button, origin) in zip(buttons, system.origins) {
-            button.setFrameOrigin(centred ? NSPoint(x: left + origin.x - system.origins[0].x, y: margin) : origin)
+            button.setFrameOrigin(centred ? NSPoint(x: left + origin.x - system.origins[0].x, y: height - size - top) : origin)
         }
     }
 }
