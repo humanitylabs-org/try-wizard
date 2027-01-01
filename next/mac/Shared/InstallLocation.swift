@@ -20,6 +20,39 @@ enum WizardInstallLocation {
     /// Update phases that still point at the running copy (WizardUpdater's transaction.json).
     static let updateInFlightPhases: Set<String> = ["prepared", "installing", "guest-activating"]
 
+    /// Runs detached and brings the app back (try-wizard#488): `sh -c script wizard-reopen <app> <pid>...` waits (up to
+    /// 150 s: an old Host stops WizardOS cleanly, and its quit allows 90 s) for every pid to exit, then opens <app> and
+    /// looks whether it runs. Right after a quit macOS can still count the old copy as running; it then sends the open
+    /// to a process that is gone (-600, procNotFound), starts nothing, and `open` still exits 0, so only the running
+    /// process counts. It opens again until that is there, for about 15 s. `open` (never `-n`) only brings a running app
+    /// forward, so this can't start a second copy. -128: a person pressed Cancel on macOS's question; don't ask again.
+    static let reopenScript = """
+    app=$1; shift
+    t=0
+    while [ $t -lt 750 ]; do
+      a=0
+      for p in "$@"; do /bin/kill -0 "$p" 2>/dev/null && a=1; done
+      [ $a = 0 ] && break
+      /bin/sleep 0.2; t=$((t+1))
+    done
+    n=0
+    while [ $n -lt 15 ]; do
+      n=$((n+1))
+      said=$(/usr/bin/open "$app" 2>&1)
+      k=0
+      while [ $k -lt 5 ]; do
+        if /bin/ps -xwwo comm= | /usr/bin/grep -qF "/${app##*/}/Contents/MacOS/"; then
+          [ $n = 1 ] || /usr/bin/logger -t wizard-reopen "WizardOS came back at open $n"
+          exit 0
+        fi
+        /bin/sleep 0.2; k=$((k+1))
+      done
+      case "$said" in *"error -128"*) break ;; esac
+    done
+    /usr/bin/logger -t wizard-reopen "WizardOS did not come back after $n opens: $said"
+    exit 1
+    """
+
     struct Facts: Equatable {
         /// The running app bundle (Bundle.main.bundleURL; a translocated path when Gatekeeper moved it).
         var bundle: URL

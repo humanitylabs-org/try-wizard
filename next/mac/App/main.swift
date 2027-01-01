@@ -934,13 +934,9 @@ enum WizardBundleRelaunch {
             return false
         }
         // Reopen from the new path once this process has gone, so only one copy ever runs.
-        let reopen = Process()
-        reopen.executableURL = URL(fileURLWithPath: "/bin/sh")
-        reopen.arguments = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; exec /usr/bin/open \"$2\"",
-                            "wizard-reopen", String(me), target.path]
-        do { try reopen.run() } catch {
+        guard reopen(target, after: [me]) else {
             // Can't reopen: put the app back where it was and carry on under the old name.
-            NSLog("Wizard: couldn't reopen as \(target.lastPathComponent) (\(error)); keeping the old name")
+            NSLog("Wizard: couldn't reopen as \(target.lastPathComponent); keeping the old name")
             if !WizardBundleName.rename(target, to: bundle) { NSLog("Wizard: couldn't move the app back to \(bundle.path)") }
             return false
         }
@@ -948,13 +944,16 @@ enum WizardBundleRelaunch {
         exit(0)
     }
 
-    /// Opens `target` once this process has gone, so only one copy ever runs. False when that can't be arranged.
-    static func reopen(_ target: URL, after me: Int32) -> Bool {
+    /// Opens `target` once every process in `pids` (this one included) has gone, so only one copy ever runs, and tries
+    /// again when macOS refuses (WizardInstallLocation.reopenScript, try-wizard#488). False when that can't be arranged.
+    static func reopen(_ target: URL, after pids: [Int32]) -> Bool {
         let reopen = Process()
         reopen.executableURL = URL(fileURLWithPath: "/bin/sh")
-        reopen.arguments = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; exec /usr/bin/open \"$2\"",
-                            "wizard-reopen", String(me), target.path]
-        do { try reopen.run(); return true } catch { return false }
+        reopen.arguments = ["-c", WizardInstallLocation.reopenScript, "wizard-reopen", target.path] + pids.map { String($0) }
+        do { try reopen.run(); return true } catch {
+            NSLog("Wizard: couldn't start the reopen of \(target.path): \(error)")
+            return false
+        }
     }
 
     /// One copy only (Miguel, 18 Dec 2026; Jan, 21 Dec 2026): a launch from /Applications or ~/Applications retires
@@ -987,7 +986,7 @@ enum WizardBundleRelaunch {
             updatePhase: WizardUpdate.json(WizardUpdate.journal)["phase"] as? String)
         let decision = WizardInstallLocation.homeCopies(facts)
         if case .open(let newer) = decision {
-            guard reopen(newer, after: me) else { return false }
+            guard reopen(newer, after: [me]) else { return false }
             NSLog("Wizard: \(newer.path) is newer than \(bundle.path); opening it instead")
             exit(0)
         }
@@ -1011,15 +1010,10 @@ enum WizardBundleRelaunch {
                 return false
             }
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: retryKey)
-            let pids = running.map { String($0.processIdentifier) }
+            let pids = running.map(\.processIdentifier)
             running.forEach { $0.terminate() }
-            let wait = Process()
-            wait.executableURL = URL(fileURLWithPath: "/bin/sh")
-            // Up to 150 s: the old Host stops WizardOS cleanly (its quit allows 90 s) before it exits.
-            wait.arguments = ["-c", "t=0; while [ $t -lt 750 ]; do a=0; for p in \"$@\"; do /bin/kill -0 \"$p\" 2>/dev/null && a=1; done; [ $a = 0 ] && break; /bin/sleep 0.2; t=$((t+1)); done; exec /usr/bin/open \"$0\"",
-                              bundle.path] + pids + [String(me)]
-            do { try wait.run() } catch { return false }
-            NSLog("Wizard: asked an older WizardOS to quit (pids \(pids.joined(separator: ","))); reopening from \(bundle.path)")
+            guard reopen(bundle, after: pids + [me]) else { return false }
+            NSLog("Wizard: asked an older WizardOS to quit (pids \(pids.map { String($0) }.joined(separator: ","))); reopening from \(bundle.path)")
             exit(0)
         }
         UserDefaults.standard.removeObject(forKey: retryKey)
@@ -1060,7 +1054,7 @@ enum WizardBundleRelaunch {
                 systemApplications: URL(fileURLWithPath: "/Applications", isDirectory: true)),
            !NSRunningApplication.runningApplications(withBundleIdentifier: WizardShared.appBundleID).contains(where: { $0.processIdentifier != me }),
            WizardBoundedProcess.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", original.path], timeout: 30).status == 0,
-           reopen(original, after: me) {
+           reopen(original, after: [me]) {
             NSLog("Wizard: translocated copy of \(original.path); approved it and reopening from there")
             exit(0)
         }
@@ -1078,7 +1072,7 @@ enum WizardBundleRelaunch {
         case .stay:
             return false
         case .open(let installed):
-            guard reopen(installed, after: me) else { return false }
+            guard reopen(installed, after: [me]) else { return false }
             NSLog("Wizard: \(installed.path) is already installed (build \(facts.installedBuild ?? 0)); opening it instead of \(bundle.path)")
             exit(0)
         case .install(let dest):
@@ -1096,7 +1090,7 @@ enum WizardBundleRelaunch {
                 NSLog("Wizard: couldn't install into \(dest.path); running from \(bundle.path)")
                 return false
             }
-            guard reopen(dest, after: me) else {
+            guard reopen(dest, after: [me]) else {
                 NSLog("Wizard: installed \(dest.path) but couldn't reopen it; running from \(bundle.path)")
                 return false
             }
