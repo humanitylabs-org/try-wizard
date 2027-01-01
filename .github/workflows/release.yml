@@ -228,7 +228,7 @@ jobs:
           hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$dmg" >/dev/null
           app=$(find "$mnt" -maxdepth 1 -name '*.app' -print -quit)
           check "$app"
-          hdiutil detach "$mnt" >/dev/null
+          hdiutil detach "$mnt" >/dev/null || echo "::warning::the DMG's disk stays busy; its contents are checked"
           unz=$(mktemp -d)
           ditto -x -k "$zip" "$unz"
           check "$(find "$unz" -maxdepth 1 -name '*.app' -print -quit)"
@@ -423,7 +423,8 @@ jobs:
           osha=$(shasum -a 256 "$dmg" | cut -d' ' -f1); obytes=$(stat -f %z "$dmg")
           src=$(mktemp -d); mnt=$(mktemp -d)
           hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "$dmg" >/dev/null
-          ditto "$mnt" "$src/root"; hdiutil detach "$mnt" >/dev/null
+          ditto "$mnt" "$src/root"
+          hdiutil detach "$mnt" >/dev/null || { echo "::warning::the DMG's disk stays busy; its copy is complete"; mnt=$(mktemp -d); }
           inner="$src/root/WizardOS.app"
           [[ -d "$inner" && -L "$src/root/Applications" ]] || { echo "::error::the DMG has no WizardOS.app and Applications link"; ls -la "$src/root"; exit 1; }
           rm -rf "$inner"; ditto "$app" "$inner"
@@ -435,13 +436,21 @@ jobs:
             rm -f "$rw"; sleep 15
           done
           # The disk icon: the app's own icon, copied into the mounted image (0.8.87 lost a -srcfolder copy of it).
-          hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$mnt" "$rw" >/dev/null
+          disk=$(hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$mnt" "$rw" | awk '/^\/dev\/disk/ && !d { d = $1 } END { print d }')
           [[ -f "$mnt/.VolumeIcon.icns" ]] || cp "$inner/Contents/Resources/Wizard.icns" "$mnt/.VolumeIcon.icns"
           SetFile -a C "$mnt" 2>/dev/null \
             || xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$mnt"
           echo "DMG volume: $(ls -A "$mnt" | tr '\n' ' '); FinderInfo $(xattr -px com.apple.FinderInfo "$mnt" 2>/dev/null | tr -d ' \n' | cut -c1-24)"
           [[ -s "$mnt/.VolumeIcon.icns" ]] || { echo "::error::the DMG has no .VolumeIcon.icns"; exit 1; }
-          sync; hdiutil detach "$mnt" >/dev/null || hdiutil detach "$mnt" -force >/dev/null
+          # By disk, never by folder: when only the eject fails ("Resource busy") the folder is no mount any more, and every
+          # retry by folder fails (try-wizard#496; as detach_image in next/mac/tools/dmg-window.sh).
+          sync; force=""
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            (( attempt < 4 )) || force=-force
+            hdiutil detach "$disk" $force >/dev/null && break
+            (( attempt < 10 )) || { echo "::error::$disk stays busy, so the DMG can't be compressed"; exit 1; }
+            sleep 3
+          done
           hdiutil convert -quiet "$rw" -format UDZO -o "$dmg"; rm -f "$rw"
           codesign --force --timestamp --sign "$ID" --keychain "$kc" "$dmg"
           notary "$dmg"
