@@ -23,10 +23,16 @@ enum WizardDragRegions {
         var header: CGRect = .zero
         /// Every control in the bar's box, in CSS px.
         var controls: [CGRect] = []
+        /// False on a page without Wizard's top bar: `header` is then a plain strip to move the window by.
+        var hasBar = true
     }
 
-    /// The window's own buttons (close, minimise, zoom) and their hover target, in view points: never the strip's.
-    static func inWindowButtons(_ point: CGPoint) -> Bool { point.x < 96 && point.y < 32 }
+    /// The corner that belongs to the window's own buttons (close, minimise, zoom) and their hover target, in view
+    /// points: never the strip's. It grows with buttons that sit lower in a zoomed-in bar (try-wizard#483).
+    static let buttonCorner = CGSize(width: 96, height: 32)
+    static func buttonCorner(reaching right: CGFloat, _ bottom: CGFloat) -> CGSize {
+        CGSize(width: max(buttonCorner.width, right + 6), height: max(buttonCorner.height, bottom + 6))
+    }
 
     /// Reads one `chrome.regions` report. Nil when it is not a report of a strip at the top of the page.
     static func parse(_ params: [String: Any]) -> Regions? {
@@ -37,13 +43,15 @@ enum WizardDragRegions {
         guard let header = rect(params["header"]), let list = params["controls"] as? [Any] else { return nil }
         // Only the top header may move the window, never the desktop or a composer.
         guard header.minY >= 0, header.minY < 2, header.height <= 100 else { return nil }
-        return Regions(header: header, controls: list.prefix(maxControls).compactMap(rect))
+        return Regions(header: header, controls: list.prefix(maxControls).compactMap(rect),
+                       hasBar: params["bar"] as? Bool ?? true)
     }
 
     /// True when a mouse-down at `point` (view points, origin top left) should move the window. The page's CSS px are
     /// view points divided by the page zoom.
-    static func drags(_ regions: Regions, at point: CGPoint, pageZoom: CGFloat, viewSize: CGSize) -> Bool {
-        if inWindowButtons(point) { return false }
+    static func drags(_ regions: Regions, at point: CGPoint, pageZoom: CGFloat, viewSize: CGSize,
+                      buttons: CGSize = buttonCorner) -> Bool {
+        if point.x < buttons.width && point.y < buttons.height { return false }
         let zoom = pageZoom > 0 && pageZoom.isFinite ? pageZoom : 1
         let p = CGPoint(x: point.x / zoom, y: point.y / zoom)
         let page = CGRect(x: 0, y: 0, width: viewSize.width / zoom, height: viewSize.height / zoom)
@@ -78,7 +86,7 @@ enum WizardDragRegions {
           for (const e of (bar || document).querySelectorAll(OWN))
             if (e.getClientRects().length && e.getBoundingClientRect().top < bottom) controls.push(rect(e));
         }
-        window.webkit.messageHandlers.wizardNative.postMessage({method:'chrome.regions',params:{header,controls}});
+        window.webkit.messageHandlers.wizardNative.postMessage({method:'chrome.regions',params:{header,controls,bar:!!bar}});
       };
       // RAF can be suspended while the native window is occluded/headless.
       // Geometry is an input contract and must not depend on compositor frames.

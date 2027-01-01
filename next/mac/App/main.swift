@@ -770,6 +770,8 @@ final class WizardDragView: NSView {
     var regions = WizardDragRegions.Regions()
     var header: CGRect { regions.header }
     var controls: [CGRect] { regions.controls }
+    /// The window buttons' corner, where they are now (WizardWindowButtons).
+    var buttonCorner = WizardDragRegions.buttonCorner
     private(set) var dragCount = 0
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -778,10 +780,11 @@ final class WizardDragView: NSView {
         guard let owner, owner.window?.styleMask.contains(.fullScreen) == false else { return nil }
         let p = convert(point, from: superview)
         // Keep the native traffic lights and their hover target untouched.
-        if WizardDragRegions.inWindowButtons(p) { return nil }
+        if p.x < buttonCorner.width && p.y < buttonCorner.height { return nil }
         if !owner.overlay.isHidden { return p.y < 28 ? self : nil }
         guard owner.isTrustedDocument,
-              WizardDragRegions.drags(regions, at: p, pageZoom: owner.web.pageZoom, viewSize: bounds.size) else { return nil }
+              WizardDragRegions.drags(regions, at: p, pageZoom: owner.web.pageZoom, viewSize: bounds.size,
+                                      buttons: buttonCorner) else { return nil }
         return self
     }
     override func mouseDown(with event: NSEvent) {
@@ -1386,7 +1389,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                                      dragView.bottomAnchor.constraint(equalTo: web.bottomAnchor)])
         // Last, so the update card lies over the page and the app's own screens (try-wizard#482).
         let card = WizardUpdater.shared.view
-        overlay.onCover = { card.pageCovered = $0 }
+        overlay.onCover = { [weak self] in card.pageCovered = $0; self?.placeWindowButtons() }
         card.pageCovered = !overlay.isHidden
         card.onExtent = { [weak self] bottom in self?.stackTop?.constant = max(24, bottom + 12) }
         WizardUpdater.shared.attach(to: root)
@@ -1521,6 +1524,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         progress.isHidden = !spinning
         if let p { progress.isIndeterminate = false; progress.doubleValue = p * 100 }
         else { progress.isIndeterminate = true; progress.startAnimation(nil) }
+        placeWindowButtons()
         buttons.forEach { $0.removeFromSuperview() }
         buttons = actions.enumerated().map { i, a in
             let b: NSButton
@@ -2436,6 +2440,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         documentGeneration &+= 1
         WizardUpdater.shared.view.pageLoadStarted()   // a new document gets the update card unless it claims the notice too
         WizardNowPlayingCenter.shared.reset()
+        if !isTrustedDocument { windowButtons.forget(); placeWindowButtons() }
         // Setup keeps its window size; the Wizard it finishes on opens filling the screen, once (WizardWindowFill).
         let onSetup = web.url?.scheme == WizardEarlySetup.scheme || showsLocalSetup
         if committedSetup, !onSetup, isTrustedDocument, let window { WizardWindowFill.afterSetup(window) }
@@ -2793,6 +2798,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     /// Tells Wizard UX where the window buttons are (see WizardTitleBarInset), on every Wizard page (try-wizard#319).
     func publishTitleBarInset() {
         guard isTrustedDocument, let window else { return }
+        placeWindowButtons()
         let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap { window.standardWindowButton($0) }
             .filter { !$0.isHidden }
         let frames = buttons.map { $0.convert($0.bounds, to: nil) }
@@ -2803,11 +2809,24 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
                                              windowHeight: window.frame.height, pageZoom: web.pageZoom, fullScreen: fullScreen)
         web.evaluateJavaScript(WizardTitleBarInset.script(left: left, top: top))
     }
+    let windowButtons = WizardWindowButtons()
+    /// Puts the window buttons where this moment's top bar wants them: macOS's own places on one of the app's own
+    /// screens. "Connecting…" is a page loading, so the buttons wait where they are.
+    func placeWindowButtons() {
+        guard let window, let close = window.standardWindowButton(.closeButton), let zoom = window.standardWindowButton(.zoomButton) else { return }
+        let ownScreen = !overlay.isHidden && progress.isHidden
+        windowButtons.place(in: window, bar: ownScreen ? 0 : windowButtons.bar(of: web, zoom: web.pageZoom, in: window))
+        dragView.buttonCorner = WizardDragRegions.buttonCorner(reaching: zoom.convert(zoom.bounds, to: nil).maxX,
+                                                               window.frame.height - close.convert(close.bounds, to: nil).minY)
+    }
     /// The page's title-bar report (CSS px, see WizardDragRegions); only the top header may move the window.
     func updateDragRegions(_ params: [String: Any]) {
         guard let regions = WizardDragRegions.parse(params) else { return }
         dragView.regions = regions
         WizardUpdater.shared.view.pageBarHeight = regions.header.maxY * web.pageZoom
+        // A hidden bar (a full-screen chat) reports no height: the buttons stay where they are.
+        guard regions.header.height > 0 else { return }
+        windowButtons.report(regions.hasBar ? regions.header.height : nil) { [weak self] in self?.publishTitleBarInset() }
     }
 }
 
@@ -3282,14 +3301,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Closing the window keeps Wizard in the menu bar (Wizard key, search, meeting detection keep working).
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func windowDidResize(_ notification: Notification) {
+        controller.placeWindowButtons()   // at once: AppKit puts them back while it lays the title bar out
         DispatchQueue.main.async { [weak self] in
             guard let self, self.controller.isTrustedDocument else { return }
             self.controller.web.evaluateJavaScript("window.dispatchEvent(new Event('resize'))")
             self.controller.publishTitleBarInset()
         }
     }
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        if let window = controller.window { controller.windowButtons.willEnterFullScreen(window) }
+    }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        controller.windowButtons.didLeaveFullScreen(); controller.placeWindowButtons()
+    }
     func windowDidEnterFullScreen(_ notification: Notification) { controller.publishTitleBarInset() }
-    func windowDidExitFullScreen(_ notification: Notification) { controller.publishTitleBarInset() }
+    func windowDidExitFullScreen(_ notification: Notification) { controller.windowButtons.didLeaveFullScreen(); controller.placeWindowButtons(); controller.publishTitleBarInset() }
     func windowWillClose(_ notification: Notification) {
         // An app's own window (try-wizard#147) keeps WizardOS in the Dock and in ⌘Tab.
         DispatchQueue.main.async { if !WizardAppWindows.shared.anyVisible { NSApp.setActivationPolicy(.accessory) } }
