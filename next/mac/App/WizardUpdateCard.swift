@@ -40,6 +40,7 @@ import AppKit
     /// The card's lower edge measured from the window's top, 0 while it is hidden: the app's own screens start their
     /// text below it when they would otherwise reach under it.
     var onExtent: (CGFloat) -> Void = { _ in }
+    var bottomEdge: CGFloat { isHidden ? 0 : (top?.constant ?? 0) + fittingSize.height }
 
     /// A new page replaced the last one and has claimed nothing yet.
     func pageLoadStarted() {
@@ -59,14 +60,14 @@ import AppKit
     }
     private func endGrace() { grace?.invalidate(); grace = nil }
 
-    func attach(to root: NSView) {
+    func attach(to root: NSView, describedAs name: String = "Wizard for Mac update") {
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         let shadow = NSShadow()
         shadow.shadowColor = NSColor.black.withAlphaComponent(0.35); shadow.shadowBlurRadius = 14
         shadow.shadowOffset = NSSize(width: 0, height: -4)
         self.shadow = shadow
-        setAccessibilityElement(true); setAccessibilityRole(.group); setAccessibilityLabel("Wizard for Mac update")
+        setAccessibilityElement(true); setAccessibilityRole(.group); setAccessibilityLabel(name)
 
         label.font = .systemFont(ofSize: 12); label.textColor = .labelColor
         label.maximumNumberOfLines = 0
@@ -100,7 +101,7 @@ import AppKit
         row.isHidden = action.isHidden && later.isHidden
         top?.constant = max(Self.topBar, pageBarHeight) + Self.gap
         isHidden = !noticeOn || grace != nil || (pageNotices && !pageCovered)
-        onExtent(isHidden ? 0 : (top?.constant ?? 0) + fittingSize.height)
+        onExtent(bottomEdge)
     }
 
     /// The app pins its windows to dark, so the card reads the Mac's own Light/Dark setting, like a notification.

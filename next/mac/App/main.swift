@@ -1385,8 +1385,14 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
         let card = WizardUpdater.shared.view
         overlay.onCover = { [weak self] in card.pageCovered = $0; self?.placeWindowButtons() }
         card.pageCovered = !overlay.isHidden
-        card.onExtent = { [weak self] bottom in self?.stackTop?.constant = max(24, bottom + 12) }
+        // The encryption card (try-wizard#494) sits under the update card, or in its place while that one is hidden.
+        let encryption = WizardEncryptionNotice.shared
+        card.onExtent = { encryption.card.pageBarHeight = max(card.pageBarHeight, $0) }
+        encryption.card.onExtent = { [weak self] bottom in
+            self?.stackTop?.constant = max(24, (bottom > 0 ? bottom : card.bottomEdge) + 12)
+        }
         WizardUpdater.shared.attach(to: root)
+        encryption.attach(to: root)
         // WKWebView / transparent native chrome can win ordinary view routing.
         // Intercept only this window's authenticated blank header mouseDown;
         // controls, desktop content and other windows retain normal AppKit input.
@@ -1702,6 +1708,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
 
     func begin() {
         clearLocalVoice()
+        WizardEncryptionNotice.shared.check()   // another Wizard, drive or shared folder may have been chosen
         homeURL = nil; resolvedOrigins = []
         guard let backend = Store.active else { showChooser(); return }
         switch backend.kind {
@@ -1846,6 +1853,7 @@ final class WizardWindowController: NSWindowController, WKNavigationDelegate, WK
     /// from the download feed (the numbers the installer checks), then Install, or Change location.
     func showInstallReady(feed: OSInstaller.Feed? = nil) {
         clearLocalVoice()
+        if feed == nil { WizardEncryptionNotice.shared.check() }   // Change location may have picked another drive
         let drive = WizardInstallReady.driveName(of: WizardShared.supportDir) ?? "this Mac"
         showOverlay(WizardInstallReady.title,
                     WizardInstallReady.text(drive: drive, installBytes: feed?.totalInstallBytes,
@@ -3745,6 +3753,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                     "frame": NSStringFromRect(controller.window?.frame ?? .zero),
                                     "localVoice": controller.localVoiceQAState,
                                     "updateNotice": WizardUpdater.shared.view.qaState,
+                                    "encryptionNotice": WizardEncryptionNotice.shared.card.qaState,
                                     "webTop": controller.web.superview.map { $0.bounds.maxY - controller.web.frame.maxY } ?? 0,
                                     "backends": Store.backends.map { $0.name }, "active": Store.activeIndex]
             if let d = try? JSONSerialization.data(withJSONObject: s, options: .prettyPrinted) {
