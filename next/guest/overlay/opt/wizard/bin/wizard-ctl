@@ -155,7 +155,7 @@ PY
   host-disk)
     D=${WIZARD_HOST_RUN:-/run/wizard-host}   # (the override is the test's)
     if [[ "$arg1" == - && -z "$arg2" ]]; then rm -f $D/disk.json; echo '{"ok": true}'
-    elif [[ "$arg1" =~ ^[A-Za-z0-9+/]{2,4096}={0,2}$ && -z "$arg2" ]]; then
+    elif [[ "$arg1" =~ ^[A-Za-z0-9+/]+={0,2}$ && ${#arg1} -le 4096 && -z "$arg2" ]]; then
       # Only the fields the App Manager knows are kept, each with the type it expects.
       python3 - "$arg1" $D <<'PY' 2>/dev/null || echo '{"error": "not the disk facts of a Mac"}'
 import base64, json, os, sys
