@@ -235,5 +235,56 @@ class SilentWindowIsDiagnosed(unittest.TestCase):
         self.assertLess(body.index('rm -f /tmp/wizard-mvp-qa-state.json'), body.index('open "$APP"'))
 
 
+WAKING = 'False | Waking up your Wizard… | Starting WizardOS. If macOS asks about a folder, click Allow. | '
+SHARED = 'False | Choose your shared folder | Documents, images and audio you save.\n\nFolder: ~/Wizard | '
+WELCOME = 'False | Welcome to WizardOS | Your own Wizard. | '
+UP = 'True | Waking up your Wizard… |  | http://127.0.0.1:48030/'
+
+
+class OnlyARealPromptIsAnswered(unittest.TestCase):
+    """files-folder restarts an installed WizardOS, so answering the boot line (or a relaunch) looped (try-wizard#424)."""
+
+    def launch(self, tag, start_mode, states):
+        src = CHECK.read_text()
+        start = src.find('# answer_prompts:')
+        start = src.index('launch_window() {') if start < 0 else start
+        code = src[start:src.index('\necho "== launch, On this Mac')]
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / 'n').write_text('0')
+            for i, s in enumerate(states):
+                (d / f's{i}').write_text(s)
+            # The window already sits past the one-minute mark (T0 is 100 s ago); each look shows the next state. The
+            # app's state file path is made one that exists, so the window counts as answering.
+            code = code.replace('/tmp/wizard-mvp-qa-state.json', str(d / 'state.json'))
+            script = f'''
+START_MODE="{start_mode}"; APP=x; EV={d}; AS={d}; ROLLBACK_SEEN=""
+now() {{ python3 -c "import time;print(time.time()-100)"; }}
+since() {{ echo 1; }}; sleep() {{ :; }}; open() {{ :; }}; fmw_until() {{ :; }}; snap() {{ :; }}; diagnose() {{ :; }}
+qa() {{ echo "$1" >> {d}/asked; }}
+state() {{ echo '{{}}' > {d}/state.json; n=$(cat {d}/n); echo $((n+1)) > {d}/n; cat {d}/s$n; }}
+touch {d}/asked
+{code}
+launch_window {tag} >/dev/null
+echo "BOOT_OK=$BOOT_OK"
+'''
+            r = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=60)
+            self.assertIn('BOOT_OK=yes', r.stdout, r.stdout + r.stderr)
+            return (d / 'asked').read_text().split()
+
+    def test_a_relaunch_answers_nothing(self):
+        self.assertEqual(self.launch(9, 'from zero', [WAKING, WAKING, WAKING, UP]), [])
+
+    def test_the_saved_mac_start_never_restarts_wizardos(self):
+        self.assertEqual(self.launch(1, 'from the saved installed Mac (disk 1)', [WAKING, WAKING, UP]), ['choose-this-mac'])
+
+    def test_a_new_mac_is_answered_once(self):
+        self.assertEqual(self.launch(1, 'from zero', [WAKING, WAKING, UP]), ['choose-this-mac', 'files-folder'])
+
+    def test_a_real_prompt_is_still_answered(self):
+        self.assertEqual(self.launch(9, 'from zero', [SHARED, UP]), ['choose-this-mac', 'files-folder'])
+        self.assertEqual(self.launch(9, 'from zero', [WELCOME, UP]), ['choose-this-mac'])
+
+
 if __name__ == '__main__':
     unittest.main()
