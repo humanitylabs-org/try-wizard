@@ -41,23 +41,43 @@ elif tool == "hdiutil":
         shutil.rmtree(d, ignore_errors=True); copy(args[args.index("-srcfolder") + 1], d)
         img.write_text(json.dumps({"volname": args[args.index("-volname") + 1], "format": args[args.index("-format") + 1]}))
     elif op == "convert":
-        src = args[2]; dst = pathlib.Path(args[args.index("-o") + 1]); d = pathlib.Path(str(dst) + ".d")
+        src = args[2]
+        state = pathlib.Path(os.environ["DMG_TEST_LOG"] + ".disks")
+        if state.exists() and any(d["img"] == src for d in json.loads(state.read_text())):
+            sys.exit("hdiutil: convert failed - Resource temporarily unavailable")
+        dst = pathlib.Path(args[args.index("-o") + 1]); d = pathlib.Path(str(dst) + ".d")
         shutil.rmtree(d, ignore_errors=True); copy(src + ".d", d)
         meta = json.loads(pathlib.Path(src).read_text()); meta["format"] = args[args.index("-format") + 1]
         meta["custom_icon"] = pathlib.Path(src + ".d", ".custom-icon-flag").exists()
         dst.write_text(json.dumps(meta))
-    elif op == "attach":
-        mnt = pathlib.Path(args[args.index("-mountpoint") + 1]); img = args[-1]
-        mnt.mkdir(parents=True, exist_ok=True); copy(img + ".d", mnt)
-        pathlib.Path(os.environ["DMG_TEST_LOG"] + ".mounts").open("a").write(f"{mnt}\t{img}\n")
-    elif op == "detach":
-        mnt = pathlib.Path(args[1])
-        for line in pathlib.Path(os.environ["DMG_TEST_LOG"] + ".mounts").read_text().splitlines():
-            m, img = line.split("\t")
-            if m == str(mnt):
-                d = pathlib.Path(img + ".d"); shutil.rmtree(d); copy(mnt, d)
-        for c in list(mnt.iterdir()):
-            c.unlink() if c.is_symlink() or not c.is_dir() else shutil.rmtree(c)
+    elif op in ("attach", "detach"):
+        # Like macOS: one /dev/diskN per attached image; detach takes the disk, or the folder while it is a mount.
+        # DMG_TEST_BUSY="<which attach>:<tries>" lets that detach unmount the volume and then fail to eject it.
+        state = pathlib.Path(os.environ["DMG_TEST_LOG"] + ".disks")
+        disks = json.loads(state.read_text()) if state.exists() else []
+        if op == "attach":
+            mnt = pathlib.Path(args[args.index("-mountpoint") + 1]); img = args[-1]
+            mnt.mkdir(parents=True, exist_ok=True); copy(img + ".d", mnt)
+            dev = f"/dev/disk{len(disks) + 4}"
+            which, tries = os.environ.get("DMG_TEST_BUSY", "0:0").split(":")
+            disks.append({"dev": dev, "mnt": str(mnt), "img": img, "busy": int(tries) if int(which) == len(disks) + 1 else 0})
+            print(f"{dev}          \tGUID_partition_scheme          \t\n{dev}s1        \tApple_HFS                      \t{mnt}")
+        else:
+            disk = next((d for d in disks if args[1] in (d["dev"], d["mnt"])), None)
+            if disk is None:
+                sys.exit("hdiutil: detach failed - No such file or directory")
+            if disk["mnt"]:
+                mnt = pathlib.Path(disk["mnt"]); d = pathlib.Path(disk["img"] + ".d"); shutil.rmtree(d); copy(mnt, d)
+                for c in list(mnt.iterdir()):
+                    c.unlink() if c.is_symlink() or not c.is_dir() else shutil.rmtree(c)
+            if disk["busy"]:
+                disk["busy"] -= 1; disk["mnt"] = None
+                state.write_text(json.dumps(disks))
+                print(f"hdiutil: couldn't eject \"{disk['dev'][5:]}\" - Resource busy", file=sys.stderr); sys.exit(16)
+            disk.update(dev=None, mnt=None, img=None)
+        state.write_text(json.dumps(disks))
+elif tool == "lsof":
+    print("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nmds_stores 311 root 9r BLK 1,9 0t0 700 " + args[0])
 elif tool == "SetFile":
     assert args[:2] == ["-a", "C"], args
     pathlib.Path(args[2], ".custom-icon-flag").write_text("C")
@@ -137,7 +157,7 @@ class HelperRun(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.bin = self.root / 'bin'; self.bin.mkdir()
         fake = self.bin / 'fake-tool'; fake.write_text(f'#!{sys.executable}\n' + FAKE); fake.chmod(0o755)
-        for tool in ('ditto', 'hdiutil', 'osascript', 'tiffutil', 'sync', 'SetFile'):
+        for tool in ('ditto', 'hdiutil', 'osascript', 'tiffutil', 'sync', 'SetFile', 'lsof', 'sleep'):
             (self.bin / tool).symlink_to(fake)
         self.stage = self.root / 'stage'; self.stage.mkdir()
         (self.stage / 'WizardOS.app/Contents').mkdir(parents=True)
@@ -203,6 +223,35 @@ class HelperRun(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('.VolumeIcon.icns', self.contents(out))
         self.assertEqual(Path(str(out) + '.d/.VolumeIcon.icns').read_bytes(), b'icns')
+
+    PLAIN = ['.VolumeIcon.icns', '.custom-icon-flag', 'Applications', 'WizardOS.app']
+    ARRANGED = sorted(PLAIN + ['.DS_Store', '.background'])
+
+    def test_a_disk_busy_for_a_moment_still_gives_the_arranged_dmg(self):
+        """try-wizard#496: detach unmounts, then can't eject ("Resource busy"). Asking again by mount folder can never
+        work ("No such file or directory"), so the build ended with exit 1 and no message. Any of the 3 images."""
+        for which in '123':
+            with self.subTest(image=which):
+                r, out = self.run_helper(DMG_TEST_BUSY=f'{which}:2')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.contents(out), self.ARRANGED)
+                self.assertIn('(attempt 2): hdiutil: couldn\'t eject', r.stderr)
+                self.assertIn('Resource busy; held by: mds_stores (pid 311)', r.stderr)
+                self.assertNotIn('::warning::', r.stderr)
+                Path(str(self.log) + '.disks').unlink()
+
+    def test_a_disk_that_never_lets_go_still_gives_a_dmg(self):
+        want = {'1': (self.PLAIN, 'the arranged image stays busy; making a plain DMG'),
+                '2': (self.ARRANGED, 'the arranged image stays busy; its copy is complete'),
+                '3': (self.ARRANGED, 'the final image stays busy; making the DMG without its own disk icon')}
+        for which, (names, warning) in want.items():
+            with self.subTest(image=which):
+                r, out = self.run_helper(DMG_TEST_BUSY=f'{which}:99')
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.contents(out), names)
+                self.assertEqual(json.loads(out.read_text())['format'], 'UDZO')
+                self.assertIn('::warning::dmg-window: ' + warning, r.stderr)
+                Path(str(self.log) + '.disks').unlink()
 
     def test_refuses_a_stage_without_the_app_or_the_applications_link(self):
         (self.stage / 'Applications').unlink()

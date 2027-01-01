@@ -8,7 +8,8 @@
 # How: a read-write image of STAGE_DIR (plus .background/) is mounted, Finder arranges its window over AppleScript
 # and writes the volume's .DS_Store, then the image is compressed to UDZO. Finder can't always be scripted (no GUI
 # session, Automation not allowed, AppleEvent timeouts on busy CI Macs): the layout is retried, and if it still fails
-# the DMG is made anyway, plain, with a warning. A release never fails on the window's looks.
+# the DMG is made anyway, plain, with a warning. A release never fails on the window's looks. The same goes for a
+# mounted image macOS won't let go of (detach_image, try-wizard#496).
 # DMG_WINDOW=0 skips Finder (plain DMG). The notarize job in .github/workflows/release.yml runs no project code; it
 # keeps this layout because it copies the whole volume (.DS_Store, .background, .VolumeIcon.icns and the Applications
 # link) into its rebuild and makes the DMG the same way as make_dmg below (UDRW, custom-icon flag, convert to UDZO).
@@ -27,12 +28,42 @@ APP_NAME="WizardOS.app" APPS_NAME="Applications"
 CUSTOM_ICON_FINDERINFO=0000000000000000040000000000000000000000000000000000000000000000
 
 warn() { echo "::warning::dmg-window: $*" >&2; }
-work=$(mktemp -d "${TMPDIR:-/tmp}/dmg-window.XXXXXX"); mnt="$work/mnt"; mounted=0
+work=$(mktemp -d "${TMPDIR:-/tmp}/dmg-window.XXXXXX"); mnt="$work/mnt"
+dev=""     # the disk (/dev/diskN) of the image attached right now
+stuck=""   # disks that would not detach: tried once more at the end
 cleanup() {
-  (( mounted )) && { hdiutil detach "$mnt" -quiet || hdiutil detach "$mnt" -force -quiet || true; }
-  rm -rf "$work"
+  local d
+  for d in $dev $stuck; do hdiutil detach "$d" -force >/dev/null 2>&1 || warn "$d is still attached"; done
+  rm -rf "$work" || true
 }
 trap cleanup EXIT
+
+attach_image() { # $@ hdiutil attach arguments; sets dev
+  local table
+  table=$(hdiutil attach "$@") || return 1
+  dev=$(awk '/^\/dev\/disk/ { print $1; exit }' <<<"$table")
+  [[ -n $dev ]] || { echo "dmg-window: hdiutil attach named no disk: $table" >&2; return 1; }
+}
+holders() { # $1 disk: which processes have it, or a file on its volumes, open
+  local found
+  found=$( { sudo -n lsof "$1" "$1"s* "/dev/r${1#/dev/}"* || lsof "$1" "$1"s* "/dev/r${1#/dev/}"*; } 2>/dev/null \
+    | awk '$2 ~ /^[0-9]+$/ && !seen[$2]++ { printf "%s%s (pid %s)", sep, $1, $2; sep = ", " }') || true
+  echo "${found:-no process shows it open}"
+}
+# Detaches the attached image by its disk, never by its mount folder: detach unmounts first and ejects second, and
+# when only the eject fails ("couldn't eject - Resource busy", now and then on GitHub's Macs) the folder is no mount any
+# more, so every retry by folder fails with "No such file or directory" (try-wizard#496). Forced from the 4th try on.
+detach_image() {
+  local attempt said force=""
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    (( attempt > 3 )) && force=-force
+    if said=$(hdiutil detach "$dev" $force 2>&1); then dev=""; return 0; fi
+    echo "dmg-window: could not detach $dev (attempt $attempt): $said; held by: $(holders "$dev")" >&2
+    (( attempt == 10 )) || sleep 3
+  done
+  stuck="$stuck $dev"; dev=""
+  return 1
+}
 
 [[ -d "$stage/$APP_NAME" ]] || { echo "dmg-window: no $APP_NAME in $stage" >&2; exit 64; }
 [[ -L "$stage/$APPS_NAME" ]] || { echo "dmg-window: no $APPS_NAME link in $stage" >&2; exit 64; }
@@ -52,13 +83,17 @@ custom_icon() { # $1 mounted volume, $2 icon file: put it in as .VolumeIcon.icns
     || warn "could not set the volume's custom icon flag"
 }
 
-rw="$work/rw.dmg"
 # hdiutil create fails intermittently on busy machines (seen on GitHub-hosted macos-15); retry before giving up.
-for attempt in 1 2 3; do
-  hdiutil create -quiet -volname "$VOLNAME" -srcfolder "$stage" -fs HFS+ -format UDRW -ov "$rw" && break
-  (( attempt < 3 )) || { echo "hdiutil create failed $attempt times" >&2; exit 1; }
-  echo "hdiutil create failed (attempt $attempt); retrying in 15s" >&2; rm -f "$rw"; sleep 15
-done
+create_image() { # $1 root folder, $2 out.dmg (read-write)
+  local root=$1 img=$2 attempt
+  for attempt in 1 2 3; do
+    hdiutil create -quiet -volname "$VOLNAME" -srcfolder "$root" -fs HFS+ -format UDRW -ov "$img" && return 0
+    (( attempt < 3 )) || { echo "hdiutil create failed $attempt times" >&2; exit 1; }
+    echo "hdiutil create failed (attempt $attempt); retrying in 15s" >&2; rm -f "$img"; sleep 15
+  done
+}
+rw="$work/rw.dmg"
+create_image "$stage" "$rw"
 
 layout() { # $1 mount point. Finder arranges the window and writes .DS_Store; at most 90 s per try.
   perl -e 'alarm shift; exec @ARGV' 90 osascript - "$1" "$bgname" <<OSA
@@ -119,8 +154,7 @@ OSA
 arranged=0
 if [[ ${DMG_WINDOW:-1} != 0 ]]; then
   mkdir -p "$mnt"
-  if hdiutil attach -readwrite -noverify -noautoopen -mountpoint "$mnt" "$rw" >/dev/null; then
-    mounted=1
+  if attach_image -readwrite -noverify -noautoopen -mountpoint "$mnt" "$rw"; then
     custom_icon "$mnt" "$stage/.VolumeIcon.icns"
     for attempt in 1 2 3; do
       if layout "$mnt"; then
@@ -136,10 +170,7 @@ if [[ ${DMG_WINDOW:-1} != 0 ]]; then
       sleep 5
     done
     sync
-    for attempt in 1 2 3; do
-      hdiutil detach "$mnt" -quiet && { mounted=0; break; }
-      sleep 5; (( attempt < 3 )) || { hdiutil detach "$mnt" -force -quiet; mounted=0; }
-    done
+    detach_image || { warn "the arranged image stays busy; making a plain DMG"; arranged=0; }
   else
     warn "could not mount the read-write image to arrange it"
   fi
@@ -156,18 +187,18 @@ fi
 # same steps as make_dmg). So this build's DMG already proves the window survives that rebuild: .DS_Store finds its
 # background by volume name and path, and the volume name stays WizardOS.
 make_dmg() { # $1 root folder, $2 out.dmg: UDRW image, custom-icon flag on the volume, then UDZO
-  local root=$1 dest=$2 tmp="$work/final-rw.dmg" m="$work/final-mnt" attempt icon="$work/volume-icon.icns"
+  local root=$1 dest=$2 tmp="$work/final-rw.dmg" m="$work/final-mnt" icon="$work/volume-icon.icns"
   [[ -f "$stage/.VolumeIcon.icns" ]] && cp "$stage/.VolumeIcon.icns" "$icon" || icon=""
-  for attempt in 1 2 3; do
-    hdiutil create -quiet -volname "$VOLNAME" -srcfolder "$root" -fs HFS+ -format UDRW -ov "$tmp" && break
-    (( attempt < 3 )) || { echo "hdiutil create failed $attempt times" >&2; exit 1; }
-    echo "hdiutil create failed (attempt $attempt); retrying in 15s" >&2; rm -f "$tmp"; sleep 15
-  done
+  create_image "$root" "$tmp"
   mkdir -p "$m"
-  if hdiutil attach -readwrite -noverify -noautoopen -nobrowse -mountpoint "$m" "$tmp" >/dev/null; then
+  if attach_image -readwrite -noverify -noautoopen -nobrowse -mountpoint "$m" "$tmp"; then
     custom_icon "$m" "$icon"; sync
     [[ -z "$icon" || -f "$m/.VolumeIcon.icns" ]] || warn "the DMG has no .VolumeIcon.icns (generic disk icon)"
-    hdiutil detach "$m" -quiet || hdiutil detach "$m" -force -quiet
+    if ! detach_image; then
+      # An attached image can't be converted: make a fresh one that is never mounted.
+      warn "the final image stays busy; making the DMG without its own disk icon"
+      tmp="$work/final-unmounted.dmg"; create_image "$root" "$tmp"
+    fi
   else
     warn "could not mount the final image to set its disk icon"
   fi
@@ -178,12 +209,11 @@ make_dmg() { # $1 root folder, $2 out.dmg: UDRW image, custom-icon flag on the v
 
 final="$work/final"; rm -rf "$final"; mkdir -p "$final"
 mkdir -p "$mnt"
-if hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mnt" "$rw" >/dev/null; then
-  mounted=1
+if [[ -z $stuck ]] && attach_image -readonly -nobrowse -noautoopen -mountpoint "$mnt" "$rw"; then
   ditto "$mnt" "$final/root"
-  hdiutil detach "$mnt" -quiet || hdiutil detach "$mnt" -force -quiet; mounted=0
+  detach_image || warn "the arranged image stays busy; its copy is complete"
 else
-  warn "could not mount the arranged image again; making a plain DMG"
+  [[ -n $stuck ]] || warn "could not mount the arranged image again; making a plain DMG"
   arranged=0; ditto "$stage" "$final/root"
 fi
 rm -rf "$final/root/.fseventsd" "$final/root/.Trashes" "$final/root/.Spotlight-V100" "$final/root/.TemporaryItems"
