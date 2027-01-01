@@ -738,6 +738,7 @@ final class HostDelegate: NSObject, NSApplicationDelegate {
     var resetting = false
     private let diskOwnership = WizardDiskOwnership()
     lazy var osUpdates = OSUpdates(vm: vm)
+    private lazy var encryption = EncryptionReport(vm: vm)
     /// Any update on this Mac: a Wizard.app update, a guest patch or a WizardOS update (OSUpdates).
     var anyUpdateBusy: Bool { preparingUpdate || guestPatchBusy || osUpdates.busy }
 
@@ -786,7 +787,7 @@ final class HostDelegate: NSObject, NSApplicationDelegate {
         }
         syncIconVisibility()
 
-        vm.onChange = { [weak self] in self?.refresh() }
+        vm.onChange = { [weak self] in self?.encryption.stateChanged(); self?.refresh() }
         osUpdates.otherWork = { [weak self] in self.map { $0.preparingUpdate || $0.guestPatchBusy || $0.quitting } ?? true }
         osUpdates.onChange = { [weak self] in self?.refresh() }
         bridges = [LoopbackBridge(hostPort: WizardShared.uxPort, guestPort: WizardShared.guestUXPort, vm: vm),
@@ -804,6 +805,7 @@ final class HostDelegate: NSObject, NSApplicationDelegate {
         osUpdates.prepareBoot()   // an update cut short while putting the disk copy back finishes that first
         vm.start()
         osUpdates.start()
+        encryption.start()
         // A successful stop keeps the durable guest gate closed until the next local boot.
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             guard let self, self.vm.state == .running, self.loopbackHeld, !self.preparingUpdate, !self.guestPatchBusy,

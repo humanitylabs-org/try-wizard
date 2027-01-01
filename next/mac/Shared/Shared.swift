@@ -90,6 +90,12 @@ enum WizardShared {
         let defaults = Bundle.main.bundleIdentifier == appBundleID ? UserDefaults.standard : UserDefaults(suiteName: appBundleID)
         return defaults?.bool(forKey: "VMResources") ?? false
     }
+    /// Switch `EncryptionCheck` (try-wizard#494, off by default): `defaults write org.humanitylabs.wizard.mvp EncryptionCheck -bool YES`.
+    /// Off: no warning in the window, and WizardOS is told nothing about this Mac's encryption.
+    static var encryptionCheckOn: Bool {
+        let defaults = Bundle.main.bundleIdentifier == appBundleID ? UserDefaults.standard : UserDefaults(suiteName: appBundleID)
+        return defaults?.bool(forKey: WizardMacEncryption.switchKey) ?? false
+    }
     /// Switch `RunAlwaysOn` (try-wizard#453, off by default): `defaults write org.humanitylabs.wizard.mvp RunAlwaysOn -bool YES`.
     /// Off: no Settings section, no offer, no pmset or launchd change; Wizard Host starts the way it always did.
     static var alwaysOnOn: Bool {

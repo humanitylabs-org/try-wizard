@@ -67,6 +67,8 @@ let package = Package(
         .testTarget(name: "WizardInstallReadyTests", dependencies: ["WizardInstallReady"], path: "Tests/InstallReady"),
         .target(name: "WizardAlwaysOn", path: "Shared", exclude: ["Shared.swift"], sources: ["AlwaysOn.swift"]),
         .testTarget(name: "WizardAlwaysOnTests", dependencies: ["WizardAlwaysOn"], path: "Tests/AlwaysOn"),
+        .target(name: "WizardMacEncryption", path: "Shared", exclude: ["Shared.swift"], sources: ["MacEncryption.swift"]),
+        .testTarget(name: "WizardMacEncryptionTests", dependencies: ["WizardMacEncryption"], path: "Tests/MacEncryption"),
         .target(name: "WizardOSUpdateVerdict", path: "Shared", exclude: ["Shared.swift"], sources: ["OSUpdateVerdict.swift"]),
         .testTarget(name: "WizardOSUpdateVerdictTests", dependencies: ["WizardOSUpdateVerdict"], path: "Tests/OSUpdateVerdict",
                     exclude: ["cases.json"])
