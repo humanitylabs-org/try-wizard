@@ -264,6 +264,17 @@ defaults write org.humanitylabs.wizard.mvp osFeedURL "$FEED_URL"
 
 # ---- boot ----
 ROLLBACK_SEEN=""
+# answer_prompts: answer On this Mac and Use ~/Wizard. files-folder is setFilesFolder in the app, which restarts an
+# installed WizardOS, so it is sent without looking only to a Mac that has none yet (ASK_FOLDER=yes).
+ASK_FOLDER=no; [[ "$START_MODE" == "from zero"* ]] && ASK_FOLDER=yes
+answer_prompts() { qa choose-this-mac; [ "$ASK_FOLDER" = yes ] || return 0; sleep 2; qa files-folder; }
+# prompt_title <state>: the overlay's title when it asks something ("Choose your shared folder", the welcome screen),
+# else nothing. Only the title: the boot line under "Waking up your Wizard…" says "If macOS asks about a folder, click
+# Allow.", and answering that restarted WizardOS every ~95 s for 40 min (try-wizard#424).
+prompt_title() {
+  local title; title=$(printf '%s' "$1" | awk -F' [|] ' 'NR==1{print $2}')
+  case "$title" in *"Choose"*|*"folder"*|*"Where"*|*"Welcome"*) echo "$title";; esac
+}
 # launch_window <tag>: open the app, answer On this Mac and Use ~/Wizard, and wait until the window leaves "Setting up".
 # Sets BOOT_OK (yes/no) and BOOT_WHY. Each prompt is answered once it can be (the overlay asks, then the next).
 launch_window() {
@@ -273,8 +284,15 @@ launch_window() {
   rm -f /tmp/wizard-mvp-qa-state.json
   open "$APP"
   fmw_until 60 1 sh -c 'pgrep -f "/WizardOS.app/Contents/MacOS/Wizard$" >/dev/null' || true
-  sleep 2; qa choose-this-mac; sleep 2; [ "$tag" = 1 ] && snap 0-files-folder-prompt
-  T0=$(now); qa files-folder
+  # A relaunch (tag 9) has its answers already, as on a person's Mac: nothing is asked, so nothing is answered.
+  sleep 2
+  if [ "$tag" = 1 ]; then
+    qa choose-this-mac; sleep 2; snap 0-files-folder-prompt
+    [ "$ASK_FOLDER" = no ] || qa files-folder
+  else
+    ASK_FOLDER=no
+  fi
+  T0=$(now)
   BOOT_OK=no; BOOT_WHY=""; DISK_WAIT=""; local silent_diag="" last_poke=$T0
   while :; do
     s=$(state); [ "$s" != "$seen" ] && { echo "$(since "$T0")s $s"; seen="$s"; }
@@ -288,13 +306,15 @@ launch_window() {
           BOOT_WHY="macOS is waiting for permission for WizardOS to use the disk its data home is on ($(df -P "$AS" 2>/dev/null | awk 'NR==2{print $NF}')): the app's main thread sat in $DISK_WAIT for the whole sample. On this runner, allow WizardOS once in System Settings > Privacy & Security > Files & Folders (Removable Volumes) or Full Disk Access"
           return
         fi; }
-      python3 -c "import time,sys;sys.exit(0 if time.time()-$last_poke>120 else 1)" && { last_poke=$(now); qa choose-this-mac; qa files-folder; }
+      python3 -c "import time,sys;sys.exit(0 if time.time()-$last_poke>120 else 1)" && { last_poke=$(now); answer_prompts; }
     fi
     case "$s" in *"didn't go in"*|*"Putting WizardOS back"*) [ -n "$ROLLBACK_SEEN" ] || { ROLLBACK_SEEN="$s"; snap "$tag-rollback-screen"; };; esac
     case "$s" in *"Setting up"*) [ -f "$EV/$tag-download.png" ] || snap "$tag-download";; esac
     case "$s" in True*) BOOT_OK=yes; return;; *"Get WizardOS"*|*"Couldn"*) BOOT_WHY="the window stopped at: $s"; snap "$tag-boot-failure"; diagnose "$tag-boot-failure"; return;; esac
     # Still on the folder or Mac prompt after a minute: answer it again, as a person would click it again.
-    case "$s" in *"Choose"*|*"folder"*|*"Where"*) python3 -c "import time,sys;sys.exit(0 if time.time()-$T0>60 else 1)" && { qa choose-this-mac; qa files-folder; };; esac
+    if [ -n "$(prompt_title "$s")" ] && python3 -c "import time,sys;sys.exit(0 if time.time()-$T0>60 else 1)"; then
+      qa choose-this-mac; case "$(prompt_title "$s")" in *"Welcome"*) ;; *) qa files-folder;; esac
+    fi
     python3 -c "import time,sys;sys.exit(0 if time.time()-$T0<${QA_TIMEOUT:-2400} else 1)" || { BOOT_WHY="no setup page in the window after ${QA_TIMEOUT:-2400}s (last: $s)"; snap "$tag-boot-timeout"; diagnose "$tag-boot-timeout"; return; }
     sleep 1
   done
