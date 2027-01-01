@@ -32,7 +32,8 @@ messenger, panes). Guest-side scenarios for the same flow are `next/guest/fresh-
 - **Gates Mac releases once it has passed** (try-wizard#425). It never blocks a merge. A real Mac release (release.yml
   job `fresh-mac-gate`, `next/mac/tools/fresh-mac-gate.py`) runs it on the release PR's build and publish waits for a
   PASS, as soon as any Fresh Mac check run on main has ever passed; until then the job only says it is not armed. A
-  person can still release without it: Run workflow with `skip_fresh_mac`.
+  person can still release without it: Run workflow with `skip_fresh_mac`. Its check is named
+  `release-<run id>-<attempt>`, so a re-run release waits for its own check, never an earlier attempt's.
 - **A failing daily run files one bug.** Verdict FAIL (a product failure) opens one try-wizard `bug` with the failing
   steps, the screenshot names and the log tail, or adds a comment to the open bug with the same failing steps
   (`next/mac/tools/fresh-mac-file-bug.py`). BLOCKED (no brain key) and TEST-FAULT are never filed.

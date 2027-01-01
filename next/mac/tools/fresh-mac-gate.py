@@ -9,8 +9,8 @@ arms itself the first time it passes; nobody has to flip anything.
 
   fresh-mac-gate.py <release commit sha>
 
-Env: GH_TOKEN (actions: write to start the check), GITHUB_REPOSITORY, GITHUB_RUN_ID, FRESH_MAC_GATE_WAIT (seconds,
-default 9000), FRESH_MAC_GATE_POLL (seconds, default 60), GITHUB_STEP_SUMMARY.
+Env: GH_TOKEN (actions: write to start the check), GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT,
+FRESH_MAC_GATE_WAIT (seconds, default 9000), FRESH_MAC_GATE_POLL (seconds, default 60), GITHUB_STEP_SUMMARY.
 Exit 0: publish may go on (passed, or not armed yet). 1: blocked (the check did not pass, or no verdict in time).
 """
 import json
@@ -69,14 +69,15 @@ def main(argv):
         say(f"::error::Fresh Mac gate: no pull request found for {sha}, so its build cannot be set up on a fresh Mac. "
             "Publish is blocked; release through a version PR.")
         return 1
-    tag = f"release-{os.environ.get('GITHUB_RUN_ID', int(time.time()))}"
+    # A re-run keeps its run id, so the attempt is in the name too: an earlier attempt's check is never ours (#490).
+    tag = f"release-{os.environ.get('GITHUB_RUN_ID', int(time.time()))}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
     gh("workflow", "run", WORKFLOW, "-R", REPO, "--ref", "main", "-f", f"pr={pr}", "-f", f"request_id={tag}")
     say(f"Fresh Mac gate: started the Fresh Mac check on PR #{pr}'s build ({tag}); publish waits for it.")
     end = time.time() + int(os.environ.get("FRESH_MAC_GATE_WAIT", "9000"))
     poll = int(os.environ.get("FRESH_MAC_GATE_POLL", "60"))
     run = None
     while time.time() < end:
-        mine = [r for r in runs(event="workflow_dispatch") if tag in (r.get("displayTitle") or "")]
+        mine = [r for r in runs(event="workflow_dispatch") if tag in (r.get("displayTitle") or "").split()]
         run = mine[0] if mine else None
         if run and run.get("status") == "completed":
             break
