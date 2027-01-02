@@ -112,6 +112,11 @@ PY
 import json, sys
 st = json.load(open("/tmp/st.json")); want = sys.argv[1]
 print("update status:", {k: st.get(k) for k in ("installed", "failed", "interrupted", "failure_reason", "receipt")})
+try:   # which checks the read-back is about (get.sh writes them): the log must name the app, not only "drift"
+    for c in json.load(open("/home/wizard/.wizard-os/release.json")).get("checks") or []:
+        if not c.get("ok"): print(f"read-back: {c.get('name')}: {c.get('observed')} (release: {c.get('expected')})")
+except (OSError, ValueError, AttributeError) as e:
+    print("read-back unreadable:", e)
 ok = st.get("installed") == want and not st.get("failed") and not st.get("interrupted") \
     and st.get("receipt") in (None, "pinned")
 sys.exit(0 if ok else 1)

@@ -121,5 +121,52 @@ class Inputs(unittest.TestCase):
         self.assertIn('echo PROVISION_OK', s)
 
 
+class Store(unittest.TestCase):
+    """2 Jan 2027: 14 disk builds failed on `drift` because the stock store still carried an older cut's apps."""
+    RELEASE = {'default_apps': {'shell': {'app': 'wizard-ux', 'commit': 'f' * 40},
+                                'files': {'app': 'files', 'commit': '6' * 40}, 'none': None}}
+
+    def wait(self, *stores, target='0.3.1062'):
+        import contextlib
+        import io
+        import json
+        from unittest import mock
+        answers = iter(stores)
+        now = [0.0]
+
+        def get(url, timeout=60):
+            if url != dp.STORE_URL:
+                self.assertTrue(url.endswith('/releases/0.3.1062.json'), url)
+                return json.dumps(self.RELEASE).encode()
+            version, ux = next(answers, stores[-1])
+            return json.dumps({'release': {'version': version}, 'included': [
+                {'id': 'wizard-ux', 'commit': ux * 40}, {'id': 'files', 'commit': '6' * 40}]}).encode()
+        with mock.patch.object(dp, 'get', side_effect=get), mock.patch.object(dp.time, 'time', lambda: now[0]), \
+                mock.patch.object(dp.time, 'sleep', lambda s: now.__setitem__(0, now[0] + s)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            dp.wait_store(target)
+        return now[0]
+
+    def test_it_waits_until_the_store_carries_the_release(self):
+        self.assertEqual(self.wait(('0.3.1062', 'f')), 0)
+        self.assertEqual(self.wait(('0.3.1053', '3'), ('0.3.1053', '3'), ('0.3.1062', 'f')), 40)
+        # Same app commits under another release number (only the App Manager moved) is the same store.
+        self.assertEqual(self.wait(('0.3.1061', 'f')), 0)
+
+    def test_a_store_that_never_catches_up_or_moved_on_is_refused_by_name(self):
+        with self.assertRaisesRegex(SystemExit, 'wizard-ux: the store has 3+, the release f+'):
+            self.wait(('0.3.1053', '3'))
+        with self.assertRaisesRegex(SystemExit, 'already moved to a newer release'):
+            self.wait(('0.3.1063', '4'))
+        with self.assertRaises(SystemExit):
+            self.wait(('0.3.1062', 'f'), target='latest')
+
+    def test_incremental_builds_wait_before_the_build_mac_and_still_refuse_drift(self):
+        wf = (ROOT / '.github/workflows/os-image.yml').read_text()
+        plan_job = wf.split('  plan:\n', 1)[1].split('\n  relay:\n', 1)[0]
+        self.assertIn('disk-plan.py wait-store --target "$TARGET"', plan_job)
+        self.assertIn('st.get("receipt") in (None, "pinned")', (GUEST / 'provision-update.sh').read_text())
+
+
 if __name__ == '__main__':
     unittest.main()

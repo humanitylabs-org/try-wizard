@@ -17,6 +17,10 @@ the previous published disk and updates it to today's WizardOS the way a new Mac
       `incremental` forces it (refused only without a previous disk, without a readable stable, or for a downgrade).
       --target (a promotion candidate, os-image.yml input `wizardos`): build for that WizardOS release instead of
       stable (refused when it is older than stable); a full build passes it to os.sh as WIZARD_RELEASE.
+  disk-plan.py wait-store --target <x.y.z>
+      Waits (STORE_WAIT seconds, default 20 min) until the stock app store carries exactly that release's default apps.
+      The build VM updates from that store like every Mac; while it trails the release, the update reads back as
+      `drift` and provision-update.sh refuses the disk. Fails, naming the apps, when the store doesn't get there.
   disk-plan.py base-hash
       SHA-256 of what a code-only guest update cannot change on a disk: next/guest/Dockerfile, every guest overlay file
       except the code-only update's (build-code-payload.py CODE), and the base step of build-image.sh.
@@ -44,6 +48,10 @@ GUEST = Path(__file__).resolve().parent
 DOWNLOADS = os.environ.get("DOWNLOADS", "https://downloads.aiwizards.com").rstrip("/")
 STABLE_URL = os.environ.get("WIZARDOS_STABLE_URL",
                             "https://raw.githubusercontent.com/humanitylabs-org/wizard-app-manager/main/releases/stable")
+# The report the stock store's generator writes next to its apps (humanitylabs-org/wizard-app-store, branch stock).
+STORE_URL = os.environ.get("WIZARD_STOCK_STORE_URL",
+                           "https://raw.githubusercontent.com/humanitylabs-org/wizard-app-store/stock/stock-store.json")
+STORE_WAIT = int(os.environ.get("STORE_WAIT", "1200"))
 FULL_EVERY_DAYS = int(os.environ.get("FULL_EVERY_DAYS", "7"))
 MAX_CHAIN = int(os.environ.get("MAX_CHAIN", "14"))
 FEED_KEY = re.compile(r"(os|os-beta|os-dryrun)/[A-Za-z0-9._/-]+\.json")
@@ -188,6 +196,38 @@ def plan(a):
         print(json.dumps(out, indent=2))
 
 
+def store_behind(release, store):
+    """The release's default apps the stock store carries at another commit (the App Manager's read-back compares the
+    same commits), as readable lines; [] when the store is the release's."""
+    have = {a.get("id"): a.get("commit") for a in store.get("included") or []}
+    return [f"{d['app']}: the store has {(have.get(d['app']) or 'nothing')[:12]}, the release {d['commit'][:12]}"
+            for d in (release.get("default_apps") or {}).values()
+            if d and d.get("app") and d.get("commit") and have.get(d["app"]) != d["commit"]]
+
+
+def wait_store(target):
+    if not re.fullmatch(r"\d+\.\d+\.\d+", target):
+        raise SystemExit(f"::error::--target must be a WizardOS release like 0.3.780: {target!r}")
+    end = time.time() + STORE_WAIT
+    while True:
+        try:
+            release = json.loads(get(STABLE_URL.rsplit("/", 1)[0] + f"/{target}.json"))
+            store = json.loads(get(STORE_URL))
+            behind, carries = store_behind(release, store), (store.get("release") or {}).get("version") or "?"
+        except (OSError, ValueError) as e:
+            behind, carries = [f"unreadable: {e}"], "?"
+        if not behind:
+            print(f"The stock store carries WizardOS {target}'s apps (generated for {carries}).")
+            return
+        why = f"the stock store (generated for {carries}) is not WizardOS {target}'s: " + "; ".join(behind)
+        if re.fullmatch(r"\d+\.\d+\.\d+", carries) and vt(carries) > vt(target):
+            raise SystemExit(f"::error::{why}. It already moved to a newer release: build the disk for {carries}.")
+        if time.time() >= end:
+            raise SystemExit(f"::error::{why}. Run wizard-app-store's stock-store.yml, then this again.")
+        log(why)
+        time.sleep(20)
+
+
 def fetch(feed_path):  # feed_path: a feed key
     """curl (the macOS system Python may not trust the CDN's certificates), each part checked before it is passed on."""
     import subprocess
@@ -237,6 +277,8 @@ def main():
     p.add_argument("--mode", choices=("auto", "full", "incremental"), default="auto")
     p.add_argument("--from-feed", default="")
     p.add_argument("--target", default="", help="promotion candidate: the WizardOS release to build (default stable)")
+    w = sub.add_parser("wait-store")
+    w.add_argument("--target", required=True)
     sub.add_parser("base-hash")
     sub.add_parser("inject-list")
     f = sub.add_parser("fetch")
@@ -244,6 +286,8 @@ def main():
     a = ap.parse_args()
     if a.cmd == "plan":
         plan(a)
+    elif a.cmd == "wait-store":
+        wait_store(a.target)
     elif a.cmd == "base-hash":
         print(base_hash())
     elif a.cmd == "inject-list":
