@@ -228,6 +228,28 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('          notary "$dmg"\n', script)
         self.assertNotIn('unsigned.dmg', script)
 
+    def test_a_busy_disk_does_not_stop_the_rebuilt_dmg(self):
+        """try-wizard#496: detach unmounts, then can't eject; from then on only the disk works, not the folder."""
+        script = self.notarize_script()
+        start = script.index('disk=$(hdiutil attach'); end = script.index('hdiutil convert', start)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp); (t / 'mnt').mkdir(); (t / 'mnt/.VolumeIcon.icns').write_text('icns'); (t / 'bin').mkdir()
+            (t / 'bin/hdiutil').write_text('#!/bin/bash\necho "$*" >> "$LOG"\n'
+                'if [[ $1 == attach ]]; then printf "/dev/disk7 \\tGUID\\n/dev/disk7s1\\tHFS\\n"; exit 0; fi\n'
+                'n=$(grep -c ^detach "$LOG"); (( n == 1 )) && exit 16\n[[ $2 == /dev/disk7 ]] && (( n > BUSY ))\n')
+            for tool in ('SetFile', 'sync', 'sleep', 'xattr'):
+                (t / 'bin' / tool).write_text('#!/bin/bash\n')
+            for f in (t / 'bin').iterdir():
+                f.chmod(0o755)
+            for busy, code in ((0, 0), (1, 0), (5, 0), (99, 1)):
+                (t / 'log').write_text('')
+                env = dict(os.environ, PATH=f'{t / "bin"}:{os.environ["PATH"]}', LOG=str(t / 'log'), BUSY=str(busy))
+                r = subprocess.run(['bash', '-c', f'set -euo pipefail\nmnt={t}/mnt rw=rw.dmg inner=x\n' + script[start:end]],
+                                   env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, code, (busy, r.stdout, r.stderr))
+                self.assertEqual('::error::/dev/disk7 stays busy' in r.stdout, code == 1)
+            self.assertIn('detach /dev/disk7 -force', (t / 'log').read_text())
+
     def test_publish_waits_for_the_launch_test(self):
         """try-wizard#241: a build that hangs or won't open on a fresh Mac is never published, so never promoted."""
         publish = jobs()['publish']
