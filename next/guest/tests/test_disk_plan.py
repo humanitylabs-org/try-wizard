@@ -167,6 +167,21 @@ class Store(unittest.TestCase):
         self.assertIn('disk-plan.py wait-store --target "$TARGET"', plan_job)
         self.assertIn('st.get("receipt") in (None, "pinned")', (GUEST / 'provision-update.sh').read_text())
 
+    def test_a_refused_update_prints_why_an_app_did_not_move(self):
+        import re
+        import subprocess
+        import tempfile
+        s = (GUEST / 'provision-update.sh').read_text()
+        self.assertIn('{ install_why; fail "the update to $TARGET_RELEASE did not land"; }', s)
+        self.assertNotIn('updates --log', s)   # wam has no such option: the evidence stayed empty
+        fn = re.search(r'^install_why\(\) \{\n.*?^\}\n', s, re.S | re.M).group(0)
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'install-outcome.json').write_text('{"degraded": ["wizard-claude: update failed: because"]}')
+            out = subprocess.run(['bash', '-uc', f'docker() {{ echo "ERROR from runtipi"; }}\n{fn}install_why {d}'],
+                                 capture_output=True, text=True).stdout
+        self.assertIn('wizard-claude: update failed: because', out)
+        self.assertIn('ERROR from runtipi', out)
+
 
 if __name__ == '__main__':
     unittest.main()
