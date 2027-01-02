@@ -30,6 +30,14 @@ PY
 }
 as_wizard() { sudo -iu wizard env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "$@"; }
 wam() { as_wizard /home/wizard/.local/bin/wam "$@"; }
+# Why an update did not land, for the evidence: an app that failed only makes the install "degraded" (rc 0), and its
+# reason is in install-outcome.json alone. Then the end of the installer's log and Runtipi's own errors.
+install_why() {
+  local wos=${1:-/home/wizard/.wizard-os}
+  echo "-- install-outcome.json"; cat "$wos/install-outcome.json" 2>&1; echo
+  echo "-- install.log (end)"; tail -n 60 "$wos/install.log" 2>&1
+  echo "-- runtipi errors"; docker logs runtipi 2>&1 | grep -iE 'error|fail' | tail -n 40
+}
 
 stamp start
 [[ "$TARGET_RELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "no target WizardOS release"
@@ -108,7 +116,7 @@ PY
     (( $(date +%s) < end )) || fail "the update to $TARGET_RELEASE was still running after 90 minutes"
   done
   echo "update finished after $(( $(date +%s) - started ))s"
-  python3 - "$TARGET_RELEASE" <<'PY' || { wam updates --log 2>/dev/null | tail -40; fail "the update to $TARGET_RELEASE did not land"; }
+  python3 - "$TARGET_RELEASE" <<'PY' || { install_why; fail "the update to $TARGET_RELEASE did not land"; }
 import json, sys
 st = json.load(open("/tmp/st.json")); want = sys.argv[1]
 print("update status:", {k: st.get(k) for k in ("installed", "failed", "interrupted", "failure_reason", "receipt")})
