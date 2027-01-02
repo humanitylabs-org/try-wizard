@@ -119,7 +119,7 @@ jobs:
   plan:
     name: Which disk does this run build?
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     outputs:
       version: ${{ steps.plan.outputs.version }}
       wizardos: ${{ steps.plan.outputs.wizardos }}
@@ -163,6 +163,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 next/guest/disk-plan.py plan --mode "$MODE" --from-feed "${FROM_FEED:-}" --target "${WIZARDOS:-}"
+      - name: Wait until the stock app store carries that release
+        # An incremental build updates the disk from that store and refuses a drifted result. Waiting here, not on Thales.
+        if: steps.mode.outputs.mode == 'incremental' && github.event_name != 'repository_dispatch'
+        env:
+          TARGET: ${{ steps.mode.outputs.target }}
+        run: python3 next/guest/disk-plan.py wait-store --target "$TARGET"
 
   relay:
     name: Start the disk build for the newest For testers release
