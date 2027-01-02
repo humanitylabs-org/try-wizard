@@ -249,5 +249,36 @@ class FirstMessage(unittest.TestCase):
         self.assertNotIn('limit=50', chat, 'the old wait for a reply nobody asked for is gone')
 
 
+class OfferedVersion(unittest.TestCase):
+    """The evidence names the installed and the offered WizardOS at the first chat, and the banner the window shows."""
+
+    def record(self, status, banner):
+        src = CHECK.read_text()
+        fn = src[src.index('first_chat_update() {'):]
+        fn = fn[:fn.index('\n}\n') + 3]
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = 'guest() { printf %s "$STATUS"; }\nqa_eval() { printf %s "$BANNER"; }\n'
+            r = subprocess.run(['bash', '-c', f'{stubs}{fn}first_chat_update'], capture_output=True, text=True,
+                               env={**os.environ, 'EV': tmp, 'STATUS': status, 'BANNER': banner})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+    def test_a_release_cut_during_setup_is_named(self):
+        st = {'installed': '0.3.1064', 'latest': '0.3.1065', 'channel': 'latest', 'update_available': True,
+              'prompt': {'show': True, 'version': '0.3.1065'}}
+        out = self.record(json.dumps(st), json.dumps({'banner': 'WizardOS 0.3.1065 is ready'}))
+        self.assertIn('0.3.1064 installed, 0.3.1065 offered', out)
+        self.assertIn('prompt True', out)
+        self.assertIn('WizardOS 0.3.1065 is ready', out)
+
+    def test_no_answer_is_said_and_never_reads_as_no_prompt(self):
+        self.assertIn('could not be read', self.record('', ''))
+        self.assertIn('banner not read', self.record('{"installed": "0.3.1066", "latest": "0.3.1066"}', ''))
+
+    def test_the_chat_step_records_it_once_the_window_shows_the_chat(self):
+        src = CHECK.read_text()
+        self.assertRegex(src, r'snap 7-wizard-ux\n  first_chat_update\n')
+
+
 if __name__ == '__main__':
     unittest.main()

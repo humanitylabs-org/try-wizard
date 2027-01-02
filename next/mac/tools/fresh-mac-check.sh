@@ -469,6 +469,21 @@ chat_send() {
   { printf "cat > /tmp/fmc-first-chat.py <<'FMC_FIRST_CHAT_PY'\n"; cat "$FIRST_CHAT"; printf 'FMC_FIRST_CHAT_PY\n'
     printf 'python3 /tmp/fmc-first-chat.py send %q %q\n' "$1" "${CHAT_TIMEOUT:-300}"; } | bash "$HERE/qa-guest.sh"
 }
+# first_chat_update: the installed and the offered WizardOS at the first chat, and the update banner the window shows.
+# Evidence only, no verdict: the App Manager's own answer (update-status.json) and the banner's text, empty when none
+# (update-banner.json). A release cut while first setup was updating can be on offer here.
+first_chat_update() {
+  guest 'echo update-status | timeout 120 /opt/wizard/bin/wizard-ctl 2>/dev/null' > "$EV/update-status.json" 2>/dev/null
+  qa_eval "JSON.stringify({banner:(document.getElementById('dvOsu')||{}).innerText||''})" > "$EV/update-banner.json"
+  python3 - "$EV" <<'PY' || echo "first chat: the installed and offered WizardOS could not be read"
+import json, sys
+st = json.load(open(sys.argv[1] + '/update-status.json'))
+try: banner = repr(json.load(open(sys.argv[1] + '/update-banner.json'))['banner'])
+except (ValueError, KeyError, TypeError): banner = 'not read'
+print(f"first chat: WizardOS {st.get('installed')} installed, {st.get('latest')} offered (channel {st.get('channel')}), "
+      f"update available {st.get('update_available')}, prompt {(st.get('prompt') or {}).get('show')}, banner {banner}")
+PY
+}
 SID=""
 if grep -q '"step": "brain", "verdict": "PASS"' "$RES"; then
   fmw_post 300 /api/finish '{}' "$EV/finish.json"
@@ -487,6 +502,7 @@ if grep -q '"step": "brain", "verdict": "PASS"' "$RES"; then
     esac
   fi
   qa reload; sleep 8; snap 7-wizard-ux
+  first_chat_update
 elif grep -q '"step": "brain", "verdict": "BLOCKED"' "$RES"; then
   result chat BLOCKED "not tried: no usable brain key on this runner"
 else
