@@ -102,7 +102,9 @@ concurrency:
   # The stable-moved promotion only switches os/latest.json (no build): it must not wait behind an hour-long build.
   # A testers-cut relay only starts the build run (testers_cut=true), which queues with the builds (one pending at a
   # time, the newest wins); the relay never waits behind a build either.
-  group: ${{ github.event_name == 'repository_dispatch' && (github.event.action == 'wizardos-stable-moved' && 'wizardos-mac-disk-promote' || 'wizardos-mac-disk-relay') || 'wizardos-mac-disk' }}
+  # The 6-hourly train has its own group too: in the builds' group it replaced the pending testers build and then built
+  # nothing (2 Jan 2027, WizardOS 0.3.1066). When a disk is due it relays like a testers cut.
+  group: ${{ github.event.schedule == '17 */6 * * *' && 'wizardos-mac-disk-train' || github.event_name == 'repository_dispatch' && (github.event.action == 'wizardos-stable-moved' && 'wizardos-mac-disk-promote' || 'wizardos-mac-disk-relay') || 'wizardos-mac-disk' }}
   cancel-in-progress: false
 
 env:
@@ -165,7 +167,7 @@ jobs:
           python3 next/guest/disk-plan.py plan --mode "$MODE" --from-feed "${FROM_FEED:-}" --target "${WIZARDOS:-}"
       - name: Wait until the stock app store carries that release
         # An incremental build updates the disk from that store and refuses a drifted result. Waiting here, not on Thales.
-        if: steps.mode.outputs.mode == 'incremental' && github.event_name != 'repository_dispatch'
+        if: steps.mode.outputs.mode == 'incremental' && github.event_name != 'repository_dispatch' && github.event.schedule != '17 */6 * * *'
         env:
           TARGET: ${{ steps.mode.outputs.target }}
         run: python3 next/guest/disk-plan.py wait-store --target "$TARGET"
@@ -174,7 +176,8 @@ jobs:
     name: Start the disk build for the newest For testers release
     needs: plan
     # wizardos-testers-cut: the Thales guard refuses repository_dispatch jobs, so start a workflow_dispatch run.
-    if: github.event_name == 'repository_dispatch' && needs.plan.outputs.version != ''
+    # The 6-hourly train does the same, so its build waits in the builds' queue.
+    if: (github.event_name == 'repository_dispatch' || github.event.schedule == '17 */6 * * *') && needs.plan.outputs.version != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -183,20 +186,21 @@ jobs:
       - name: Run this workflow with version next and testers_cut
         env:
           GH_TOKEN: ${{ github.token }}
-          # A plain x.y.z checked by os-feed.py plan; never interpolated into the script.
+          # A plain x.y.z checked by os-feed.py plan; never interpolated into the script. Empty from the 6-hourly train:
+          # the build run reads the newest For testers release itself.
           WIZARDOS: ${{ needs.plan.outputs.wizardos }}
         run: |
           set -euo pipefail
-          [[ "$WIZARDOS" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::plan gave no WizardOS release"; exit 1; }
+          [[ -z "$WIZARDOS" || "$WIZARDOS" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::plan gave no WizardOS release"; exit 1; }
           gh workflow run os-image.yml -R "$GITHUB_REPOSITORY" --ref main -f version=next -f wizardos="$WIZARDOS" \
             -f testers_cut=true
-          echo "Started the disk build for WizardOS $WIZARDOS (For testers); it re-checks the newest release when it starts." \
+          echo "Started the disk build for WizardOS ${WIZARDOS:-newest} (For testers); it re-checks the newest release when it starts." \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
   build:
     name: Build the disk (self-hosted Apple Silicon, no secrets)
     needs: plan
-    if: github.ref == 'refs/heads/main' && needs.plan.outputs.version != '' && github.event_name != 'repository_dispatch'
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.version != '' && github.event_name != 'repository_dispatch' && github.event.schedule != '17 */6 * * *'
     runs-on: [self-hosted, macOS, ARM64, thales, try-wizard]
     timeout-minutes: 330
     outputs:

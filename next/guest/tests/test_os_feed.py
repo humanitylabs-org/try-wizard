@@ -644,7 +644,7 @@ class Workflow(unittest.TestCase):
         self.assertIn('--dispatch "${DISPATCH:-}" --release "${RELEASE:-}"', plan)
         # The Thales guard refuses repository_dispatch jobs: that run relays to a workflow_dispatch run instead.
         relay = text.split('\n  relay:\n', 1)[1].split('\n  build:\n', 1)[0]
-        self.assertIn("if: github.event_name == 'repository_dispatch' && needs.plan.outputs.version != ''", relay)
+        self.assertIn("if: (github.event_name == 'repository_dispatch' ||", relay)
         self.assertIn('actions: write', relay)
         self.assertIn('runs-on: ubuntu-latest', relay)
         self.assertIn('gh workflow run os-image.yml -R "$GITHUB_REPOSITORY" --ref main -f version=next '
@@ -657,6 +657,18 @@ class Workflow(unittest.TestCase):
         for block in text.split('run: |')[1:]:
             script = block.split('\n      - ', 1)[0].split('\n  ', 1)[0]
             self.assertNotIn('client_payload', script)
+
+    def test_the_six_hourly_train_never_replaces_a_waiting_build(self):
+        # 2 Jan 2027: GitHub keeps one pending run per group; the train took the place of the 0.3.1066 build.
+        text = WORKFLOW.read_text()
+        train = "github.event.schedule == '17 */6 * * *'"
+        conc = text.split('\nconcurrency:\n', 1)[1].split('\n\n', 1)[0]
+        self.assertIn(f"group: ${{{{ {train} && 'wizardos-mac-disk-train' || ", conc)
+        # Outside the builds' queue it must not build: two builds would pick the same disk version.
+        build = text.split('\n  build:\n', 1)[1].split('\n  publish:\n', 1)[0]
+        self.assertIn("github.event.schedule != '17 */6 * * *'", build)
+        relay = text.split('\n  relay:\n', 1)[1].split('\n  build:\n', 1)[0]
+        self.assertIn(f"|| {train}) && needs.plan.outputs.version != ''", relay)
 
 
 class BootTest(unittest.TestCase):
